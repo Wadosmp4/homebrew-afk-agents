@@ -317,7 +317,7 @@ def _write_config(config_path, relay_url="wss://relay.example.com/ws/companion",
     save_config(str(config_path), CompanionConfig(relay_url=relay_url, device_token=device_token))
 
 
-def test_pairing_code_prints_the_relay_url_and_code(monkeypatch, tmp_path, capsys):
+def test_pairing_code_prints_only_the_code_by_default(monkeypatch, tmp_path, capsys):
     captured = {}
 
     def fake_request(relay_url, device_token):
@@ -335,7 +335,34 @@ def test_pairing_code_prints_the_relay_url_and_code(monkeypatch, tmp_path, capsy
     assert captured["device_token"] == "tok-abc123"
     out = capsys.readouterr().out
     assert "482913" in out
+    # The app already knows the service address: nobody should have to read or type it.
+    assert "relay.example.com" not in out
+    assert "Relay address" not in out
+
+
+def test_pairing_code_prints_the_address_too_when_asked(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "_request_phone_pairing_code", lambda url, token: {"code": "482913", "expires_at": "later"})
+    config_path = tmp_path / "config.json"
+    _write_config(config_path)
+
+    main(["pairing-code", "--show-relay", "--config-path", str(config_path)])
+
+    out = capsys.readouterr().out
+    assert "482913" in out
     assert "https://relay.example.com" in out
+
+
+def test_setup_prints_only_the_code_after_claiming_an_invitation(monkeypatch, tmp_path, capsys):
+    from companion.invite import make_invite
+
+    monkeypatch.setattr(cli, "_claim_bootstrap_code", lambda url, code: {"token": "device-token"})
+    monkeypatch.setattr(cli, "_request_phone_pairing_code", lambda url, token: {"code": "135790", "expires_at": "later"})
+
+    main(["setup", "--invite", make_invite("https://relay.example.com", "123456"), "--config-path", str(tmp_path / "config.json")])
+
+    out = capsys.readouterr().out
+    assert "135790" in out
+    assert "relay.example.com" not in out
 
 
 def test_pairing_code_with_no_config_prints_guidance_instead_of_crashing(tmp_path, capsys):
@@ -530,7 +557,7 @@ def test_setup_with_an_invitation_carries_its_own_address_and_claims_its_code(mo
         return {"token": "device-token"}
 
     monkeypatch.setattr(cli, "_claim_bootstrap_code", claim)
-    monkeypatch.setattr(cli, "_print_phone_pairing_code", lambda url, token: print("PHONE CODE"))
+    monkeypatch.setattr(cli, "_print_phone_pairing_code", lambda url, token, show_relay=False: print("PHONE CODE"))
     monkeypatch.setattr("builtins.input", _fake_input("y", make_invite("https://relay.example.com", "123456")))
 
     main(["setup", "--config-path", str(tmp_path / "config.json")])

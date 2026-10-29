@@ -109,15 +109,17 @@ brew services restart afk-claude-companion
 | The app says your computer is **Offline** | Is the companion running? `brew services list` should show `afk-claude-companion started`. If not: `brew services start afk-claude-companion`. If it says started and the app still says Offline, run `brew services restart afk-claude-companion`, wait a minute, then pull down on the app's Home screen. |
 | "That code is incorrect" when pairing the **phone** | The code expired or was already used. Run `afk-claude-companion pairing-code` on the computer for a new one. |
 | "That code is incorrect, already used, or unknown" in **Settings → Pair a new computer** | That screen only takes a code from `afk-claude-companion setup` on a *different* computer that is waiting to join. To pair a phone, use the first-launch screen instead. |
-| Sessions start but Claude answers with a login error, or nothing starts | Make sure `claude --version` works in a terminal on that computer, then run `claude` and sign in again. |
+| Claude answers **"Not logged in · Please run /login"**, or nothing starts | Claude Code is not signed in on that computer. Make sure `claude --version` works in a terminal there, then run `claude` and sign in. |
 | Opening a project from the app does nothing, or file editing never loads | The companion is out of date. Update it (see above). |
 | Everything looks stuck | `brew services restart afk-claude-companion`, then close and reopen the app. |
 
-Still stuck? Send whoever invited you the output of `brew services list` and `afk-claude-companion --help`, and what the app shows.
+**On Linux** (the pip route), use the user service instead of `brew services`: `systemctl --user status afk-claude-companion` shows whether it is running, and `systemctl --user restart afk-claude-companion` restarts it. Run the program itself as `~/.afk-claude/bin/afk-claude-companion`.
+
+Still stuck? Send whoever invited you the output of `brew services list` (Mac) or `systemctl --user status afk-claude-companion` (Linux), the output of `afk-claude-companion --help`, and what the app shows.
 
 ## Windows
 
-The companion does not run natively on Windows. If you use **WSL2** (Windows Subsystem for Linux, with Ubuntu), install Homebrew inside it and follow the steps above - it behaves like a Linux computer. The projects you want to work on need to live inside WSL. This route has not been tested by the project, so expect some rough edges.
+The companion does not run natively on Windows. If you use **WSL2** (Windows Subsystem for Linux, with Ubuntu), follow [Linux without Homebrew](#linux-without-homebrew-recommended-on-linux) inside the Ubuntu terminal - it behaves like a Linux computer. The projects you want to work on need to live inside WSL. The user service needs systemd to be turned on in WSL; if `systemctl --user` says it cannot connect, run `~/.afk-claude/bin/afk-claude-companion run` in a terminal and leave it open instead. This route has not been tested by the project, so expect some rough edges.
 
 ## Linux without Homebrew (recommended on Linux)
 

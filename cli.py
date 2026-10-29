@@ -235,10 +235,11 @@ def _pair(args: argparse.Namespace) -> None:
         print("Timed out waiting for approval - run `afk-claude-companion pair` again.")
 
 
-def _print_phone_pairing_code(relay_url: str, device_token: str) -> None:
+def _print_phone_pairing_code(relay_url: str, device_token: str, show_relay: bool = False) -> None:
     """Shared by `pairing-code` and `setup` (once a companion has, or just
     got, its own device token) - requests and prints a phone pairing
-    code."""
+    code. The service address is left out unless asked for (`--show-relay`): the
+    app already knows it, and the person should not have to read or type it."""
     try:
         result = _request_phone_pairing_code(relay_url, device_token)
     except urllib.error.HTTPError as exc:
@@ -248,9 +249,13 @@ def _print_phone_pairing_code(relay_url: str, device_token: str) -> None:
         print(f"Could not reach the relay at {relay_url}: {exc.reason}")
         return
 
-    print("Enter these in the AFK Claude app's Pair screen:")
-    print(f"  Relay address: {relay_url}")
-    print(f"  Pairing code:  {result['code']}")
+    if show_relay:
+        print("Enter these in the AFK Claude app's Pair screen:")
+        print(f"  Relay address: {relay_url}")
+        print(f"  Pairing code:  {result['code']}")
+    else:
+        print("Enter this code in the AFK Claude app:")
+        print(f"  Pairing code:  {result['code']}")
     print(f"(expires at {result['expires_at']})")
 
 
@@ -268,7 +273,7 @@ def _pairing_code(args: argparse.Namespace) -> None:
         return
 
     relay_url = _derive_http_url(config.relay_url)
-    _print_phone_pairing_code(relay_url, config.device_token)
+    _print_phone_pairing_code(relay_url, config.device_token, getattr(args, "show_relay", False))
 
 
 def _token_set(args: argparse.Namespace) -> None:
@@ -365,7 +370,7 @@ def _setup(args: argparse.Namespace) -> None:
 
     if config is not None:
         relay_url = _derive_http_url(config.relay_url)
-        _print_phone_pairing_code(relay_url, config.device_token)
+        _print_phone_pairing_code(relay_url, config.device_token, getattr(args, "show_relay", False))
         return
 
     # An invitation (--invite) carries the address, so nothing has to be typed or looked up.
@@ -427,7 +432,7 @@ def _setup(args: argparse.Namespace) -> None:
     ws_url = _derive_ws_url(relay_url)
     save_config(args.config_path, CompanionConfig(relay_url=ws_url, device_token=result["token"]))
     print(f"This computer is now connected. Config written to {args.config_path}")
-    _print_phone_pairing_code(relay_url, result["token"])
+    _print_phone_pairing_code(relay_url, result["token"], getattr(args, "show_relay", False))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -464,6 +469,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--invite",
         default=None,
         help="An invitation code (it carries the service address, so no --relay-url is needed)",
+    )
+    setup_parser.add_argument(
+        "--show-relay",
+        action="store_true",
+        help="Also print the service address (only needed for an app build that asks for it)",
     )
     setup_parser.add_argument(
         "--label", default=None, help="Human-readable label for this Mac if it needs a phone's approval (default: hostname)"
@@ -524,6 +534,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--config-path",
         default=DEFAULT_SESSION_REGISTRY_PATH,
         help=f"Path to the companion config file (default: {DEFAULT_SESSION_REGISTRY_PATH})",
+    )
+    pairing_code_parser.add_argument(
+        "--show-relay",
+        action="store_true",
+        help="Also print the service address (only needed for an app build that asks for it)",
     )
     pairing_code_parser.set_defaults(func=_pairing_code)
 
