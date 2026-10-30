@@ -97,6 +97,14 @@ The app is a test version. Updates arrive the same way: a new link (Android) or 
 ## Updating the companion
 
 ```bash
+afk-claude-companion update
+```
+
+It finds the newest version, upgrades whatever way you installed it (Homebrew or pip), and restarts the companion for you. If a session is running it stops and tells you, because a restart cuts a turn in progress; finish the session, or add `--force` to update anyway. `afk-claude-companion update --check` only reports whether a newer version exists, and `--dry-run` shows what it would run.
+
+`update` exists from version 0.3.1. On 0.3.0, update once by hand, and from then on use the command:
+
+```bash
 brew update
 brew upgrade afk-claude-companion
 brew services restart afk-claude-companion
@@ -110,7 +118,7 @@ brew services restart afk-claude-companion
 | "That code is incorrect" when pairing the **phone** | The code expired or was already used. Run `afk-claude-companion pairing-code` on the computer for a new one. |
 | "That code is incorrect, already used, or unknown" in **Settings → Pair a new computer** | That screen only takes a code from `afk-claude-companion setup` on a *different* computer that is waiting to join. To pair a phone, use the first-launch screen instead. |
 | Claude answers **"Not logged in · Please run /login"**, or nothing starts | Claude Code is not signed in on that computer. Make sure `claude --version` works in a terminal there, then run `claude` and sign in. |
-| Opening a project from the app does nothing, or file editing never loads | The companion is out of date. Update it (see above). |
+| Opening a project from the app does nothing, or file editing never loads | The companion is out of date. Run `afk-claude-companion update` (see above). |
 | Everything looks stuck | `brew services restart afk-claude-companion`, then close and reopen the app. |
 
 **On Linux** (the pip route), use the user service instead of `brew services`: `systemctl --user status afk-claude-companion` shows whether it is running, and `systemctl --user restart afk-claude-companion` restarts it. Run the program itself as `~/.afk-claude/bin/afk-claude-companion`.
@@ -156,7 +164,7 @@ loginctl enable-linger "$USER"      # keeps it running when you are logged out
 systemctl --user status afk-claude-companion
 ```
 
-To update later: `~/.afk-claude/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-claude.git@<new version>"`, then `systemctl --user restart afk-claude-companion`. To use Codex as well, add the extra: `pip install "remote-claude-companion[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-claude.git@v0.3.0"`.
+To update later: `~/.afk-claude/bin/afk-claude-companion update` (version 0.3.1 and newer; it restarts the service for you). On 0.3.0, once by hand: `~/.afk-claude/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-claude.git@<new version>"`, then `systemctl --user restart afk-claude-companion`. To use Codex as well, add the extra: `pip install "remote-claude-companion[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-claude.git@v0.3.0"`.
 
 ## Other ways to run it
 

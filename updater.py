@@ -1,0 +1,182 @@
+"""`afk-claude-companion update`: take a new companion version from the command line.
+
+Replaces the by-hand sequence (`brew update && brew upgrade ... && brew services restart ...` on a
+Mac, `pip install --upgrade ... && systemctl --user restart ...` on Linux) with one command that
+works out which of those applies. The steps, in order:
+
+1. find the newest published release (GitHub's public releases API) or take `--to`;
+2. stop if already there (or newer - never downgrades without `--to`);
+3. look at what the running daemon is doing (the same status socket `precheck` reads) and refuse
+   to restart over active sessions unless `--force`, because a restart ends a turn in progress;
+4. upgrade through whatever installed this copy - Homebrew, or pip (a Linux venv or a plain pip
+   install) - and restart the service that runs it (brew services / launchd / systemd user unit);
+5. say plainly what changed, or what to do by hand when the restart could not be done for you.
+
+Only stdlib, like the rest of the CLI (every dependency is one more entry in the Homebrew
+formula). Every outside effect - network, subprocess, the status socket - goes through a small
+function so the tests drive the whole flow without touching any of them.
+"""
+from __future__ import annotations
+
+import importlib.metadata
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Callable, Optional, Sequence
+
+PACKAGE_NAME = "remote-claude-companion"
+BREW_FORMULA = "afk-claude-companion"
+GITHUB_REPO = "Wadosmp4/homebrew-afk-claude"
+LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+PIP_SOURCE = f"git+https://github.com/{GITHUB_REPO}.git"
+SYSTEMD_UNIT = "afk-claude-companion"
+LAUNCHD_LABEL = "com.remoteclaude.companion"
+
+
+class UpdateError(Exception):
+    """Something the user needs to know about, printed without a traceback."""
+
+
+@dataclass
+class Plan:
+    install: str  # "homebrew" | "pip"
+    commands: list[list[str]]  # the upgrade, in order
+    restart: Optional[list[str]]  # None when we do not know how this copy is kept running
+
+
+def installed_version() -> str:
+    try:
+        return importlib.metadata.version(PACKAGE_NAME)
+    except importlib.metadata.PackageNotFoundError:
+        raise UpdateError("This copy is not an installed package, so it cannot update itself.")
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    """'v0.3.1' -> (0, 3, 1). Anything that is not dotted numbers is not a version we can compare."""
+    match = re.fullmatch(r"v?(\d+(?:\.\d+)*)", text.strip())
+    if not match:
+        raise UpdateError(f"Cannot read '{text}' as a version number.")
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def fetch_latest_version(timeout: float = 10.0) -> str:
+    request = urllib.request.Request(
+        LATEST_RELEASE_URL, headers={"Accept": "application/vnd.github+json", "User-Agent": "afk-claude-companion"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            tag = json.loads(response.read().decode("utf-8"))["tag_name"]
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as exc:
+        raise UpdateError(
+            f"Could not look up the newest version ({exc}). Check your connection, or pass --to <version>."
+        )
+    return str(tag).lstrip("v")
+
+
+def detect_install(executable: str = sys.executable, prefix: str = sys.prefix) -> str:
+    """Homebrew keeps its Python environments under a Cellar; anything else was installed with pip."""
+    for path in (executable, prefix):
+        if "/Cellar/" in path or "/opt/homebrew/opt/" in path:
+            return "homebrew"
+    return "pip"
+
+
+def _have(command: str) -> bool:
+    return shutil.which(command) is not None
+
+
+def restart_command(install: str, platform: Optional[str] = None, uid: Optional[int] = None) -> Optional[list[str]]:
+    """The command that restarts the running daemon, or None when nothing we recognise runs it."""
+    platform = platform or sys.platform
+    if install == "homebrew" and _have("brew"):
+        return ["brew", "services", "restart", BREW_FORMULA]
+    if platform.startswith("linux") and _have("systemctl"):
+        return ["systemctl", "--user", "restart", SYSTEMD_UNIT]
+    if platform == "darwin" and _have("launchctl"):
+        return ["launchctl", "kickstart", "-k", f"gui/{os.getuid() if uid is None else uid}/{LAUNCHD_LABEL}"]
+    return None
+
+
+def build_plan(target: str, install: Optional[str] = None, pinned: bool = False) -> Plan:
+    """`pinned` is a version the user asked for with --to; Homebrew can only install what its formula names."""
+    install = install or detect_install()
+    if install == "homebrew":
+        if not _have("brew"):
+            raise UpdateError("This copy came from Homebrew but `brew` is not on your PATH.")
+        if pinned:
+            raise UpdateError("Homebrew installs the version its formula names; --to only works with a pip install.")
+        commands = [["brew", "update"], ["brew", "upgrade", BREW_FORMULA]]
+    else:
+        commands = [[sys.executable, "-m", "pip", "install", "--upgrade", f"{PIP_SOURCE}@v{target}"]]
+    return Plan(install=install, commands=commands, restart=restart_command(install))
+
+
+def active_sessions(read_status: Callable[[], Optional[int]]) -> Optional[int]:
+    """How many sessions the daemon says are active; None when it is not running or does not answer."""
+    try:
+        return read_status()
+    except OSError:
+        return None
+
+
+def run_update(
+    *,
+    to: Optional[str],
+    check_only: bool,
+    force: bool,
+    dry_run: bool,
+    read_status: Callable[[], Optional[int]],
+    run: Callable[[Sequence[str]], int] = lambda command: subprocess.call(list(command)),
+    fetch_latest: Callable[[], str] = fetch_latest_version,
+    current: Callable[[], str] = installed_version,
+    echo: Callable[[str], None] = print,
+    install: Optional[str] = None,
+) -> int:
+    """Returns the process exit code: 0 when done or already current, 1 when the user has to act."""
+    have = current()
+    target = (to or fetch_latest()).lstrip("v")
+
+    if to is None and parse_version(target) <= parse_version(have):
+        echo(f"Already up to date (version {have}).")
+        return 0
+    echo(f"Installed: {have}. Available: {target}." if to is None else f"Installed: {have}. Requested: {target}.")
+    if check_only:
+        echo("Run `afk-claude-companion update` to install it.")
+        return 0
+
+    plan = build_plan(target, install, pinned=to is not None)
+
+    count = active_sessions(read_status)
+    if count and not force:
+        plural = "s" if count != 1 else ""
+        echo(
+            f"{count} session{plural} running right now. Updating restarts the companion, which cuts a turn "
+            "that is in progress. Finish or end them first, or run again with --force."
+        )
+        return 1
+
+    for command in plan.commands:
+        echo("$ " + " ".join(command))
+        if dry_run:
+            continue
+        if run(command) != 0:
+            echo("The upgrade did not finish, so nothing was restarted and the running version is unchanged.")
+            return 1
+
+    if plan.restart is None:
+        echo("Updated. Restart the companion yourself so it starts using the new version.")
+        return 0
+    echo("$ " + " ".join(plan.restart))
+    if dry_run:
+        return 0
+    if run(plan.restart) != 0:
+        echo("Updated, but the restart failed. Restart the companion yourself to start using the new version.")
+        return 1
+    echo(f"Updated to {target}. The app shows your computer Offline for a few seconds while it reconnects.")
+    return 0

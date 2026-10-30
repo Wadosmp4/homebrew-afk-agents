@@ -1,7 +1,7 @@
 """Command-line entry point for the companion, installed as `afk-claude-companion`
 (see the repo-root pyproject.toml's [project.scripts] and the Homebrew formula).
 
-Six subcommands:
+Seven subcommands:
 
 - `run`       - starts the daemon (companion.daemon.main), same as the
   existing `python3 -m companion.daemon`.
@@ -46,6 +46,12 @@ Six subcommands:
   reports "unreachable" plainly (R6) rather than raising or exiting
   nonzero, following hook_bridge.py's own fail-open-on-OSError posture.
 
+- `update`    - take a new companion version from the command line: finds the
+  newest release, refuses to restart over running sessions unless `--force`,
+  upgrades through whatever installed this copy (Homebrew or pip) and
+  restarts the service (brew services / launchd / systemd). See
+  companion/updater.py.
+
 Only stdlib (`urllib`) for the HTTP calls these need - deliberately not
 adding `httpx`/`requests` as a dependency just for this, since every
 dependency here is one more entry in the Homebrew formula's resource list.
@@ -63,7 +69,7 @@ import urllib.error
 import urllib.request
 from typing import Optional, Sequence
 
-from . import hook_bridge
+from . import hook_bridge, updater
 from .invite import looks_like_invite, parse_invite
 from .config import (
     CompanionConfig,
@@ -359,6 +365,33 @@ def _precheck(args: argparse.Namespace) -> None:
     print("This is informational only - `brew upgrade` will proceed regardless of this count.")
 
 
+def _active_sessions_from_daemon(status_socket_path: str) -> Optional[int]:
+    """The running daemon's own count of active sessions (same socket `precheck` reads), or None
+    when it is not running or does not give a usable answer."""
+    try:
+        body = json.loads(hook_bridge.read_unix_socket_response(status_socket_path, timeout=5.0).decode("utf-8"))
+        count = body["active_sessions"]
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
+        return None
+    return count if isinstance(count, int) else None
+
+
+def _update(args: argparse.Namespace) -> None:
+    try:
+        code = updater.run_update(
+            to=args.to,
+            check_only=args.check,
+            force=args.force,
+            dry_run=args.dry_run,
+            read_status=lambda: _active_sessions_from_daemon(args.status_socket_path),
+        )
+    except updater.UpdateError as exc:
+        print(str(exc), file=sys.stderr)
+        code = 1
+    if code:
+        sys.exit(code)
+
+
 def _setup(args: argparse.Namespace) -> None:
     """The one command for any Mac, in any state - already configured,
     an additional Mac joining a phone that's already paired, or the very
@@ -565,6 +598,23 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Path to the running daemon's status socket (default: {DEFAULT_STATUS_SOCKET_PATH})",
     )
     precheck_parser.set_defaults(func=_precheck)
+
+    update_parser = subparsers.add_parser(
+        "update",
+        help="Update the companion to the newest version and restart it (Homebrew or pip installs)",
+    )
+    update_parser.add_argument("--check", action="store_true", help="Only report whether a newer version exists")
+    update_parser.add_argument(
+        "--force", action="store_true", help="Update even if sessions are running (a turn in progress is cut)"
+    )
+    update_parser.add_argument("--dry-run", action="store_true", help="Print what would run without doing it")
+    update_parser.add_argument("--to", metavar="VERSION", help="Install this version instead of the newest (pip installs)")
+    update_parser.add_argument(
+        "--status-socket-path",
+        default=DEFAULT_STATUS_SOCKET_PATH,
+        help=f"Path to the running daemon's status socket (default: {DEFAULT_STATUS_SOCKET_PATH})",
+    )
+    update_parser.set_defaults(func=_update)
 
     return parser
 

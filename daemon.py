@@ -441,7 +441,7 @@ class CompanionDaemon:
                         logger.error(
                             "relay rejected this companion's connection for being below "
                             "the supported version floor - it will NOT retry until "
-                            "upgraded and restarted: %s",
+                            "upgraded and restarted (run `afk-claude-companion update`): %s",
                             exc.reason,
                         )
                         await self._stop_event.wait()
