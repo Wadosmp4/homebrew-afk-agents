@@ -237,6 +237,16 @@ def test_update_config_field_sets_only_the_named_column(tmp_path):
     assert loaded.observe_entrypoints == ["claude"]
 
 
+def test_update_config_field_rejects_a_name_that_is_not_a_config_field(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    save_config(path, CompanionConfig(relay_url="ws://x/ws/companion", device_token="t"))
+
+    with pytest.raises(ValueError, match="not a config field"):
+        update_config_field(path, **{"device_token = 'x', relay_url": "y"})
+
+    assert load_config(path).device_token == "t"
+
+
 def test_update_config_field_does_not_clobber_a_concurrent_change_to_a_different_field(tmp_path):
     """The exact race the finding describes: two independent single-field
     updates for different columns, in either order, must both survive -

@@ -275,6 +275,9 @@ def update_config_field(path: str, **fields: Any) -> None:
     set. Raises the same way save_config does if the row doesn't exist
     yet (a caller that needs to distinguish that case, like `token set`,
     should call load_config first purely as an existence check)."""
+    unknown = [name for name in fields if name not in _CONFIG_FIELDS]
+    if unknown:
+        raise ValueError(f"not a config field: {', '.join(unknown)}")
     set_clause = ", ".join(f"{name} = ?" for name in fields)
     values = tuple(_to_column_value(name, value) for name, value in fields.items())
     with contextlib.closing(_connect(path)) as conn, conn:

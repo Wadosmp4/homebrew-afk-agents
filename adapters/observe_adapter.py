@@ -50,7 +50,7 @@ from .. import auto_approve as approval_policy
 from .. import risk_judge
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
-from .events import Event, EventSequencer, truncate_tool_result_content
+from .events import TRANSIENT_EVENT_TYPES, Event, EventSequencer, truncate_tool_result_content
 
 logger = logging.getLogger(__name__)
 
@@ -843,7 +843,12 @@ _ALWAYS_FORWARD_TYPES = frozenset(
         # dashboard would never learn it was resolved, reintroducing the
         # exact "looks pending forever" bug R5/R6 exist to fix.
         "permission_resolved",
+        # Answers to something the phone asked for ("Catch me up"). Gated on `opened` they would be dropped
+        # whenever the phone asks before it has opened the session. The transient types (file, folder, diff and
+        # branch answers) are the other answers of this kind.
+        "session_digest",
     }
+    | TRANSIENT_EVENT_TYPES
 )
 
 

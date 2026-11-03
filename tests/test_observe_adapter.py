@@ -150,6 +150,22 @@ async def test_content_events_are_not_forwarded_until_the_session_is_opened(adap
 
 
 @pytest.mark.asyncio
+async def test_answers_to_a_request_are_forwarded_even_before_the_session_is_opened(adapter, tmp_path):
+    """A digest, a file, a folder listing or a branch list is something the phone asked for, so dropping it because
+    the session was never opened would leave the request unanswered."""
+    project_dir = tmp_path / "projects" / "my-repo"
+    project_dir.mkdir()
+    (project_dir / "session-asked.jsonl").touch()
+    await _wait_until(lambda: "session-asked" in adapter.discover_sessions())
+    events = adapter.subscribe("session-asked")
+    assert (await events.__anext__()).type == "session_started"
+
+    for type_ in ("session_digest", "file_content", "project_files", "git_diff", "branches"):
+        adapter.emit_custom("session-asked", type_)
+        assert (await events.__anext__()).type == type_
+
+
+@pytest.mark.asyncio
 async def test_session_started_is_re_announced_with_cwd_once_known_even_if_unopened(adapter, tmp_path):
     """The Sessions list needs a project name (R: 'name would be good to
     have to differentiate') even before the phone opens the session - cwd
