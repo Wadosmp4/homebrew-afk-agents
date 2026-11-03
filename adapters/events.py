@@ -122,6 +122,13 @@ EVENT_TYPES = frozenset(
         # always-emit-a-result shape as git_status/git_diff above, except
         # a rejection is a specific `reason` (never a silent drop - KTD10).
         "file_content",
+        # One folder of the session's project (daemon.py's _handle_list_project_files): {ok, path, entries,
+        # truncated, is_git_repo, reason}. Same request/response-on-the-session-stream shape as git_status.
+        "project_files",
+        # The session folder's local branches (daemon.py's _handle_list_branches) and the outcome of a branch
+        # switch (_handle_switch_branch): request/response on the session stream, like git_status.
+        "branches",
+        "branch_switched",
         # Quick-Edit Changed Files plan: write_session_file's result -
         # {ok, reason} alongside the requested `path`. A success carries
         # no content back (the client already has what it just sent);
@@ -165,6 +172,23 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Answers to a request the phone made on the session's stream (git, files, branches). They carry things like a whole
+# file's text, a diff or a folder listing, so the relay must deliver them live but never store them: a stored copy
+# would keep the content in the relay's database, and a burst of them would push real conversation out of the
+# 500-event replay window. See relay/gateway.py's `_on_event`.
+TRANSIENT_EVENT_TYPES = frozenset(
+    {
+        "git_status",
+        "git_diff",
+        "file_content",
+        "project_files",
+        "write_session_file",
+        "branches",
+        "branch_switched",
+    }
+)
+
+
 @dataclass(frozen=True)
 class Event:
     session_id: str
@@ -174,13 +198,16 @@ class Event:
     data: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        wire = {
             "session_id": self.session_id,
             "event_id": self.event_id,
             "type": self.type,
             "timestamp": self.timestamp,
             "data": self.data,
         }
+        if self.type in TRANSIENT_EVENT_TYPES:
+            wire["transient"] = True
+        return wire
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Event":

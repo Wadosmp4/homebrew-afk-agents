@@ -33,13 +33,14 @@ from claude_agent_sdk import RateLimitEvent, RateLimitInfo, TaskNotificationMess
 from companion.adapters.codex_adapter import CodexAdapter
 from companion.adapters.observe_adapter import KNOWN_ENTRYPOINTS, ObserveAdapter
 from companion.adapters.sdk_adapter import SDKAdapter
-from companion.config import CompanionConfig, load_config
+from companion.config import CompanionConfig, load_config, save_config
 from companion.daemon import COMPANION_VERSION, CompanionDaemon
 from companion import git_status, session_registry
 from companion.tests.test_codex_adapter import FakeCodexClient, _rate_limits_notification
 from companion.tests.test_sdk_adapter import _STOP, FakeSDKClient
 from relay import auth
-from relay.app import MIN_SUPPORTED_PHONE_VERSION, create_app
+from relay.app import create_app
+from relay.settings import MIN_SUPPORTED_PHONE_VERSION
 
 
 def _free_port() -> int:
@@ -887,6 +888,15 @@ class _FakePhone:
 
     async def close(self) -> None:
         await self._ws.close()
+
+
+async def _set_token_on_the_computer(daemon, which: str, token: str) -> None:
+    """What `afk-claude-companion token set claude|codex` does at the computer's own terminal - the only way a
+    personal token gets in (one sent from the phone is refused, see the refusal tests below). Done here directly
+    on the running daemon's config, then saved, so the settings handlers see it."""
+    field = "personal_oauth_token" if which == "claude" else "codex_personal_api_key"
+    setattr(daemon.config, field, token)
+    await asyncio.to_thread(save_config, daemon.config_path, daemon.config)
 
 
 @pytest_asyncio.fixture
@@ -3430,35 +3440,39 @@ async def test_get_account_settings_action_reports_the_current_defaults(running_
 
 
 @pytest.mark.asyncio
-async def test_set_personal_account_token_persists_and_reports_configured(running_daemon, phone_token):
-    daemon, port, _fake_clients = running_daemon
-    phone = await _FakePhone.connect(port, phone_token)
-    try:
-        await phone.send_action({"kind": "set_personal_account_token", "token": "sk-ant-oat-test-token"})
+async def test_a_claude_token_action_is_refused_not_stored_and_not_logged(running_daemon, caplog):
+    """The relay refuses credentials too (so these never arrive through it); this is the computer's own refusal,
+    for a relay that predates that check: a personal token is set only at the computer's own terminal. Called on
+    the daemon directly because the relay in this fixture would stop the action first."""
+    daemon, _port, _fake_clients = running_daemon
+    replies = []
 
-        confirm = await phone.next_event()
-        assert confirm["type"] == "account_settings"
-        assert confirm["data"]["personal_configured"] is True
-        # The raw token value never rides this confirmation.
-        assert "token" not in confirm["data"]
-        assert daemon.config.personal_oauth_token == "sk-ant-oat-test-token"
+    async def record_reply(ws):
+        replies.append("account_settings")
 
-        persisted = load_config(daemon.config_path)
-        assert persisted.personal_oauth_token == "sk-ant-oat-test-token"
-    finally:
-        await phone.close()
+    daemon._handle_get_account_settings = record_reply
+    with caplog.at_level("WARNING"):
+        await daemon._dispatch_action(object(), {"kind": "set_personal_account_token", "token": "sk-ant-oat-test-token"})
+
+    assert replies == ["account_settings"]  # the phone is told the unchanged state, nothing else
+    assert daemon.config.personal_oauth_token is None
+    with pytest.raises(FileNotFoundError):  # nothing was saved at all
+        load_config(daemon.config_path)
+    assert "sk-ant-oat-test-token" not in caplog.text
+    assert "refused set_personal_account_token" in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_set_personal_account_token_rejects_empty_or_whitespace(running_daemon, phone_token):
+async def test_a_token_set_on_the_computer_is_reported_configured_without_its_value(running_daemon, phone_token):
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_personal_account_token", "token": "   "})
+        await _set_token_on_the_computer(daemon, "claude", "sk-ant-oat-test-token")
+        await phone.send_action({"kind": "get_account_settings"})
 
         confirm = await phone.next_event()
-        assert confirm["data"]["personal_configured"] is False
-        assert daemon.config.personal_oauth_token is None
+        assert confirm["data"]["personal_configured"] is True
+        assert "sk-ant-oat-test-token" not in str(confirm)
     finally:
         await phone.close()
 
@@ -3468,8 +3482,7 @@ async def test_set_active_account_switches_once_a_token_is_configured(running_da
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_personal_account_token", "token": "sk-ant-oat-test-token"})
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "claude", "sk-ant-oat-test-token")
 
         await phone.send_action({"kind": "set_active_account", "active_account": "personal"})
 
@@ -3513,8 +3526,7 @@ async def test_clear_personal_account_token_removes_it_and_reports_unconfigured(
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_personal_account_token", "token": "sk-ant-oat-test-token"})
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "claude", "sk-ant-oat-test-token")
 
         await phone.send_action({"kind": "clear_personal_account_token"})
 
@@ -3538,8 +3550,7 @@ async def test_clear_personal_account_token_resets_active_account_when_it_was_pe
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_personal_account_token", "token": "sk-ant-oat-test-token"})
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "claude", "sk-ant-oat-test-token")
         await phone.send_action({"kind": "set_active_account", "active_account": "personal"})
         await phone.next_event()
 
@@ -3558,8 +3569,7 @@ async def test_clear_personal_account_token_leaves_vscode_active_account_untouch
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_personal_account_token", "token": "sk-ant-oat-test-token"})
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "claude", "sk-ant-oat-test-token")
 
         await phone.send_action({"kind": "clear_personal_account_token"})
 
@@ -3593,37 +3603,38 @@ async def test_get_account_settings_action_reports_codex_defaults_too(running_da
 
 
 @pytest.mark.asyncio
-async def test_set_personal_codex_account_token_persists_and_reports_configured(running_daemon, phone_token):
-    daemon, port, _fake_clients = running_daemon
-    phone = await _FakePhone.connect(port, phone_token)
-    try:
-        await phone.send_action(
-            {"kind": "set_personal_codex_account_token", "token": "sk-codex-test-token"}
+async def test_a_codex_key_action_is_refused_not_stored_and_not_logged(running_daemon, caplog):
+    daemon, _port, _fake_clients = running_daemon
+    replies = []
+
+    async def record_reply(ws):
+        replies.append("account_settings")
+
+    daemon._handle_get_account_settings = record_reply
+    with caplog.at_level("WARNING"):
+        await daemon._dispatch_action(
+            object(), {"kind": "set_personal_codex_account_token", "token": "sk-codex-test-token"}
         )
 
-        confirm = await phone.next_event()
-        assert confirm["type"] == "account_settings"
-        assert confirm["data"]["codex_personal_configured"] is True
-        # The raw token value never rides this confirmation.
-        assert "token" not in confirm["data"]
-        assert daemon.config.codex_personal_api_key == "sk-codex-test-token"
-
-        persisted = load_config(daemon.config_path)
-        assert persisted.codex_personal_api_key == "sk-codex-test-token"
-    finally:
-        await phone.close()
+    assert replies == ["account_settings"]
+    assert daemon.config.codex_personal_api_key is None
+    with pytest.raises(FileNotFoundError):  # nothing was saved at all
+        load_config(daemon.config_path)
+    assert "sk-codex-test-token" not in caplog.text
+    assert "refused set_personal_codex_account_token" in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_set_personal_codex_account_token_rejects_empty_or_whitespace(running_daemon, phone_token):
+async def test_a_key_set_on_the_computer_is_reported_configured_without_its_value(running_daemon, phone_token):
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_personal_codex_account_token", "token": "   "})
+        await _set_token_on_the_computer(daemon, "codex", "sk-codex-test-token")
+        await phone.send_action({"kind": "get_account_settings"})
 
         confirm = await phone.next_event()
-        assert confirm["data"]["codex_personal_configured"] is False
-        assert daemon.config.codex_personal_api_key is None
+        assert confirm["data"]["codex_personal_configured"] is True
+        assert "sk-codex-test-token" not in str(confirm)
     finally:
         await phone.close()
 
@@ -3633,8 +3644,7 @@ async def test_clear_personal_codex_account_token_removes_it_and_reports_unconfi
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_personal_codex_account_token", "token": "codex-test-key"})
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "codex", "codex-test-key")
 
         await phone.send_action({"kind": "clear_personal_codex_account_token"})
 
@@ -3656,8 +3666,7 @@ async def test_clear_personal_codex_account_token_resets_active_account_when_it_
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_personal_codex_account_token", "token": "codex-test-key"})
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "codex", "codex-test-key")
         await phone.send_action({"kind": "set_active_codex_account", "codex_active_account": "personal"})
         await phone.next_event()
 
@@ -3679,12 +3688,10 @@ async def test_clear_personal_codex_account_token_never_touches_claudes_own_fiel
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_personal_account_token", "token": "sk-ant-oat-claude-token"})
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "claude", "sk-ant-oat-claude-token")
         await phone.send_action({"kind": "set_active_account", "active_account": "personal"})
         await phone.next_event()
-        await phone.send_action({"kind": "set_personal_codex_account_token", "token": "codex-test-key"})
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "codex", "codex-test-key")
 
         await phone.send_action({"kind": "clear_personal_codex_account_token"})
 
@@ -3702,10 +3709,7 @@ async def test_set_active_codex_account_switches_once_a_token_is_configured(runn
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action(
-            {"kind": "set_personal_codex_account_token", "token": "sk-codex-test-token"}
-        )
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "codex", "sk-codex-test-token")
 
         await phone.send_action(
             {"kind": "set_active_codex_account", "codex_active_account": "personal"}
@@ -3761,10 +3765,7 @@ async def test_setting_codexs_personal_token_and_active_account_leaves_claudes_o
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action(
-            {"kind": "set_personal_codex_account_token", "token": "sk-codex-test-token"}
-        )
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "codex", "sk-codex-test-token")
         await phone.send_action(
             {"kind": "set_active_codex_account", "codex_active_account": "personal"}
         )
@@ -3788,8 +3789,7 @@ async def test_setting_claudes_personal_token_and_active_account_leaves_codexs_o
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_personal_account_token", "token": "sk-ant-oat-test-token"})
-        await phone.next_event()
+        await _set_token_on_the_computer(daemon, "claude", "sk-ant-oat-test-token")
         await phone.send_action({"kind": "set_active_account", "active_account": "personal"})
         await phone.next_event()
 
@@ -4316,10 +4316,11 @@ def test_redact_secrets_passes_through_non_string_leaf_values():
 
 
 def test_scrub_action_for_logging_redacts_a_raw_token_field():
-    """KTD4: a pasted token rides straight in set_personal_account_token's
-    action dict, before it's ever written to self.config - _redact_secrets
-    (keyed on already-configured values) can't catch it, so the generic
-    action-failure logger needs its own scrub."""
+    """KTD4: a token field in an action dict (older phones sent one in
+    set_personal_account_token, which is now refused) was never written to
+    self.config - _redact_secrets (keyed on already-configured values)
+    can't catch it, so the generic action-failure logger keeps its own
+    scrub as defence in depth."""
     action = {"kind": "set_personal_account_token", "device_id": "mac-1", "token": "sk-ant-oat-not-yet-saved"}
 
     assert _scrub_action_for_logging(action) == {
@@ -5489,3 +5490,236 @@ async def test_compose_handoff_diff_falls_back_to_a_file_list_summary_over_the_c
     assert "20000-character handoff cap" in diff_text
     assert "- big.txt" in diff_text
     assert "diff --git" not in diff_text  # the actual diff content itself never leaks through
+
+
+# --- list_project_files: browsing the whole project, a folder at a time ---------------------------------
+
+
+def _make_git_project(tmp_path):
+    import subprocess
+
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
+    (project / "src" / "app.py").write_text("print('hi')\n")
+    (project / "README.md").write_text("hello\n")
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "t@example.com"],
+        ["config", "user.name", "T"],
+        ["add", "."],
+        ["commit", "-q", "-m", "initial"],
+    ):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+    (project / "README.md").write_text("hello, edited\n")
+    return project
+
+
+async def _next_event_of_type(phone, event_type, timeout=3.0):
+    while True:
+        event = await phone.next_event(timeout=timeout)
+        if event["type"] == event_type:
+            return event
+
+
+@pytest.mark.asyncio
+async def test_list_project_files_sends_the_session_folder_with_changes_marked(running_daemon, phone_token, tmp_path):
+    daemon, port, _fake_clients = running_daemon
+    project = _make_git_project(tmp_path)
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": str(project)})
+        session_id = (await phone.next_event())["session_id"]
+
+        await phone.send_action({"kind": "list_project_files", "session_id": session_id})
+        event = await _next_event_of_type(phone, "project_files")
+
+        assert event["session_id"] == session_id
+        assert event["data"]["ok"] is True
+        assert event["data"]["path"] == ""
+        assert event["data"]["is_git_repo"] is True
+        entries = {e["name"]: e for e in event["data"]["entries"]}
+        assert entries["src"]["kind"] == "dir" and entries["src"]["has_changes"] is False
+        assert entries["README.md"]["kind"] == "file" and entries["README.md"]["change"] == "M"
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_list_project_files_for_a_subfolder_lists_only_that_folder(running_daemon, phone_token, tmp_path):
+    daemon, port, _fake_clients = running_daemon
+    project = _make_git_project(tmp_path)
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": str(project)})
+        session_id = (await phone.next_event())["session_id"]
+
+        await phone.send_action({"kind": "list_project_files", "session_id": session_id, "path": "src"})
+        event = await _next_event_of_type(phone, "project_files")
+
+        assert event["data"]["path"] == "src"
+        assert [e["name"] for e in event["data"]["entries"]] == ["app.py"]
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_list_project_files_refuses_a_path_outside_the_project_and_still_answers(
+    running_daemon, phone_token, tmp_path
+):
+    daemon, port, _fake_clients = running_daemon
+    project = _make_git_project(tmp_path)
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": str(project)})
+        session_id = (await phone.next_event())["session_id"]
+
+        await phone.send_action({"kind": "list_project_files", "session_id": session_id, "path": "../.."})
+        event = await _next_event_of_type(phone, "project_files")
+
+        assert event["data"]["ok"] is False
+        assert event["data"]["reason"] == "path_escape"
+        assert event["data"]["entries"] == []
+    finally:
+        await phone.close()
+
+
+# --- list_branches / switch_branch ------------------------------------------------------------------------
+
+
+def _git_in(project, *args):
+    import subprocess
+
+    return subprocess.run(["git", *args], cwd=project, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.mark.asyncio
+async def test_list_branches_sends_the_branches_and_marks_the_current_one(running_daemon, phone_token, tmp_path):
+    daemon, port, _fake_clients = running_daemon
+    project = _make_git_project(tmp_path)
+    _git_in(project, "branch", "feature/login")
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": str(project)})
+        session_id = (await phone.next_event())["session_id"]
+
+        await phone.send_action({"kind": "list_branches", "session_id": session_id})
+        event = await _next_event_of_type(phone, "branches")
+
+        assert event["data"]["ok"] is True and event["data"]["is_git_repo"] is True
+        assert event["data"]["current"] == _git_in(project, "rev-parse", "--abbrev-ref", "HEAD")
+        assert "feature/login" in event["data"]["branches"]
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_switch_branch_checks_the_branch_out_and_reports_it(running_daemon, phone_token, tmp_path):
+    daemon, port, _fake_clients = running_daemon
+    project = _make_git_project(tmp_path)
+    _git_in(project, "branch", "feature/login")
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": str(project)})
+        session_id = (await phone.next_event())["session_id"]
+
+        await phone.send_action({"kind": "switch_branch", "session_id": session_id, "name": "feature/login"})
+        event = await _next_event_of_type(phone, "branch_switched")
+
+        assert event["data"]["ok"] is True and event["data"]["branch"] == "feature/login"
+        assert _git_in(project, "rev-parse", "--abbrev-ref", "HEAD") == "feature/login"
+        # the uncommitted edit that _make_git_project leaves in README.md came along, untouched
+        assert (project / "README.md").read_text() == "hello, edited\n"
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_switch_branch_can_create_a_branch(running_daemon, phone_token, tmp_path):
+    daemon, port, _fake_clients = running_daemon
+    project = _make_git_project(tmp_path)
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": str(project)})
+        session_id = (await phone.next_event())["session_id"]
+
+        await phone.send_action(
+            {"kind": "switch_branch", "session_id": session_id, "name": "feature/new", "create": True}
+        )
+        event = await _next_event_of_type(phone, "branch_switched")
+
+        assert event["data"]["ok"] is True and event["data"]["created"] is True
+        assert _git_in(project, "rev-parse", "--abbrev-ref", "HEAD") == "feature/new"
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_switch_branch_that_would_overwrite_changes_is_refused_with_the_reason(
+    running_daemon, phone_token, tmp_path
+):
+    daemon, port, _fake_clients = running_daemon
+    project = _make_git_project(tmp_path)
+    start = _git_in(project, "rev-parse", "--abbrev-ref", "HEAD")
+    _git_in(project, "stash")
+    _git_in(project, "checkout", "-q", "-b", "rewrite")
+    (project / "README.md").write_text("a rewritten readme\n")
+    _git_in(project, "commit", "-q", "-am", "rewrite")
+    _git_in(project, "checkout", "-q", start)
+    _git_in(project, "stash", "pop")  # README.md is edited again, differently from `rewrite`
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": str(project)})
+        session_id = (await phone.next_event())["session_id"]
+
+        await phone.send_action({"kind": "switch_branch", "session_id": session_id, "name": "rewrite"})
+        event = await _next_event_of_type(phone, "branch_switched")
+
+        assert event["data"]["ok"] is False
+        assert event["data"]["reason"] == "would_overwrite_changes"
+        assert _git_in(project, "rev-parse", "--abbrev-ref", "HEAD") == start
+        assert (project / "README.md").read_text() == "hello, edited\n"
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_switch_branch_without_a_name_is_refused_and_still_answers(running_daemon, phone_token, tmp_path):
+    daemon, port, _fake_clients = running_daemon
+    project = _make_git_project(tmp_path)
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": str(project)})
+        session_id = (await phone.next_event())["session_id"]
+
+        await phone.send_action({"kind": "switch_branch", "session_id": session_id})
+        event = await _next_event_of_type(phone, "branch_switched")
+
+        assert event["data"]["ok"] is False and event["data"]["reason"] == "invalid_name"
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_switch_branch_is_refused_for_a_session_running_somewhere_else(running_daemon, phone_token, tmp_path):
+    daemon, port, fake_clients = running_daemon
+    project = _make_git_project(tmp_path)
+    _git_in(project, "branch", "feature/login")
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        transcripts = daemon.observe_adapter.projects_dir / "my-repo"
+        transcripts.mkdir(parents=True, exist_ok=True)
+        (transcripts / "session-observed.jsonl").write_text(
+            json.dumps({"cwd": str(project), "type": "user", "message": {"role": "user", "content": "hi"}}) + "\n"
+        )
+        started = await phone.next_event(timeout=3.0)
+        assert started["data"]["mode"] == "observe_only"
+        await phone.send_action({"kind": "open_session", "session_id": "session-observed"})
+
+        await phone.send_action({"kind": "switch_branch", "session_id": "session-observed", "name": "feature/login"})
+        event = await _next_event_of_type(phone, "branch_switched")
+
+        assert event["data"]["ok"] is False and event["data"]["reason"] == "observed_session"
+        assert _git_in(project, "rev-parse", "--abbrev-ref", "HEAD") != "feature/login"
+        assert fake_clients == {}
+    finally:
+        await phone.close()

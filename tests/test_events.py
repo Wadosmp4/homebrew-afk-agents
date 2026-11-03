@@ -79,3 +79,23 @@ def test_truncate_non_string_non_list_content_passes_through():
 
 def test_truncate_none_content_passes_through():
     assert truncate_tool_result_content(None) is None
+
+
+def test_answers_to_phone_requests_are_marked_transient_on_the_wire_and_conversation_is_not():
+    from companion.adapters.events import TRANSIENT_EVENT_TYPES
+
+    sequencer = EventSequencer("s1")
+    for event_type in sorted(TRANSIENT_EVENT_TYPES):
+        assert sequencer.emit(event_type).to_dict()["transient"] is True, event_type
+    for event_type in ("assistant_message", "tool_call", "tool_result", "user_message", "permission_request", "error"):
+        assert "transient" not in sequencer.emit(event_type).to_dict(), event_type
+
+
+def test_a_transient_event_survives_a_round_trip_through_the_wire_form():
+    sequencer = EventSequencer("s1")
+    wire = sequencer.emit("file_content", path="a.txt", ok=True, content="x").to_dict()
+
+    restored = Event.from_dict(wire)
+
+    assert restored.type == "file_content" and restored.data["content"] == "x"
+

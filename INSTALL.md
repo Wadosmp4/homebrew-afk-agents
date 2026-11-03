@@ -73,7 +73,19 @@ Claude Code works out of the box. Codex sessions are optional and need an extra 
 python3 -m venv ~/.afk-claude && ~/.afk-claude/bin/pip install "remote-claude-companion[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-claude.git"
 ```
 
-(See [Linux without Homebrew](#linux-without-homebrew-recommended-on-linux) for running it.) Then sign in to Codex on that computer, or add an OpenAI key under **Settings → Codex → My key** in the app. If you only use Claude, skip this: picking Codex in the app will say it couldn't start.
+(See [Linux without Homebrew](#linux-without-homebrew-recommended-on-linux) for running it.) Then sign in to Codex on that computer, or give it its own OpenAI key (see [A separate login or key](#a-separate-login-or-key-optional)). If you only use Claude, skip this: picking Codex in the app will say it couldn't start.
+
+## A separate login or key (optional)
+
+By default sessions use whatever Claude Code or Codex is already signed in with on that computer. If you want sessions started from the app to use a different Claude login or a separate OpenAI key, set it **on the computer**, in its own terminal:
+
+```bash
+claude setup-token                       # prints a token for a second Claude login
+afk-claude-companion token set claude    # paste it when asked (the input is hidden)
+afk-claude-companion token set codex     # the same, for an OpenAI key
+```
+
+Then restart the companion. In the app, **Settings → Claude account for new sessions** lets you choose between the computer's own login and this one. The token or key is stored on that computer only: the app never asks for it, never sends it, and the relay refuses any message that carries one.
 
 ## Adding another computer
 

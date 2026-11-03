@@ -7,7 +7,17 @@ import subprocess
 
 import pytest
 
-from companion.git_status import get_diff, get_file_content, get_status, write_session_file
+from companion import git_status
+from companion.git_status import (
+    MAX_FILE_BYTES,
+    get_diff,
+    get_file_content,
+    get_status,
+    list_branches,
+    list_directory,
+    switch_branch,
+    write_session_file,
+)
 
 
 def _git(cwd, *args) -> None:
@@ -156,18 +166,74 @@ def test_get_file_content_rejects_a_path_traversal_attempt_before_reading_anythi
     assert result.content is None
 
 
-def test_get_file_content_rejects_a_real_file_git_status_does_not_report_as_changed(repo):
+def test_get_file_content_reads_a_tracked_file_that_has_no_changes(repo):
     (repo / "untouched.txt").write_text("never modified\n")
     _git(repo, "add", "untouched.txt")
     _git(repo, "commit", "-q", "-m", "add untouched.txt")
 
     result = get_file_content(str(repo), "untouched.txt")
 
+    assert result.ok is True
+    assert result.content == "never modified\n"
+
+
+def test_get_file_content_refuses_a_git_ignored_file_such_as_a_dotenv(repo):
+    (repo / ".gitignore").write_text(".env\n")
+    (repo / ".env").write_text("SECRET=1\n")
+
+    result = get_file_content(str(repo), ".env")
+
     assert result.ok is False
-    assert result.reason == "not_changed"
+    assert result.reason == "not_in_project"
     assert result.content is None
 
 
+def test_get_file_content_refuses_anything_inside_dot_git(repo):
+    result = get_file_content(str(repo), ".git/config")
+
+    assert result.ok is False
+    assert result.reason == "not_in_project"
+
+
+def test_get_file_content_refuses_a_file_over_the_size_limit(repo):
+    (repo / "huge.txt").write_text("x" * (MAX_FILE_BYTES + 1))
+
+    result = get_file_content(str(repo), "huge.txt")
+
+    assert result.ok is False
+    assert result.reason == "too_large"
+
+
+def test_get_file_content_flags_an_unchanged_binary_file_too(repo):
+    (repo / "logo.png").write_bytes(b"\x89PNG\x00\x01\x02")
+    _git(repo, "add", "logo.png")
+    _git(repo, "commit", "-q", "-m", "add logo")
+
+    result = get_file_content(str(repo), "logo.png")
+
+    assert result.ok is False
+    assert result.reason == "binary"
+
+
+def test_get_file_content_refuses_a_symlink_that_leaves_the_project(repo, tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("not part of the project\n")
+    (repo / "link.txt").symlink_to(outside)
+
+    result = get_file_content(str(repo), "link.txt")
+
+    assert result.ok is False
+    assert result.reason == "path_escape"
+
+
+def test_get_file_content_in_a_folder_that_is_not_a_git_repo_reads_files_but_not_node_modules(tmp_path):
+    (tmp_path / "notes.txt").write_text("plain folder\n")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "dep.js").write_text("module.exports = 1\n")
+
+    assert get_file_content(str(tmp_path), "notes.txt").content == "plain folder\n"
+    refused = get_file_content(str(tmp_path), "node_modules/dep.js")
+    assert refused.ok is False and refused.reason == "not_in_project"
 def test_get_file_content_flags_a_binary_changed_file_instead_of_returning_content(repo):
     (repo / "image.png").write_bytes(bytes([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02, 0x03]))
 
@@ -229,20 +295,48 @@ def test_write_session_file_rejects_a_path_traversal_attempt_without_touching_th
     assert outside_secret.read_text() == "original\n"
 
 
-def test_write_session_file_rejects_a_file_not_reported_as_changed_without_touching_it(repo):
+def test_write_session_file_edits_a_tracked_file_that_has_no_changes(repo):
     (repo / "untouched.txt").write_text("never modified\n")
     _git(repo, "add", "untouched.txt")
     _git(repo, "commit", "-q", "-m", "add untouched.txt")
 
     result = write_session_file(
-        str(repo), "untouched.txt", previous_content="never modified\n", new_content="sneaky edit\n"
+        str(repo), "untouched.txt", previous_content="never modified\n", new_content="now edited\n"
+    )
+
+    assert result.ok is True
+    assert (repo / "untouched.txt").read_text() == "now edited\n"
+
+
+def test_write_session_file_refuses_an_ignored_file_without_touching_it(repo):
+    (repo / ".gitignore").write_text(".env\n")
+    (repo / ".env").write_text("SECRET=1\n")
+
+    result = write_session_file(str(repo), ".env", previous_content="SECRET=1\n", new_content="SECRET=2\n")
+
+    assert result.ok is False
+    assert result.reason == "not_in_project"
+    assert (repo / ".env").read_text() == "SECRET=1\n"
+
+
+def test_write_session_file_refuses_to_write_inside_dot_git(repo):
+    original = (repo / ".git" / "HEAD").read_text()
+
+    result = write_session_file(str(repo), ".git/HEAD", previous_content=original, new_content="ref: refs/heads/x\n")
+
+    assert result.ok is False
+    assert result.reason == "not_in_project"
+    assert (repo / ".git" / "HEAD").read_text() == original
+
+
+def test_write_session_file_refuses_new_content_over_the_size_limit(repo):
+    result = write_session_file(
+        str(repo), "committed.txt", previous_content="original\n", new_content="x" * (MAX_FILE_BYTES + 1)
     )
 
     assert result.ok is False
-    assert result.reason == "not_changed"
-    assert (repo / "untouched.txt").read_text() == "never modified\n"
-
-
+    assert result.reason == "too_large"
+    assert (repo / "committed.txt").read_text() == "original\n"
 def test_get_file_content_reports_read_failed_for_a_non_utf8_file_instead_of_crashing(repo):
     """code-review finding (P1): a changed file with non-UTF-8 bytes but no
     NUL byte isn't caught by get_diff's binary heuristic (which looks for
@@ -286,3 +380,586 @@ def test_write_session_file_rejects_a_deleted_file_without_recreating_it(repo):
     assert result.ok is False
     assert result.reason == "deleted"
     assert not (repo / "to_delete.txt").exists()
+
+
+# --- diff of a file with no changes ------------------------------------------
+
+
+def test_diff_for_a_tracked_file_with_no_changes_is_empty_not_the_whole_file_as_new(repo):
+    result = get_diff(str(repo), "committed.txt")
+
+    assert result.is_git_repo is True
+    assert result.is_binary is False
+    assert result.diff is None
+
+
+# --- status and listing relative to a session folder inside the repository ---
+
+
+def test_status_paths_are_relative_to_a_session_folder_below_the_repo_root(repo):
+    (repo / "sub").mkdir()
+    (repo / "sub" / "inner.txt").write_text("inside\n")
+    (repo / "outside.txt").write_text("elsewhere in the repo\n")
+
+    status = get_status(str(repo / "sub"))
+
+    assert status.added == ["inner.txt"]  # not "sub/inner.txt", and not the change outside the session folder
+
+
+# --- list_directory ----------------------------------------------------------
+
+
+def _names(listing):
+    return [(e.name, e.kind) for e in listing.entries]
+
+
+def test_listing_the_top_shows_folders_first_then_files_with_changes_marked(repo):
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("print('hi')\n")
+    _git(repo, "add", "src/app.py")
+    _git(repo, "commit", "-q", "-m", "add src")
+    (repo / "committed.txt").write_text("edited\n")  # modified
+    (repo / "new.txt").write_text("brand new\n")  # untracked
+
+    listing = list_directory(str(repo))
+
+    assert listing.ok is True and listing.is_git_repo is True and listing.path == ""
+    assert _names(listing) == [("src", "dir"), ("committed.txt", "file"), ("new.txt", "file")]
+    changes = {e.name: e.change for e in listing.entries}
+    assert changes["committed.txt"] == "M" and changes["new.txt"] == "A"
+    assert [e.has_changes for e in listing.entries if e.kind == "dir"] == [False]
+
+
+def test_a_folder_is_marked_when_something_below_it_changed(repo):
+    (repo / "src" / "deep").mkdir(parents=True)
+    (repo / "src" / "deep" / "a.py").write_text("a\n")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "readme.md").write_text("docs\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "tree")
+    (repo / "src" / "deep" / "a.py").write_text("changed\n")
+
+    top = {e.name: e.has_changes for e in list_directory(str(repo)).entries if e.kind == "dir"}
+    inner = {e.name: e.has_changes for e in list_directory(str(repo), "src").entries if e.kind == "dir"}
+
+    assert top == {"docs": False, "src": True}
+    assert inner == {"deep": True}
+
+
+def test_listing_a_subfolder_shows_only_its_own_contents(repo):
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("a\n")
+    (repo / "src" / "util.py").write_text("u\n")
+
+    listing = list_directory(str(repo), "src")
+
+    assert listing.path == "src"
+    assert _names(listing) == [("app.py", "file"), ("util.py", "file")]
+
+
+def test_listing_leaves_out_git_ignored_files_and_folders(repo):
+    (repo / ".gitignore").write_text(".env\nnode_modules/\n")
+    (repo / ".env").write_text("SECRET=1\n")
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "dep.js").write_text("x\n")
+
+    names = [e.name for e in list_directory(str(repo)).entries]
+
+    assert ".env" not in names and "node_modules" not in names
+    assert ".gitignore" in names and "committed.txt" in names
+
+
+def test_a_deleted_file_is_still_listed_and_marked_deleted(repo):
+    (repo / "committed.txt").unlink()
+
+    listing = list_directory(str(repo))
+
+    assert {e.name: e.change for e in listing.entries}["committed.txt"] == "D"
+
+
+def test_a_file_removed_from_the_index_with_git_rm_is_still_listed_as_deleted(repo):
+    _git(repo, "rm", "-q", "committed.txt")
+
+    listing = list_directory(str(repo))
+
+    assert {e.name: e.change for e in listing.entries}["committed.txt"] == "D"
+
+
+def test_listing_refuses_a_path_that_leaves_the_project_or_enters_dot_git(repo):
+    assert list_directory(str(repo), "..").reason == "path_escape"
+    assert list_directory(str(repo), "../../etc").reason == "path_escape"
+    assert list_directory(str(repo), ".git").reason == "not_in_project"
+
+
+def test_listing_a_file_or_a_missing_folder_says_so(repo):
+    assert list_directory(str(repo), "committed.txt").reason == "not_a_directory"
+    assert list_directory(str(repo), "nope").reason == "not_a_directory"
+
+
+def test_listing_a_folder_that_is_not_a_git_repo_walks_it_and_skips_noise_folders(tmp_path):
+    (tmp_path / "app.py").write_text("a\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "__pycache__").mkdir()
+
+    listing = list_directory(str(tmp_path))
+
+    assert listing.ok is True and listing.is_git_repo is False
+    assert _names(listing) == [("src", "dir"), ("app.py", "file")]
+    assert all(e.change is None for e in listing.entries)
+
+
+def test_a_very_large_folder_is_cut_off_and_says_so(repo, monkeypatch):
+    monkeypatch.setattr(git_status, "MAX_DIRECTORY_ENTRIES", 3)
+    for i in range(5):
+        (repo / f"f{i}.txt").write_text("x\n")
+
+    listing = list_directory(str(repo))
+
+    assert listing.truncated is True
+    assert len(listing.entries) == 3
+
+
+def test_listing_from_a_session_folder_below_the_repo_root_uses_paths_relative_to_it(repo):
+    (repo / "sub").mkdir()
+    (repo / "sub" / "inner.txt").write_text("inside\n")
+    (repo / "outside.txt").write_text("elsewhere\n")
+
+    listing = list_directory(str(repo / "sub"))
+
+    assert _names(listing) == [("inner.txt", "file")]
+    assert listing.entries[0].change == "A"
+
+
+# --- list_branches -------------------------------------------------------------------------------------------
+
+
+def _current_branch(repo) -> str:
+    out = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, capture_output=True, text=True, check=True)
+    return out.stdout.strip()
+
+
+def test_listing_branches_outside_a_repository_says_so(tmp_path):
+    listing = list_branches(str(tmp_path))
+
+    assert listing.ok is True and listing.is_git_repo is False and listing.branches == []
+
+
+def test_listing_branches_marks_the_current_one_and_lists_the_others(repo):
+    _git(repo, "branch", "feature/login")
+    _git(repo, "branch", "docs")
+
+    listing = list_branches(str(repo))
+
+    assert listing.ok is True and listing.is_git_repo is True
+    assert listing.current == _current_branch(repo)
+    assert set(listing.branches) == {_current_branch(repo), "feature/login", "docs"}
+    assert listing.detached_at is None
+
+
+def test_listing_branches_puts_the_most_recently_committed_first(repo):
+    _git(repo, "checkout", "-q", "-b", "older")
+    (repo / "o.txt").write_text("o\n")
+    _git(repo, "add", "o.txt")
+    _git(repo, "commit", "-q", "-m", "older")
+    _git(repo, "checkout", "-q", "-b", "newer")
+    (repo / "n.txt").write_text("n\n")
+    _git(repo, "add", "n.txt")
+    _git(repo, "commit", "-q", "-m", "newer")
+
+    listing = list_branches(str(repo))
+
+    assert listing.branches.index("newer") < listing.branches.index("older")
+
+
+def test_a_detached_head_has_no_current_branch_but_says_where_it_is(repo):
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+    _git(repo, "checkout", "-q", "--detach", head)
+
+    listing = list_branches(str(repo))
+
+    assert listing.current is None
+    assert listing.detached_at == head[: len(listing.detached_at)]
+
+
+# --- switch_branch -------------------------------------------------------------------------------------------
+
+
+def test_switching_to_an_existing_branch_checks_it_out(repo):
+    _git(repo, "branch", "feature/login")
+
+    result = switch_branch(str(repo), "feature/login")
+
+    assert result.ok is True and result.branch == "feature/login" and result.created is False
+    assert _current_branch(repo) == "feature/login"
+
+
+def test_switching_to_the_branch_you_are_already_on_is_a_harmless_success(repo):
+    current = _current_branch(repo)
+
+    result = switch_branch(str(repo), current)
+
+    assert result.ok is True and result.branch == current
+
+
+def test_uncommitted_changes_that_do_not_conflict_come_along_to_the_new_branch(repo):
+    _git(repo, "branch", "feature/login")
+    (repo / "committed.txt").write_text("edited but not committed\n")
+
+    result = switch_branch(str(repo), "feature/login")
+
+    assert result.ok is True
+    assert (repo / "committed.txt").read_text() == "edited but not committed\n"  # nothing was lost
+
+
+def test_a_switch_that_would_overwrite_uncommitted_changes_is_refused_and_loses_nothing(repo):
+    _git(repo, "checkout", "-q", "-b", "other")
+    (repo / "committed.txt").write_text("a different committed version\n")
+    _git(repo, "commit", "-q", "-am", "change on other")
+    _git(repo, "checkout", "-q", "-")
+    (repo / "committed.txt").write_text("my uncommitted work\n")
+    start = _current_branch(repo)
+
+    result = switch_branch(str(repo), "other")
+
+    assert result.ok is False
+    assert result.reason == "would_overwrite_changes"
+    assert result.detail and "committed.txt" in result.detail
+    assert _current_branch(repo) == start
+    assert (repo / "committed.txt").read_text() == "my uncommitted work\n"
+
+
+def test_an_untracked_file_in_the_way_blocks_the_switch_too(repo):
+    _git(repo, "checkout", "-q", "-b", "other")
+    (repo / "clash.txt").write_text("tracked on other\n")
+    _git(repo, "add", "clash.txt")
+    _git(repo, "commit", "-q", "-m", "add clash")
+    _git(repo, "checkout", "-q", "-")
+    (repo / "clash.txt").write_text("untracked here\n")
+
+    result = switch_branch(str(repo), "other")
+
+    assert result.ok is False and result.reason == "would_overwrite_changes"
+    assert (repo / "clash.txt").read_text() == "untracked here\n"
+
+
+def test_switching_to_a_name_that_is_not_a_local_branch_is_refused(repo):
+    result = switch_branch(str(repo), "no-such-branch")
+
+    assert result.ok is False and result.reason == "not_a_branch"
+
+
+@pytest.mark.parametrize("name", ["--force", "-f", "--detach", "HEAD~1", "main;rm -rf", "a b", "..", ""])
+def test_a_name_that_could_be_an_option_or_a_revision_is_refused_without_running_git(repo, name):
+    start = _current_branch(repo)
+
+    result = switch_branch(str(repo), name)
+
+    assert result.ok is False and result.reason == "not_a_branch"
+    assert _current_branch(repo) == start
+
+
+def test_creating_a_branch_makes_it_from_the_current_commit_and_switches_to_it(repo):
+    result = switch_branch(str(repo), "feature/new", create=True)
+
+    assert result.ok is True and result.created is True and result.branch == "feature/new"
+    assert _current_branch(repo) == "feature/new"
+
+
+def test_creating_a_branch_carries_uncommitted_changes_with_it(repo):
+    (repo / "committed.txt").write_text("work in progress\n")
+
+    result = switch_branch(str(repo), "feature/wip", create=True)
+
+    assert result.ok is True
+    assert (repo / "committed.txt").read_text() == "work in progress\n"
+
+
+@pytest.mark.parametrize("name", ["", "-bad", "--force", "has space", "double..dot", "ends.lock", "a~b", "a^b", "a:b", "a\\b", "@{"])
+def test_creating_a_branch_with_an_invalid_name_is_refused(repo, name):
+    start = _current_branch(repo)
+
+    result = switch_branch(str(repo), name, create=True)
+
+    assert result.ok is False and result.reason == "invalid_name"
+    assert _current_branch(repo) == start
+
+
+def test_creating_a_branch_whose_name_is_taken_is_refused(repo):
+    _git(repo, "branch", "taken")
+
+    result = switch_branch(str(repo), "taken", create=True)
+
+    assert result.ok is False and result.reason == "branch_exists"
+
+
+def test_switching_is_refused_while_a_merge_is_half_done(repo):
+    _git(repo, "branch", "feature/login")
+    (repo / ".git" / "MERGE_HEAD").write_text("0" * 40 + "\n")
+
+    result = switch_branch(str(repo), "feature/login")
+
+    assert result.ok is False and result.reason == "operation_in_progress"
+    assert _current_branch(repo) != "feature/login"
+
+
+def test_switching_is_refused_while_a_rebase_is_in_progress(repo):
+    _git(repo, "branch", "feature/login")
+    (repo / ".git" / "rebase-merge").mkdir()
+
+    result = switch_branch(str(repo), "feature/login")
+
+    assert result.ok is False and result.reason == "operation_in_progress"
+
+
+def test_switching_outside_a_repository_is_refused(tmp_path):
+    result = switch_branch(str(tmp_path), "main")
+
+    assert result.ok is False and result.reason == "not_a_repo"
+
+
+def test_a_switch_never_discards_work_even_when_asked_in_an_option_like_name(repo):
+    (repo / "committed.txt").write_text("precious uncommitted work\n")
+
+    switch_branch(str(repo), "--discard-changes")
+    switch_branch(str(repo), "-f")
+
+    assert (repo / "committed.txt").read_text() == "precious uncommitted work\n"
+
+
+
+# --- found by attacking it: unusual repositories -------------------------------------------------------------
+
+
+@pytest.fixture
+def unborn(tmp_path):
+    """A repository with no commits yet."""
+    repo_dir = tmp_path / "unborn"
+    repo_dir.mkdir()
+    _git(repo_dir, "init", "-q", "-b", "main")
+    (repo_dir / "new.txt").write_text("x\n")
+    return repo_dir
+
+
+def test_a_repository_with_no_commits_still_reports_its_branch_name(unborn):
+    status = get_status(str(unborn))
+
+    assert status.is_git_repo is True
+    assert status.branch == "main"
+    assert status.added == ["new.txt"]
+    assert status.last_commit is None
+
+
+def test_a_repository_with_no_commits_lists_its_branch_as_the_current_one_and_can_create_another(unborn):
+    listing = list_branches(str(unborn))
+
+    assert listing.current == "main" and listing.unborn is True and listing.branches == ["main"]
+    result = switch_branch(str(unborn), "feature/first", create=True)
+    assert result.ok is True
+    assert list_branches(str(unborn)).current == "feature/first"
+    assert get_file_content(str(unborn), "new.txt").content == "x\n"
+
+
+def test_a_nested_repository_is_not_listed_as_a_file_and_not_reported_as_a_change(repo):
+    nested = repo / "vendor" / "lib"
+    nested.mkdir(parents=True)
+    _git(nested, "init", "-q")
+    (nested / "f.txt").write_text("nested\n")
+
+    top = [e.name for e in list_directory(str(repo)).entries]
+    status = get_status(str(repo))
+
+    assert "vendor" not in top
+    assert not any(path.startswith("vendor") for path in status.added)
+
+
+def test_a_submodule_is_not_listed_as_a_file(repo, tmp_path):
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    _git(upstream, "init", "-q")
+    _git(upstream, "config", "user.email", "t@example.com")
+    _git(upstream, "config", "user.name", "T")
+    (upstream / "u.txt").write_text("u\n")
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-q", "-m", "u")
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub")
+
+    names = [(e.name, e.kind) for e in list_directory(str(repo)).entries]
+
+    assert ("sub", "file") not in names and ("sub", "dir") not in names
+    assert ("committed.txt", "file") in names
+
+
+def test_unusual_file_names_are_listed_changed_and_readable(repo):
+    names = ["café.txt", "with space.txt", "-dash.txt", "ключ.md", 'quote"d.txt', "tab\there.txt", "emoji-\U0001f600.txt"]
+    for name in names:
+        (repo / name).write_text("x\n")
+
+    listed = {e.name for e in list_directory(str(repo)).entries}
+    added = set(get_status(str(repo)).added)
+
+    assert set(names) <= listed
+    assert set(names) <= added
+    for name in names:
+        assert get_file_content(str(repo), name).ok is True, name
+
+
+def test_a_symlinked_folder_that_leaves_the_project_cannot_be_listed_or_read(repo, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("S\n")
+    (repo / "to_outside").symlink_to(outside)
+
+    assert list_directory(str(repo), "to_outside").reason == "path_escape"
+    assert get_file_content(str(repo), "to_outside/secret.txt").reason == "path_escape"
+    assert write_session_file(str(repo), "to_outside/secret.txt", "S\n", "changed\n").reason == "path_escape"
+    assert (outside / "secret.txt").read_text() == "S\n"
+
+
+def test_a_session_folder_below_the_repo_root_reads_and_diffs_relative_to_it(repo):
+    (repo / "pkg" / "src").mkdir(parents=True)
+    (repo / "pkg" / "src" / "m.py").write_text("1\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "pkg")
+    (repo / "pkg" / "src" / "m.py").write_text("2\n")
+    (repo / "root_only.txt").write_text("r\n")
+    session = str(repo / "pkg")
+
+    assert get_status(session).modified == ["src/m.py"]
+    assert "+2" in (get_diff(session, "src/m.py").diff or "")
+    assert get_file_content(session, "../root_only.txt").reason == "path_escape"
+
+
+# --- found by attacking it: size limits ----------------------------------------------------------------------
+
+
+def test_a_flood_of_untracked_files_is_capped_and_tracked_changes_still_come_first(repo, monkeypatch):
+    monkeypatch.setattr(git_status, "MAX_CHANGED_PATHS", 5)
+    (repo / "committed.txt").write_text("edited\n")
+    for i in range(20):
+        (repo / f"noise{i:02d}.txt").write_text("x\n")
+
+    status = get_status(str(repo))
+
+    assert status.truncated is True and status.total_changes == 21
+    assert status.modified == ["committed.txt"]  # the real change is never pushed out by the noise
+    assert len(status.modified) + len(status.added) + len(status.deleted) == 5
+
+
+def test_the_status_reply_stays_far_below_the_relay_message_limit_even_with_60000_untracked_files(repo):
+    import json
+
+    noise = repo / "node_modules"
+    noise.mkdir()
+    for d in range(60):
+        folder = noise / f"pkg{d:03d}"
+        folder.mkdir()
+        for f in range(100):
+            (folder / f"f{f:03d}.js").write_text("x")
+
+    status = get_status(str(repo))
+
+    assert status.truncated is True and status.total_changes == 6000
+    assert len(json.dumps(status.to_dict())) < 200_000  # the relay closes a connection above 4 MB
+
+
+def test_a_huge_diff_is_cut_and_says_so(repo, monkeypatch):
+    monkeypatch.setattr(git_status, "MAX_DIFF_CHARS", 200)
+    (repo / "committed.txt").write_text("line\n" * 500)
+
+    diff = get_diff(str(repo), "committed.txt")
+
+    assert diff.truncated is True
+    assert len(diff.diff) == 200
+
+
+def test_a_small_diff_is_not_marked_cut(repo):
+    (repo / "committed.txt").write_text("edited\n")
+
+    assert get_diff(str(repo), "committed.txt").truncated is False
+
+
+# --- found by attacking it: switching ------------------------------------------------------------------------
+
+
+def _hook(repo, body):
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text("#!/bin/sh\n" + body)
+    hook.chmod(0o755)
+
+
+def test_a_failing_post_checkout_hook_does_not_make_a_real_switch_look_like_a_failure(repo):
+    _git(repo, "branch", "other")
+    _hook(repo, "echo 'hook says no' >&2\nexit 1\n")
+
+    result = switch_branch(str(repo), "other")
+
+    assert _current_branch(repo) == "other"
+    assert result.ok is True and result.branch == "other"
+    assert "hook says no" in (result.detail or "")
+
+
+def test_a_slow_hook_that_outlives_the_timeout_still_reports_the_switch_that_happened(repo, monkeypatch):
+    monkeypatch.setattr(git_status, "SWITCH_TIMEOUT_SECONDS", 1)
+    _git(repo, "branch", "other")
+    _hook(repo, "sleep 4\n")
+
+    result = switch_branch(str(repo), "other")
+
+    assert _current_branch(repo) == "other"
+    assert result.ok is True
+    assert not (repo / ".git" / "index.lock").exists()
+
+
+def test_a_branch_checked_out_in_another_worktree_is_explained(repo, tmp_path):
+    _git(repo, "branch", "other")
+    _git(repo, "worktree", "add", "-q", str(tmp_path / "wt"), "other")
+
+    result = switch_branch(str(repo), "other")
+
+    assert result.ok is False and result.reason == "checked_out_elsewhere"
+    assert "worktree" in (result.detail or "")
+
+
+def test_a_branch_name_that_clashes_with_an_existing_one_is_explained(repo):
+    _git(repo, "branch", "feature/login")
+
+    clash = switch_branch(str(repo), "feature", create=True)  # a name cannot be both a branch and a folder of them
+    under = switch_branch(str(repo), "feature/login/x", create=True)
+
+    assert clash.ok is False and clash.reason == "name_conflict"
+    assert under.ok is False and under.reason == "name_conflict"
+
+
+def test_a_branch_named_at_is_refused(repo):
+    assert switch_branch(str(repo), "@", create=True).reason == "invalid_name"
+
+
+def test_a_leftover_index_lock_is_reported_as_busy_not_as_a_crash(repo):
+    _git(repo, "branch", "other")
+    (repo / ".git" / "index.lock").write_text("")
+
+    result = switch_branch(str(repo), "other")
+
+    assert result.ok is False and result.reason == "repo_busy"
+    assert _current_branch(repo) != "other"
+
+
+def test_switching_while_detached_with_uncommitted_changes_carries_them(repo):
+    _git(repo, "branch", "other")
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+    _git(repo, "checkout", "-q", "--detach", head)
+    (repo / "committed.txt").write_text("dirty\n")
+
+    result = switch_branch(str(repo), "other")
+
+    assert result.ok is True and _current_branch(repo) == "other"
+    assert (repo / "committed.txt").read_text() == "dirty\n"
+
+
+def test_branch_names_with_unusual_characters_work(repo):
+    for name in ["feature/login", "Feature/Case", "ветка", "a.b", "README.md", "release-1.0"]:
+        result = switch_branch(str(repo), name, create=True)
+        assert result.ok is True, (name, result)
+        assert _current_branch(repo) == name
+        _git(repo, "switch", "-q", "-")

@@ -1,11 +1,17 @@
-"""Git plumbing for R16 (read-only status/diffs), scoped to one session's
-working directory. Shells out to `git`'s read-only subcommands only -
-`status`, `diff`, `log` - never a mutating command (KD7: view-only, no
-commit/checkout/pull/push from the phone).
+"""Git plumbing for R16 (read-only status/diffs), for browsing and editing a project's files, and for switching
+branches, scoped to one session's working directory. Shells out to `git` only: `status`, `diff`, `log`, `ls-files`
+and `for-each-ref` to read, and `switch` for the one thing that changes git state. Nothing here commits, merges,
+pulls or pushes, and `switch` is never forced (see `switch_branch`); the only other thing this module writes is a
+file's own contents, in `write_session_file`.
 
-Pure functions operating on a `cwd` path, not the event model - the daemon
-(companion/daemon.py) is what turns a result into a `git_status`/`git_diff`
-event on the requesting session's stream (see its `_handle_action`).
+Pure functions operating on a `cwd` path, not the event model - the daemon (companion/daemon.py) is what turns a
+result into an event on the requesting session's stream.
+
+WHICH FILES THE PHONE MAY SEE AND EDIT
+A file is part of the project when git tracks it or would (`git ls-files --cached --others --exclude-standard`),
+so ignored files (`.env`, `node_modules`, build output) never appear and cannot be read or written. Outside a git
+repository, a folder walk skips a fixed list of noise folders. Either way the file must resolve inside the
+session's own working directory (a symlink that leaves it is refused) and never inside `.git`.
 """
 from __future__ import annotations
 
@@ -20,8 +26,23 @@ from typing import Optional
 _ADDED_CODES = {"A", "?"}
 _DELETED_CODES = {"D"}
 
+# Larger files are not read or written over the phone link.
+MAX_FILE_BYTES = 1_000_000
+# Everything here travels as one WebSocket message through the relay, which closes the connection above 4 MB. A
+# project that forgot to ignore node_modules can have tens of thousands of untracked files, so the lists of changed
+# paths and the text of a diff are capped, with a flag saying so.
+MAX_CHANGED_PATHS = 1000
+MAX_DIFF_CHARS = 400_000
+# A directory listing is capped, with `truncated` set, rather than sending an unbounded reply.
+MAX_DIRECTORY_ENTRIES = 2000
+# Where a project is not a git repository (git decides otherwise), these names are skipped when browsing and are
+# not editable.
+_NON_GIT_SKIPPED_NAMES = frozenset(
+    {".git", "node_modules", "__pycache__", ".venv", "venv", ".expo", ".next", ".pytest_cache", ".idea", ".DS_Store", "dist", "build"}
+)
 
-def _run_git(cwd: str, *args: str) -> subprocess.CompletedProcess:
+
+def _run_git(cwd: str, *args: str, timeout: float = 10) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", *args],
         cwd=cwd,
@@ -41,7 +62,7 @@ def _run_git(cwd: str, *args: str) -> subprocess.CompletedProcess:
         # diff is still readable enough for the "Binary files"/binary-byte
         # heuristics that consume it.
         errors="replace",
-        timeout=10,
+        timeout=timeout,
     )
 
 
@@ -51,24 +72,76 @@ def _is_git_repo(cwd: str) -> bool:
 
 
 def _classify_porcelain_line(line: str) -> Optional[tuple[str, str]]:
-    """Parses one `git status --porcelain` line into (kind, path) - kind is
-    one of 'added'/'deleted'/'modified', matching _ADDED_CODES/
-    _DELETED_CODES above. Shared by get_status (whole-tree) and
-    _status_kind_for_path (single-path, scoped) below so both classify a
-    line identically.
-
-    Porcelain v1: two status chars, a space, then the path (possibly
-    `old -> new` for a rename, treated as a modification of `new` - a full
-    rename-aware UI is future work, not R16's scope)."""
+    """Parses one `git status --porcelain` line into (kind, path). Used for a single-path status check (whose
+    output has no renames to worry about); whole-tree status uses `_parse_porcelain_z`."""
     if not line:
         return None
-    code = line[:2]
-    path = line[3:].split(" -> ")[-1]
+    return _kind_for_code(line[:2]), line[3:].split(" -> ")[-1]
+
+
+def _kind_for_code(code: str) -> str:
+    """'added' / 'deleted' / 'modified' for a porcelain status code (two characters, or just '?')."""
     if "?" in code or "A" in code:
-        return "added", path
+        return "added"
     if "D" in code:
-        return "deleted", path
-    return "modified", path
+        return "deleted"
+    return "modified"
+
+
+def _git_prefix(cwd: str) -> str:
+    """The session folder's path inside the repository ("" at the root, "sub/dir/" below it). `git status`
+    reports every path relative to the repository root, whatever the session's folder is."""
+    result = _run_git(cwd, "rev-parse", "--show-prefix")
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _parse_porcelain_z(output: str, prefix: str) -> list[tuple[str, str]]:
+    """(kind, path) for each changed file in `git status --porcelain -z` output, with paths relative to the
+    session's folder; changes elsewhere in the repository are left out. The NUL-separated form is used because
+    the line form quotes paths with unusual characters. Callers pass `--untracked-files=all`, so a new folder is
+    reported file by file rather than as one `folder/` line."""
+    entries = output.split("\0")
+    changes: list[tuple[str, str]] = []
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        code, path = entry[:2], entry[3:]
+        if code[0] in "RC" or code[1] in "RC":
+            i += 1  # a rename or copy is followed by the original path
+        if prefix:
+            if not path.startswith(prefix):
+                continue
+            path = path[len(prefix):]
+        if path.endswith("/"):
+            continue  # a nested repository: not part of this project's files
+        changes.append((_kind_for_code(code), path))
+    return changes
+
+
+def _is_tracked(cwd: str, path: str) -> bool:
+    return _run_git(cwd, "ls-files", "--error-unmatch", "--", path).returncode == 0
+
+
+def _listed_files(cwd: str) -> list[str]:
+    """Every file git tracks or would track under `cwd` (ignored files are not listed), relative to `cwd`."""
+    result = _run_git(cwd, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+    return [path for path in result.stdout.split("\0") if path]
+
+
+def _looks_binary(path: str) -> bool:
+    """Git's own heuristic: a NUL byte in the first chunk."""
+    try:
+        with open(path, "rb") as f:
+            return b"\0" in f.read(8192)
+    except OSError:
+        return False
+
+
+def _in_skipped_folder(relative: str) -> bool:
+    return any(part in _NON_GIT_SKIPPED_NAMES for part in relative.split("/"))
 
 
 @dataclass
@@ -79,6 +152,9 @@ class GitStatus:
     added: list[str] = field(default_factory=list)
     deleted: list[str] = field(default_factory=list)
     last_commit: Optional[str] = None
+    # More changes exist than the lists hold (see MAX_CHANGED_PATHS); `total_changes` is the real count.
+    truncated: bool = False
+    total_changes: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -88,46 +164,61 @@ class GitStatus:
             "added": self.added,
             "deleted": self.deleted,
             "last_commit": self.last_commit,
+            "truncated": self.truncated,
+            "total_changes": self.total_changes,
         }
 
 
 def get_status(cwd: str) -> GitStatus:
-    """R16: branch, changed/added/deleted files, last commit message.
+    """R16: branch, changed/added/deleted files, last commit message. Paths are relative to `cwd`.
 
-    Returns `is_git_repo=False` (with everything else empty) rather than
-    raising when `cwd` isn't inside a git repository - a session started
-    outside version control is a normal case, not an error."""
+    Returns `is_git_repo=False` (with everything else empty) rather than raising when `cwd` isn't inside a git
+    repository - a session started outside version control is a normal case, not an error."""
     if not _is_git_repo(cwd):
         return GitStatus(is_git_repo=False)
 
-    # Speed fix (user report): these three are independent reads - none of
-    # them depends on another's result - so running them concurrently
-    # instead of one after another cuts this call's wall-clock time to
-    # roughly its slowest single subprocess rather than the sum of all
-    # three (each `subprocess.run` releases the GIL while its child process
-    # runs, so this genuinely overlaps, not just queues, on CPython).
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+    # Independent reads, run concurrently: each subprocess releases the GIL while its child runs, so the call
+    # takes about as long as the slowest one rather than the sum.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         branch_future = executor.submit(_run_git, cwd, "rev-parse", "--abbrev-ref", "HEAD")
         commit_future = executor.submit(_run_git, cwd, "log", "-1", "--pretty=%s")
-        porcelain_future = executor.submit(_run_git, cwd, "status", "--porcelain")
+        porcelain_future = executor.submit(_run_git, cwd, "status", "--porcelain", "-z", "--untracked-files=all")
+        prefix_future = executor.submit(_git_prefix, cwd)
         branch_result = branch_future.result()
         commit_result = commit_future.result()
         porcelain = porcelain_future.result()
+        prefix = prefix_future.result()
 
     branch = branch_result.stdout.strip() if branch_result.returncode == 0 else None
+    if branch is None:
+        # A repository with no commits yet has a branch name but no HEAD commit to abbreviate.
+        unborn = _run_git(cwd, "symbolic-ref", "--short", "-q", "HEAD")
+        branch = unborn.stdout.strip() or None if unborn.returncode == 0 else None
     last_commit = commit_result.stdout.strip() if commit_result.returncode == 0 and commit_result.stdout.strip() else None
 
     modified: list[str] = []
     added: list[str] = []
     deleted: list[str] = []
-    for line in porcelain.stdout.splitlines():
-        classified = _classify_porcelain_line(line)
-        if classified is None:
-            continue
-        kind, path = classified
-        {"added": added, "deleted": deleted, "modified": modified}[kind].append(path)
+    changes = _parse_porcelain_z(porcelain.stdout, prefix)
+    # Changes to tracked files come first, so a flood of untracked files cannot push them out of the capped list.
+    kept = 0
+    for kind in ("modified", "deleted", "added"):
+        for change_kind, path in changes:
+            if change_kind != kind or kept >= MAX_CHANGED_PATHS:
+                continue
+            {"added": added, "deleted": deleted, "modified": modified}[kind].append(path)
+            kept += 1
 
-    return GitStatus(is_git_repo=True, branch=branch, modified=modified, added=added, deleted=deleted, last_commit=last_commit)
+    return GitStatus(
+        is_git_repo=True,
+        branch=branch,
+        modified=modified,
+        added=added,
+        deleted=deleted,
+        last_commit=last_commit,
+        truncated=len(changes) > kept,
+        total_changes=len(changes),
+    )
 
 
 @dataclass
@@ -135,23 +226,20 @@ class GitDiff:
     is_git_repo: bool
     is_binary: bool = False
     diff: Optional[str] = None
+    truncated: bool = False  # the diff was cut at MAX_DIFF_CHARS
 
     def to_dict(self) -> dict:
-        return {"is_git_repo": self.is_git_repo, "is_binary": self.is_binary, "diff": self.diff}
+        return {"is_git_repo": self.is_git_repo, "is_binary": self.is_binary, "diff": self.diff, "truncated": self.truncated}
 
 
 def get_diff(cwd: str, path: str) -> GitDiff:
-    """R16: the unified diff for one changed file, including an
-    untracked file (diffed against `/dev/null` via `--no-index`).
+    """R16: the unified diff for one changed file, including an untracked file (diffed against `/dev/null` via
+    `--no-index`). A file with no changes has no diff (`diff=None`).
 
-    A binary file is reported as changed (is_binary=True) without
-    attempting to render a text diff - git's own `Binary files differ`
-    porcelain line is the signal, not a heuristic on the path/content."""
-    # Speed fix (user report): `diff HEAD` against a path that turns out not
-    # to be inside a git repo at all just fails harmlessly (empty stdout,
-    # non-zero exit) - so it's safe to kick it off at the same time as the
-    # is-a-repo check instead of waiting for that check first, and only use
-    # its result once the repo check actually passes.
+    A binary file is reported as changed (is_binary=True) without attempting to render a text diff - git's own
+    `Binary files differ` line is the signal, not a heuristic on the path or content."""
+    # `diff HEAD` against a path outside any repository just fails harmlessly, so it can start at the same time
+    # as the is-a-repo check and be used only once that passes.
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         is_repo_future = executor.submit(_is_git_repo, cwd)
         tracked_future = executor.submit(_run_git, cwd, "diff", "HEAD", "--", path)
@@ -160,23 +248,23 @@ def get_diff(cwd: str, path: str) -> GitDiff:
         tracked = tracked_future.result()
 
     output = tracked.stdout
-    if not output.strip():
-        # Not modified relative to HEAD - could be untracked; diff against
-        # nothing so a brand-new file still gets a real unified diff.
-        untracked = _run_git(cwd, "diff", "--no-index", "--", "/dev/null", path)
-        output = untracked.stdout
+    if not output.strip() and not _is_tracked(cwd, path):
+        # Not tracked, so a brand-new file: diff against nothing so it still gets a real unified diff. A TRACKED
+        # file with an empty diff is simply unchanged and must not be shown as entirely new.
+        output = _run_git(cwd, "diff", "--no-index", "--", "/dev/null", path).stdout
 
     if "Binary files" in output or "\x00" in output:
         return GitDiff(is_git_repo=True, is_binary=True)
 
-    return GitDiff(is_git_repo=True, is_binary=False, diff=output or None)
+    truncated = len(output) > MAX_DIFF_CHARS
+    return GitDiff(is_git_repo=True, is_binary=False, diff=(output[:MAX_DIFF_CHARS] or None), truncated=truncated)
 
 
 @dataclass
 class PathValidation:
     ok: bool
     resolved_path: Optional[str] = None
-    # One of "path_escape" / "deleted" / "not_changed" when ok=False.
+    # One of "path_escape" / "deleted" / "not_in_project" when ok=False.
     reason: Optional[str] = None
 
 
@@ -202,25 +290,15 @@ def _status_kind_for_path(cwd: str, relative_path: str) -> Optional[str]:
 
 
 def _validate_session_path(cwd: str, path: str) -> PathValidation:
-    """Quick-Edit Changed Files plan, KTD1: shared by get_file_content and
-    write_session_file - a path must both stay inside the session's own
-    working directory (containment) and currently be one of the files
-    `git status` reports as changed (membership) before either read or
-    write touches it.
+    """Shared by get_file_content and write_session_file: a path must stay inside the session's own working
+    directory (containment) and be part of the project (membership) before either read or write touches it.
 
-    Containment mirrors auto_approve.py's _edit_is_auto_approvable exactly:
-    a relative path is joined with `cwd` *before* being resolved; an
-    absolute path is resolved as-is. This is the one existing path-safety
-    precedent anywhere in companion/ - git_diff's own `path` parameter has
-    none, which is deliberately not the pattern followed here.
+    Containment resolves the path (a relative one is joined with `cwd` first, an absolute one is taken as is)
+    and requires the result to be `cwd` or below it, so `..` and a symlink that leaves the folder are refused.
 
-    Membership compares `os.path.relpath(resolved_path, resolved_cwd)`,
-    forward-slash-normalized, against _status_kind_for_path's own classification
-    of that exact path - never a substring/endswith match, and never the
-    absolute resolved path itself, since git's own porcelain output is
-    always cwd-relative. A doc-review pass on this plan found the originally
-    drafted check compared the absolute path directly, which would have
-    rejected every legitimate changed file it was ever handed."""
+    Membership: never inside `.git`; and in a git repository a file git tracks or would track (so ignored files
+    such as `.env` are out), outside one a file not under a skipped folder (node_modules and the like). A tracked
+    file that is gone from disk is reported as "deleted", not as missing from the project."""
     try:
         resolved_cwd = os.path.realpath(cwd)
         resolved_path = os.path.realpath(path if os.path.isabs(path) else os.path.join(cwd, path))
@@ -230,11 +308,19 @@ def _validate_session_path(cwd: str, path: str) -> PathValidation:
         return PathValidation(ok=False, reason="path_escape")
 
     relative = os.path.relpath(resolved_path, resolved_cwd).replace(os.sep, "/")
-    kind = _status_kind_for_path(cwd, relative)
-    if kind == "deleted":
-        return PathValidation(ok=False, reason="deleted")
-    if kind not in ("added", "modified"):
-        return PathValidation(ok=False, reason="not_changed")
+    if relative == "." or ".git" in relative.split("/"):
+        return PathValidation(ok=False, reason="not_in_project")
+
+    if _is_git_repo(cwd):
+        if _status_kind_for_path(cwd, relative) == "deleted":
+            return PathValidation(ok=False, reason="deleted")
+        if relative not in _listed_files(cwd):
+            return PathValidation(ok=False, reason="not_in_project")
+    elif _in_skipped_folder(relative):
+        return PathValidation(ok=False, reason="not_in_project")
+
+    if not os.path.isfile(resolved_path):
+        return PathValidation(ok=False, reason="not_in_project")
     return PathValidation(ok=True, resolved_path=resolved_path)
 
 
@@ -242,8 +328,7 @@ def _validate_session_path(cwd: str, path: str) -> PathValidation:
 class FileContentResult:
     ok: bool
     content: Optional[str] = None
-    # One of "path_escape" / "deleted" / "not_changed" / "binary" /
-    # "read_failed" when ok=False.
+    # One of "path_escape" / "deleted" / "not_in_project" / "binary" / "too_large" / "read_failed" when ok=False.
     reason: Optional[str] = None
 
     def to_dict(self) -> dict:
@@ -251,28 +336,24 @@ class FileContentResult:
 
 
 def get_file_content(cwd: str, path: str) -> FileContentResult:
-    """Quick-Edit Changed Files plan (R1, R4, R5, R8): the file's current
-    on-disk content, once path containment and changed-file membership
-    both hold. Binary detection (KTD5) reuses get_diff's own heuristic
-    rather than a second one - a binary changed file is flagged, not read,
-    matching the deleted-file rejection _validate_session_path already
-    gives for a deleted one."""
+    """A file's current on-disk content, once path containment and project membership both hold. A binary file
+    (a NUL byte near the start) or one over MAX_FILE_BYTES is flagged, not read."""
     validation = _validate_session_path(cwd, path)
     if not validation.ok:
         return FileContentResult(ok=False, reason=validation.reason)
-    if get_diff(cwd, path).is_binary:
+    try:
+        if os.path.getsize(validation.resolved_path) > MAX_FILE_BYTES:
+            return FileContentResult(ok=False, reason="too_large")
+    except OSError:
+        return FileContentResult(ok=False, reason="read_failed")
+    if _looks_binary(validation.resolved_path):
         return FileContentResult(ok=False, reason="binary")
     try:
         with open(validation.resolved_path, "r", encoding="utf-8") as f:
             content = f.read()
     except (OSError, UnicodeDecodeError):
-        # code-review finding (P1): a text file with non-UTF-8 bytes but no
-        # NUL byte (so get_diff's own binary heuristic doesn't catch it)
-        # raises UnicodeDecodeError here - a ValueError subclass, not an
-        # OSError, so the original `except OSError` alone let it propagate
-        # uncaught, get swallowed by daemon.py's generic exception handler,
-        # and never reach the phone as the rejection event the contract
-        # promises. Reported the same way any other unreadable file is.
+        # A text file with non-UTF-8 bytes but no NUL byte raises UnicodeDecodeError (a ValueError, not an
+        # OSError); it must still reach the phone as a rejection with a reason, not crash the handler.
         return FileContentResult(ok=False, reason="read_failed")
     return FileContentResult(ok=True, content=content)
 
@@ -280,8 +361,8 @@ def get_file_content(cwd: str, path: str) -> FileContentResult:
 @dataclass
 class WriteFileResult:
     ok: bool
-    # One of "path_escape" / "deleted" / "not_changed" / "conflict" /
-    # "read_failed" / "write_failed" when ok=False.
+    # One of "path_escape" / "deleted" / "not_in_project" / "binary" / "too_large" / "conflict" / "read_failed" /
+    # "write_failed" when ok=False.
     reason: Optional[str] = None
 
     def to_dict(self) -> dict:
@@ -289,24 +370,21 @@ class WriteFileResult:
 
 
 def write_session_file(cwd: str, path: str, previous_content: str, new_content: str) -> WriteFileResult:
-    """Quick-Edit Changed Files plan (R3, R4, R5, R6; KTD2): overwrites the
-    file with `new_content`, full-content (no diff/patch), once path
-    containment and changed-file membership both hold and the file's
-    current on-disk content still matches `previous_content` byte-for-byte
-    - the exact content the client fetched when editing began, not a hash.
-    The read-compare-write below is back-to-back with no other I/O between
-    the compare and the write, minimizing (not eliminating - see the
-    plan's own Scope Boundaries) the race against a concurrent writer."""
+    """Overwrites the file with `new_content` (the whole file, not a patch), once path containment and project
+    membership both hold and the file's current on-disk content still matches `previous_content` byte for byte:
+    exactly what the client fetched when editing began, not a hash. The compare and the write are back to back
+    with no other I/O between them, which narrows (it cannot remove) the race with a concurrent writer."""
     validation = _validate_session_path(cwd, path)
     if not validation.ok:
         return WriteFileResult(ok=False, reason=validation.reason)
+    if len(new_content.encode("utf-8", errors="replace")) > MAX_FILE_BYTES:
+        return WriteFileResult(ok=False, reason="too_large")
+    if _looks_binary(validation.resolved_path):
+        return WriteFileResult(ok=False, reason="binary")
     try:
         with open(validation.resolved_path, "r", encoding="utf-8") as f:
             current_content = f.read()
     except (OSError, UnicodeDecodeError):
-        # code-review finding (P1): same UnicodeDecodeError gap as
-        # get_file_content above - a non-UTF-8-but-no-NUL-byte file must
-        # produce the read_failed rejection event, not an uncaught crash.
         return WriteFileResult(ok=False, reason="read_failed")
     if current_content != previous_content:
         return WriteFileResult(ok=False, reason="conflict")
@@ -316,3 +394,298 @@ def write_session_file(cwd: str, path: str, previous_content: str, new_content: 
     except (OSError, UnicodeEncodeError):
         return WriteFileResult(ok=False, reason="write_failed")
     return WriteFileResult(ok=True)
+
+
+@dataclass
+class DirectoryEntry:
+    name: str
+    kind: str  # "dir" or "file"
+    change: Optional[str] = None  # "M" / "A" / "D" for a changed file
+    has_changes: bool = False  # for a directory: something below it has changed
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "kind": self.kind, "change": self.change, "has_changes": self.has_changes}
+
+
+@dataclass
+class DirectoryListing:
+    ok: bool
+    path: str
+    is_git_repo: bool = False
+    entries: list[DirectoryEntry] = field(default_factory=list)
+    truncated: bool = False
+    # One of "path_escape" / "not_in_project" / "not_a_directory" when ok=False.
+    reason: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "path": self.path,
+            "is_git_repo": self.is_git_repo,
+            "entries": [entry.to_dict() for entry in self.entries],
+            "truncated": self.truncated,
+            "reason": self.reason,
+        }
+
+
+_CHANGE_LETTER = {"modified": "M", "added": "A", "deleted": "D"}
+
+
+def list_directory(cwd: str, path: str = "") -> DirectoryListing:
+    """The immediate contents of one folder of the project (`path` is relative to `cwd`, "" for the top), for
+    browsing a project a folder at a time. Directories come first, each file carries its git change if it has
+    one, and each directory says whether anything below it changed. In a git repository only files git tracks or
+    would track are listed; elsewhere a folder walk skips the noise folders."""
+    relative = path.strip("/")
+    try:
+        resolved_cwd = os.path.realpath(cwd)
+        resolved_dir = os.path.realpath(os.path.join(cwd, relative))
+    except OSError:
+        return DirectoryListing(ok=False, path=relative, reason="path_escape")
+    if not (resolved_dir == resolved_cwd or resolved_dir.startswith(resolved_cwd + os.sep)):
+        return DirectoryListing(ok=False, path=relative, reason="path_escape")
+    if ".git" in relative.split("/") or (relative and not _is_git_repo(cwd) and _in_skipped_folder(relative)):
+        return DirectoryListing(ok=False, path=relative, reason="not_in_project")
+    if not os.path.isdir(resolved_dir):
+        return DirectoryListing(ok=False, path=relative, reason="not_a_directory")
+
+    is_repo = _is_git_repo(cwd)
+    if is_repo:
+        entries = _entries_from_git(cwd, relative)
+    else:
+        entries = _entries_from_folder(resolved_dir)
+
+    entries.sort(key=lambda e: (e.kind != "dir", e.name.casefold()))
+    truncated = len(entries) > MAX_DIRECTORY_ENTRIES
+    return DirectoryListing(
+        ok=True, path=relative, is_git_repo=is_repo, entries=entries[:MAX_DIRECTORY_ENTRIES], truncated=truncated
+    )
+
+
+def _entries_from_git(cwd: str, relative: str) -> list[DirectoryEntry]:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+        files_future = executor.submit(_listed_files, cwd)
+        porcelain_future = executor.submit(_run_git, cwd, "status", "--porcelain", "-z", "--untracked-files=all")
+        prefix_future = executor.submit(_git_prefix, cwd)
+        files = files_future.result()
+        changes = _parse_porcelain_z(porcelain_future.result().stdout, prefix_future.result())
+
+    change_by_path = {path: _CHANGE_LETTER[kind] for kind, path in changes}
+    # A file removed from the index too (`git rm`) is no longer listed but is still a visible change.
+    known = set(files)
+    files = files + [path for path, letter in change_by_path.items() if letter == "D" and path not in known]
+    changed_dirs: set[str] = set()
+    for path in change_by_path:
+        parts = path.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            changed_dirs.add("/".join(parts[:i]))
+
+    base = f"{relative}/" if relative else ""
+    entries: dict[str, DirectoryEntry] = {}
+    for path in files:
+        if not path.startswith(base):
+            continue
+        full = os.path.join(cwd, path)
+        if os.path.isdir(full) and not os.path.islink(full):
+            continue  # a nested repository or a submodule: another project, not a file of this one
+        rest = path[len(base):]
+        name, _, below = rest.partition("/")
+        if below:
+            entries.setdefault(
+                name, DirectoryEntry(name=name, kind="dir", has_changes=(base + name) in changed_dirs)
+            )
+        else:
+            entries[name] = DirectoryEntry(name=name, kind="file", change=change_by_path.get(path))
+    return list(entries.values())
+
+
+def _entries_from_folder(resolved_dir: str) -> list[DirectoryEntry]:
+    entries: list[DirectoryEntry] = []
+    try:
+        with os.scandir(resolved_dir) as scan:
+            for item in scan:
+                if item.name in _NON_GIT_SKIPPED_NAMES:
+                    continue
+                if item.is_dir(follow_symlinks=False):
+                    entries.append(DirectoryEntry(name=item.name, kind="dir"))
+                elif item.is_file(follow_symlinks=False):
+                    entries.append(DirectoryEntry(name=item.name, kind="file"))
+    except OSError:
+        return []
+    return entries
+
+
+# --- branches -----------------------------------------------------------------------------------------------
+
+MAX_BRANCHES = 200
+# A checkout of a large repository can take a while; killing it midway would leave a half-switched tree.
+SWITCH_TIMEOUT_SECONDS = 120
+
+
+@dataclass
+class BranchList:
+    ok: bool
+    is_git_repo: bool = False
+    current: Optional[str] = None  # None when HEAD is detached
+    detached_at: Optional[str] = None  # the short commit id, when detached
+    unborn: bool = False  # `current` has no commits yet, so it is not in `branches` as git sees them
+    branches: list[str] = field(default_factory=list)  # local branches, most recently committed first
+    truncated: bool = False
+    reason: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "is_git_repo": self.is_git_repo,
+            "current": self.current,
+            "detached_at": self.detached_at,
+            "unborn": self.unborn,
+            "branches": self.branches,
+            "truncated": self.truncated,
+            "reason": self.reason,
+        }
+
+
+def list_branches(cwd: str) -> BranchList:
+    """The repository's local branches, most recently committed first, and which one is checked out."""
+    if not _is_git_repo(cwd):
+        return BranchList(ok=True, is_git_repo=False)
+    result = _run_git(
+        cwd, "for-each-ref", "--sort=-committerdate", "--format=%(HEAD)%(refname)", "refs/heads"
+    )
+    if result.returncode != 0:
+        return BranchList(ok=False, is_git_repo=True, reason="failed")
+    prefix = "refs/heads/"
+    current: Optional[str] = None
+    names: list[str] = []
+    for line in result.stdout.splitlines():
+        if len(line) <= 1 or not line[1:].startswith(prefix):
+            continue
+        name = line[1 + len(prefix):]
+        names.append(name)
+        if line[0] == "*":
+            current = name
+    detached_at: Optional[str] = None
+    unborn = False
+    if current is None:
+        head = _run_git(cwd, "rev-parse", "--short", "HEAD")
+        if head.returncode == 0 and head.stdout.strip():
+            detached_at = head.stdout.strip()
+        else:
+            # No commit to point at: either a repository with no commits yet (HEAD names a branch that does not
+            # exist yet) or something odd. Report the branch HEAD names, if any.
+            named = _run_git(cwd, "symbolic-ref", "--short", "-q", "HEAD")
+            if named.returncode == 0 and named.stdout.strip():
+                current = named.stdout.strip()
+                unborn = True
+                names = [current] + names
+    return BranchList(
+        ok=True,
+        is_git_repo=True,
+        current=current,
+        detached_at=detached_at,
+        unborn=unborn,
+        branches=names[:MAX_BRANCHES],
+        truncated=len(names) > MAX_BRANCHES,
+    )
+
+
+@dataclass
+class SwitchResult:
+    ok: bool
+    branch: Optional[str] = None
+    created: bool = False
+    # One of "not_a_repo" / "invalid_name" / "branch_exists" / "name_conflict" / "not_a_branch" /
+    # "operation_in_progress" / "would_overwrite_changes" / "checked_out_elsewhere" / "repo_busy" / "timed_out" /
+    # "failed" when ok=False.
+    reason: Optional[str] = None
+    # Git's own explanation, shortened, for the reasons where it helps (which files would be overwritten).
+    detail: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "branch": self.branch,
+            "created": self.created,
+            "reason": self.reason,
+            "detail": self.detail,
+        }
+
+
+# Files git leaves behind while a merge, rebase, cherry-pick, revert or bisect is half done.
+_IN_PROGRESS_MARKERS = (
+    "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply",
+)
+
+
+def _operation_in_progress(cwd: str) -> bool:
+    result = _run_git(cwd, "rev-parse", "--git-dir")
+    if result.returncode != 0:
+        return False
+    git_dir = result.stdout.strip()
+    if not os.path.isabs(git_dir):
+        git_dir = os.path.join(cwd, git_dir)
+    return any(os.path.exists(os.path.join(git_dir, marker)) for marker in _IN_PROGRESS_MARKERS)
+
+
+def switch_branch(cwd: str, name: str, create: bool = False) -> SwitchResult:
+    """Check out an existing local branch, or with `create` make a new one from the current commit and check it
+    out. NEVER forced: this is plain `git switch`, so git itself refuses when local changes would be overwritten
+    (or an untracked file is in the way), and uncommitted work that does not conflict simply comes along. The
+    name is checked first: an existing branch must be in the real branch list, and a new name must pass git's own
+    rules (which also rule out anything starting with '-'). Refused while a merge, rebase or similar is half done.
+    Git runs the repository's own `post-checkout` hook, as it would for the owner on the command line."""
+    if not _is_git_repo(cwd):
+        return SwitchResult(ok=False, reason="not_a_repo")
+    if _operation_in_progress(cwd):
+        return SwitchResult(ok=False, reason="operation_in_progress")
+
+    existing = list_branches(cwd)
+    if not existing.ok:
+        return SwitchResult(ok=False, reason="failed")
+    if create:
+        if name == "@" or _run_git(cwd, "check-ref-format", "--branch", name).returncode != 0:
+            return SwitchResult(ok=False, reason="invalid_name")
+        if name in existing.branches:
+            return SwitchResult(ok=False, reason="branch_exists")
+    else:
+        if name not in existing.branches:
+            return SwitchResult(ok=False, reason="not_a_branch")
+        if name == existing.current:
+            return SwitchResult(ok=True, branch=name)
+
+    args = ["switch", "-c", name] if create else ["switch", name]
+    message = ""
+    reason = "failed"
+    try:
+        result = _run_git(cwd, *args, timeout=SWITCH_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        result = None
+        reason = "timed_out"
+    if result is not None:
+        if result.returncode == 0:
+            return SwitchResult(ok=True, branch=name, created=create)
+        message = (result.stderr or result.stdout).strip()
+        reason = _classify_switch_failure(message)
+
+    # A failing or slow `post-checkout` hook can make git report failure (or be killed) after the checkout itself
+    # already happened. The repository's real state is the truth: if the branch is now checked out, say so.
+    now = list_branches(cwd)
+    if now.ok and now.current == name:
+        return SwitchResult(ok=True, branch=name, created=create, detail=message[:400] or None)
+    return SwitchResult(ok=False, reason=reason, detail=message[:400] or None)
+
+
+def _classify_switch_failure(message: str) -> str:
+    if "would be overwritten" in message:
+        return "would_overwrite_changes"
+    if "index.lock" in message:
+        return "repo_busy"
+    if "already used by worktree" in message or "already checked out at" in message:
+        return "checked_out_elsewhere"
+    if "already exists" in message:
+        return "branch_exists"
+    if "cannot lock ref" in message:
+        return "name_conflict"
+    return "failed"
+
