@@ -451,6 +451,8 @@ async def test_context_usage_is_emitted_after_each_completed_turn(adapter):
     events = adapter.subscribe("s1")
     started = await events.__anext__()
     assert started.type == "session_started"
+    # The reading taken as the session connects.
+    assert (await asyncio.wait_for(events.__anext__(), timeout=2)).type == "context_usage"
 
     client.push(
         ResultMessage(
@@ -472,6 +474,44 @@ async def test_context_usage_is_emitted_after_each_completed_turn(adapter):
     assert usage_event.data["is_auto_compact_enabled"] is True
     assert usage_event.data["auto_compact_threshold"] == 180000
     assert usage_event.data["model"] == "claude-opus-5"
+
+
+@pytest.mark.asyncio
+async def test_context_usage_is_emitted_once_the_session_connects(adapter):
+    """A resumed session can already be deep into its window; the phone's meter should not stay empty until
+    the next turn finishes."""
+    await adapter.connect("s1", resume="s1")
+    client = adapter._test_clients["latest"]
+
+    async def fake_get_context_usage():
+        return {"totalTokens": 120000, "maxTokens": 200000, "percentage": 60.0}
+
+    client.get_context_usage = fake_get_context_usage
+    events = adapter.subscribe("s1")
+    assert (await events.__anext__()).type == "session_started"
+
+    usage_event = await asyncio.wait_for(events.__anext__(), timeout=2)
+    assert usage_event.type == "context_usage"
+    assert usage_event.data["percentage"] == 60.0
+    assert usage_event.data["total_tokens"] == 120000
+
+
+@pytest.mark.asyncio
+async def test_disconnect_cancels_a_pending_connect_time_context_poll(adapter):
+    """A CLI that never answers the control request must not leave the poll behind after the session goes."""
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    never = asyncio.Event()
+
+    async def hanging_get_context_usage():
+        await never.wait()
+        return {}
+
+    client.get_context_usage = hanging_get_context_usage
+    session = adapter._sessions["s1"]
+    await asyncio.sleep(0)
+    await adapter.disconnect("s1")
+    assert session.context_task.done()
 
 
 @pytest.mark.asyncio

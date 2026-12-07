@@ -229,6 +229,10 @@ class SDKAdapter:
             client_request_id=client_request_id,
         )
         session.reader_task = asyncio.create_task(session.read_loop())
+        # One reading as soon as the session is up, so the phone's context meter shows before the first turn
+        # ends; a resumed session can already be far into its window. Its own task: the CLI answers this
+        # control request on its own time, and the conversation must not wait on it.
+        session.context_task = asyncio.create_task(session._emit_context_usage())
 
     async def send_message(self, session_id: str, text: str) -> None:
         session = self._get(session_id)
@@ -413,6 +417,7 @@ class SDKAdapter:
         # "RuntimeError: Event loop is closed" from that coroutine being
         # garbage-collected after the loop is gone.
         await cancel_and_wait(session.reader_task)
+        await cancel_and_wait(session.context_task)
         await session.client.disconnect()
         session.end("disconnected")
 
@@ -494,6 +499,7 @@ class _Session:
         self.rate_limit_estimator = rate_limit_estimator
         self.client: Any = None
         self.reader_task: Optional[asyncio.Task] = None
+        self.context_task: Optional[asyncio.Task] = None
         self.cwd: Optional[str] = None
         self._ended = False
         # Subagents (the "Task" tool) that have started and not yet reported a terminal state. The CLI
@@ -626,12 +632,12 @@ class _Session:
             self.end("crashed")
 
     async def _emit_context_usage(self) -> None:
-        """Polled once per completed turn (ResultMessage), not on every
-        message - the number is only meaningful once a turn has actually
-        finished, matching when the CLI's own /context command would read
-        it. Best-effort: a disconnected client, or a test double that
-        doesn't implement get_context_usage, must never crash the read
-        loop over what's a nice-to-have status update."""
+        """Polled once when the session connects and once per completed turn (ResultMessage), not on every
+        message: mid-turn the number is still moving, matching when the CLI's own /context command would read
+        it. Best-effort: a disconnected client, or a test double that doesn't implement get_context_usage,
+        must never crash the read loop over what's a nice-to-have status update."""
+        if self._ended:
+            return
         try:
             usage = await self.client.get_context_usage()
         except Exception as exc:
