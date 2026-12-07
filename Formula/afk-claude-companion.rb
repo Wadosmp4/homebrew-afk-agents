@@ -9,8 +9,8 @@ class AfkClaudeCompanion < Formula
 
   desc "Mac companion daemon for the AFK Claude remote-control app"
   homepage "https://github.com/Wadosmp4/homebrew-afk-claude"
-  url "https://github.com/Wadosmp4/homebrew-afk-claude/archive/refs/tags/v0.2.0.tar.gz"
-  sha256 "be731f8933fc99a7a97cfb4cd0be8dcd7179ff44b3378a5b8507cc4ebb10c0e1"
+  url "https://github.com/Wadosmp4/homebrew-afk-claude/archive/refs/tags/v0.4.0.tar.gz"
+  sha256 "c81e0a0af9e795bff18a0079844c1f160bb4b40b5bf72934aeba0763dc270e5e"
   license "MIT"
 
   depends_on "python@3.12"
