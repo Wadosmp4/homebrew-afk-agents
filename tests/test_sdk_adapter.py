@@ -773,6 +773,26 @@ async def test_task_updated_message_forwards_status(adapter):
 
 
 @pytest.mark.asyncio
+async def test_a_task_updated_to_a_finished_status_counts_as_ended(adapter):
+    """A subagent that reports a terminal status through task_updated is no longer running, so it stops holding
+    back "waiting for input"."""
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    client.push(_task_started("task-1"))
+    await events.__anext__()  # task_update started
+    assert adapter._sessions["s1"].active_tasks == {"task-1"}
+    client.push(TaskUpdatedMessage(subtype="task_updated", data={}, task_id="task-1", patch={}, status="completed"))
+    event = await asyncio.wait_for(events.__anext__(), timeout=1)
+    assert event.data["status"] == "completed"
+    await _assert_nothing_more(adapter)  # in particular, no session_ended: the session is still running
+    assert adapter.is_active("s1") is True
+    assert adapter._sessions["s1"].active_tasks == set()
+
+
+@pytest.mark.asyncio
 async def test_task_notification_message_forwards_status_and_summary(adapter):
     """The authoritative "this task is over" signal - stop_task()'s own
     docstring says a stopped task always reports here with status
@@ -1050,10 +1070,9 @@ def test_sdk_adapter_no_longer_uses_the_removed_approval_stack():
 
 
 @pytest.mark.asyncio
-async def test_a_tool_allowed_once_is_auto_allowed_on_later_calls_this_session(adapter):
-    """Once the phone allows a tool once, later calls to that same tool
-    name skip the prompt entirely for the rest of the session - approving
-    one Edit shouldn't mean re-approving every subsequent edit."""
+async def test_a_plain_allow_covers_only_that_one_request(adapter):
+    """Allowing one Bash call must not let a later, different command run unasked: each Allow answers exactly
+    one request, and anything the user wants repeated is a project rule instead."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1062,50 +1081,22 @@ async def test_a_tool_allowed_once_is_auto_allowed_on_later_calls_this_session(a
     from claude_agent_sdk import ToolPermissionContext
 
     first_call = asyncio.create_task(
-        client.options.can_use_tool("Edit", {"file_path": "a.py"}, ToolPermissionContext(tool_use_id="tool-1"))
+        client.options.can_use_tool("Bash", {"command": "npm test"}, ToolPermissionContext(tool_use_id="tool-1"))
     )
-    first_permission = await events.__anext__()
-    assert first_permission.type == "permission_request"
-    await adapter.respond_to_permission("s1", "tool-1", "allow")
-    first_result = await asyncio.wait_for(first_call, timeout=1)
-    assert first_result.behavior == "allow"
-
-    # Second Edit call: no permission_request this time - resolves
-    # immediately without the phone doing anything.
-    second_result = await asyncio.wait_for(
-        client.options.can_use_tool("Edit", {"file_path": "b.py"}, ToolPermissionContext(tool_use_id="tool-2")),
-        timeout=1,
-    )
-    assert second_result.behavior == "allow"
-
-
-@pytest.mark.asyncio
-async def test_auto_allow_is_scoped_to_the_specific_tool_name(adapter):
-    """Allowing Edit doesn't auto-allow Bash - the shortcut is per tool
-    name, not "the phone said allow once, allow everything forever"."""
-    await adapter.connect("s1")
-    client = adapter._test_clients["latest"]
-    events = adapter.subscribe("s1")
-    await events.__anext__()  # session_started
-
-    from claude_agent_sdk import ToolPermissionContext
-
-    edit_call = asyncio.create_task(
-        client.options.can_use_tool("Edit", {"file_path": "a.py"}, ToolPermissionContext(tool_use_id="tool-1"))
-    )
-    await events.__anext__()  # permission_request
+    assert (await events.__anext__()).type == "permission_request"
     await adapter.respond_to_permission("s1", "tool-1", "allow")
     await events.__anext__()  # permission_resolved
-    await asyncio.wait_for(edit_call, timeout=1)
+    assert (await asyncio.wait_for(first_call, timeout=1)).behavior == "allow"
 
-    bash_call = asyncio.create_task(
-        client.options.can_use_tool("Bash", {"command": "ls"}, ToolPermissionContext(tool_use_id="tool-2"))
+    second_call = asyncio.create_task(
+        client.options.can_use_tool("Bash", {"command": "rm -rf build"}, ToolPermissionContext(tool_use_id="tool-2"))
     )
-    bash_permission = await asyncio.wait_for(events.__anext__(), timeout=1)
-    assert bash_permission.type == "permission_request"
-    assert bash_permission.data["tool"] == "Bash"
-    await adapter.respond_to_permission("s1", "tool-2", "allow")
-    await asyncio.wait_for(bash_call, timeout=1)
+    second_permission = await asyncio.wait_for(events.__anext__(), timeout=1)
+    assert second_permission.type == "permission_request"
+    assert second_permission.data["request_id"] == "tool-2"
+    assert not second_call.done()
+    await adapter.respond_to_permission("s1", "tool-2", "deny")
+    assert (await asyncio.wait_for(second_call, timeout=1)).behavior == "deny"
 
 
 @pytest.mark.asyncio

@@ -43,27 +43,33 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import importlib.metadata
 import json
 import logging
 import os
 import pathlib
+import random
 import re
-from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 from uuid import uuid4
 
 import websockets
 
-from . import digest, git_status, history, projects, session_registry
+from . import history, projects, session_registry
+from .actions import files_git, merge_handlers
+from .actions import projects as project_actions
+from .actions import sessions as session_actions
+from .actions import settings as settings_actions
+from .actions.common import _redact_secrets
 from .agent_limit_coordinator import AgentLimitCoordinator
 from .adapters.base import AdapterProtocol
 from .adapters.codex_adapter import CodexAdapter
 from .adapters.events import Event
-from .adapters.observe_adapter import KNOWN_ENTRYPOINTS, ObserveAdapter
+from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
-from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, save_config
+from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config
 from .status_socket import StatusSocketServer
 
 logger = logging.getLogger(__name__)
@@ -116,6 +122,14 @@ def _companion_version() -> str:
 # every reconnect.
 COMPANION_VERSION = _companion_version()
 
+# What this companion supports beyond the base protocol, told to the relay in every hello and passed on to phones
+# in `companion_status`, so a phone shows a feature only for computers that have it.
+COMPANION_CAPABILITIES = ("permission_rules",)
+
+# Close codes meaning "the relay is restarting": 1012 now, 1001 from a relay that predates it.
+RESTART_CLOSE_CODES = frozenset({1001, 1012})
+RESTART_RETRY_JITTER_S = 1.0
+
 # Update Safety plan (U3), R4/R5/R6, KTD10: a second, separate Unix socket
 # from ObserveAdapter's own hooks.sock (adapters/observe_adapter.py) - this
 # one exists purely so the `companion precheck` CLI command (companion/cli.py)
@@ -125,53 +139,6 @@ COMPANION_VERSION = _companion_version()
 # command the operator runs themselves - never something `brew upgrade`
 # itself depends on or blocks on (R5).
 DEFAULT_STATUS_SOCKET_PATH = os.path.expanduser("~/.config/remote-claude-companion/status.sock")
-
-# Dynamic-linker/interpreter injection vectors - a phone-supplied cli_env
-# containing any of these could hijack the spawned CLI subprocess (e.g.
-# loading an attacker-controlled shared library into it) regardless of
-# what cli_path itself points to. Rejected outright rather than stripped,
-# so a rejected change is visible (the confirm-back below still reports
-# the last-accepted cli_env) instead of silently landing minus one key.
-_DANGEROUS_CLI_ENV_KEYS = frozenset({
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-})
-
-
-def _redact_secrets(value: Any, secrets: tuple[str, ...]) -> Any:
-    """KTD8: exact-substring redaction of currently-configured secret
-    values (device_token, personal_oauth_token) from anything forwarded to
-    the phone. Recurses through dicts/lists so it covers every event
-    shape uniformly - tool_result content (str or list of content
-    blocks), tool_call input (dict), assistant_message text (str) - without
-    needing per-event-type handling. Applied at `_send_event` (the one
-    function every live-forwarded event already passes through) and at the
-    history-replay path, which bypasses `_send_event` entirely.
-
-    `secrets` must already have falsy/empty values filtered out - an empty
-    string as a `str.replace` target would insert the placeholder between
-    every character."""
-    if isinstance(value, str):
-        for secret in secrets:
-            value = value.replace(secret, "[redacted]")
-        return value
-    if isinstance(value, dict):
-        return {key: _redact_secrets(item, secrets) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_redact_secrets(item, secrets) for item in value]
-    return value
-
-
-_VALID_ACCOUNTS = frozenset({"vscode", "personal"})
-# Codex Agent Integration plan (002), U2 (R10): Codex's own independent
-# account-mode allowlist. Deliberately a distinct frozenset from
-# _VALID_ACCOUNTS above, not a shared alias - the two agents' reject paths
-# must stay independent even though the values happen to read the same.
-_VALID_CODEX_ACCOUNTS = frozenset({"vscode", "personal"})
 
 # code-review finding (P1): the post-restart SDK-resume fast path below
 # (`_adapter_for(session_id, include_observed=False)` before ever trying
@@ -198,16 +165,10 @@ _VALID_CODEX_ACCOUNTS = frozenset({"vscode", "personal"})
 # an effect.
 _RESUME_WORTHY_ACTION_KINDS = frozenset({"send_message", "respond_to_permission"})
 
-# KTD4: set_personal_account_token's raw pasted token rides straight in the
-# action dict - _handle_action's generic exception logger (below) logs the
-# whole action on any dispatch failure, which would otherwise print it even
-# though it was never yet written to self.config (and so isn't caught by
-# _redact_secrets, which only knows about already-configured values).
-#
-# code-review finding: `cli_env` (set_cli_settings) is included too - a
-# secret placed there by misuse could otherwise get logged in full at ERROR
-# level if dispatch later raises for an unrelated reason, the same exposure
-# `token` above exists to close.
+# A credential an older phone sends rides straight in the action dict, and _handle_action's generic exception
+# logger logs the whole action on any dispatch failure - _redact_secrets only knows values already in the config.
+# `cli_env` (set_cli_settings) is scrubbed too: a secret placed there by misuse would otherwise be logged in full
+# if dispatch raises for an unrelated reason.
 _ACTION_KEYS_NEVER_LOGGED = ("token", "cli_env")
 
 # Action kinds older phone builds sent to put a credential on this computer. Refused outright (see the
@@ -227,24 +188,6 @@ def _scrub_action_for_logging(action: dict[str, Any]) -> dict[str, Any]:
 # a phone-set cli_env entry) could otherwise silently defeat the "personal"
 # identity switch.
 _PRECEDENCE_ENV_KEYS_TO_NEUTRALIZE_FOR_PERSONAL = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
-
-
-def _is_valid_remote_cli_path(cli_path: str) -> bool:
-    """A phone-supplied cli_path is a code-execution-adjacent primitive
-    (it's what gets spawned for every subsequent session on this Mac) -
-    this doesn't try to whitelist a specific binary name (users legitimately
-    point this at a custom claude build or wrapper script - KTD5), but does
-    require it to be an absolute path to a file that already exists on this
-    machine and is executable. That closes the sharpest edge of "any phone
-    token can point the companion at an arbitrary path" - it can only ever
-    select among executables already present on disk, not stage a brand
-    new one via this action alone."""
-    if not os.path.isabs(cli_path):
-        return False
-    try:
-        return os.path.isfile(cli_path) and os.access(cli_path, os.X_OK)
-    except OSError:
-        return False
 
 
 class CompanionDaemon:
@@ -276,11 +219,14 @@ class CompanionDaemon:
         # config.py's own load_config/save_config now read/write a table
         # inside it.
         self.config_path = config_path or DEFAULT_SESSION_REGISTRY_PATH
-        self.sdk_adapter = sdk_adapter or SDKAdapter()
+        # Project rules sit beside the session registry and the config, in the same file.
+        self.permission_rules_path = session_registry_path or self.config_path
+        self.sdk_adapter = sdk_adapter or SDKAdapter(permission_rules_path=self.permission_rules_path)
         self.observe_adapter = observe_adapter or ObserveAdapter(
             required_entrypoints=frozenset(config.observe_entrypoints),
             auto_approve=config.observe_auto_approve,
             llm_judge=config.observe_llm_judge,
+            permission_rules_path=self.permission_rules_path,
         )
         # Multi-Agent Adapter plan (009), U1: the third adapter this
         # registry was always meant to grow into (see U2's comment below) -
@@ -332,6 +278,11 @@ class CompanionDaemon:
         self.heartbeats_sent = 0
         self._stop_event = asyncio.Event()
         self._backoff = config.reconnect_initial_delay
+        # The relay's close code on the last connection, and whether a restart may still get a quick retry: the
+        # new relay is usually up within a second, so the first retry after a 1012 (or 1001 from an older relay)
+        # waits a random 0-1 s instead of the backoff. Set again by the next successful connect.
+        self._last_close_code: Optional[int] = None
+        self._quick_retry_available = True
         # session_id -> the task currently forwarding its events, bound to
         # whichever connection spawned it. See _serve_connection's cleanup
         # for why these must be torn down on disconnect, not left to
@@ -458,6 +409,10 @@ class CompanionDaemon:
                 if self._stop_event.is_set():
                     break
                 self.state = "reconnecting"
+                if self._last_close_code in RESTART_CLOSE_CODES and self._quick_retry_available:
+                    self._quick_retry_available = False
+                    await self._sleep_or_stop(random.uniform(0, RESTART_RETRY_JITTER_S))
+                    continue
                 await self._sleep_or_stop(self._backoff)
                 self._backoff = min(self._backoff * 2, self.config.reconnect_max_delay)
         finally:
@@ -474,26 +429,46 @@ class CompanionDaemon:
         self.state = "stopped"
 
     async def _connect_and_serve(self) -> None:
+        self._last_close_code = None
         async with websockets.connect(self.config.relay_url) as ws:
-            # Update Safety plan (U1/R1): reports this companion's own
-            # version at connect time - the relay is the sole enforcement
-            # point for version compatibility (R2), so this daemon makes no
-            # attempt to interpret or validate the relay's own version in
-            # return, only to report its own honestly.
-            await ws.send(
-                json.dumps(
-                    {"token": self.config.device_token, "type": "hello", "version": COMPANION_VERSION}
-                )
-            )
-            reply = json.loads(await ws.recv())
-            if reply.get("type") != "ack":
-                raise websockets.exceptions.WebSocketException(
-                    f"relay did not acknowledge companion auth: {reply!r}"
-                )
+            try:
+                await self._authenticate_and_serve(ws)
+            finally:
+                self._last_close_code = ws.close_code
 
-            self._backoff = self.config.reconnect_initial_delay  # reset on success
-            self.state = "connected"
-            await self._serve_connection(ws)
+    async def _authenticate_and_serve(self, ws) -> None:
+        # Reports this companion's own
+        # version at connect time - the relay is the sole enforcement
+        # point for version compatibility, so this daemon makes no
+        # attempt to interpret or validate the relay's own version in
+        # return, only to report its own honestly.
+        await ws.send(json.dumps(self._hello()))
+        reply = json.loads(await ws.recv())
+        if reply.get("type") != "ack":
+            raise websockets.exceptions.WebSocketException(
+                f"relay did not acknowledge companion auth: {reply!r}"
+            )
+
+        self._backoff = self.config.reconnect_initial_delay  # reset on success
+        self._quick_retry_available = True
+        self.state = "connected"
+        await self._serve_connection(ws)
+
+    def _hello(self) -> dict[str, Any]:
+        """The first message on every connection. `pending_request_ids` lets the relay drop inbox rows for requests
+        this computer no longer waits on (answered while the relay was away, or lost in a restart)."""
+        pending: list[str] = []
+        for adapter in self.adapters:
+            ids = getattr(adapter, "pending_request_ids", None)
+            if callable(ids):
+                pending.extend(ids())
+        return {
+            "token": self.config.device_token,
+            "type": "hello",
+            "version": COMPANION_VERSION,
+            "capabilities": list(COMPANION_CAPABILITIES),
+            "pending_request_ids": sorted(set(pending)),
+        }
 
     async def _serve_connection(self, ws: "websockets.WebSocketClientProtocol") -> None:
         """Run heartbeat, inbound-action handling, and observe-session
@@ -582,73 +557,18 @@ class CompanionDaemon:
     # given its adapter.
 
     def _build_action_handlers(self) -> dict[str, Callable[["websockets.WebSocketClientProtocol", dict], Awaitable[None]]]:
-        ws_only = {
-            "list_projects": self._handle_list_projects,
-            "list_active_sessions": self._handle_list_active_sessions,
-            "get_observe_settings": self._handle_get_observe_settings,
-            "get_auto_approve_settings": self._handle_get_auto_approve_settings,
-            "get_cli_settings": self._handle_get_cli_settings,
-            "get_account_settings": self._handle_get_account_settings,
-            "clear_personal_account_token": self._handle_clear_personal_account_token,
-            "clear_personal_codex_account_token": self._handle_clear_personal_codex_account_token,
-        }
-        handlers: dict[str, Callable[["websockets.WebSocketClientProtocol", dict], Awaitable[None]]] = {
-            kind: (lambda ws, action, _handle=handle: _handle(ws)) for kind, handle in ws_only.items()
-        }
-        # Handlers that read fields from the action.
-        handlers.update(
-            {
-                "start_session": self._on_start_session,
-                "open_session": self._on_open_session,
-                "list_project_sessions": lambda ws, a: self._handle_list_project_sessions(ws, a.get("cwd")),
-                "read_session_history": lambda ws, a: self._handle_read_session_history(ws, a.get("session_id")),
-                "set_observe_entrypoints": lambda ws, a: self._handle_set_observe_entrypoints(ws, a.get("entrypoints")),
-                "set_auto_approve_settings": lambda ws, a: self._handle_set_auto_approve_settings(
-                    ws, a.get("auto_approve"), a.get("llm_judge")
-                ),
-                "set_cli_settings": lambda ws, a: self._handle_set_cli_settings(ws, a.get("cli_path"), a.get("cli_env")),
-                "set_active_account": lambda ws, a: self._handle_set_active_account(ws, a.get("active_account")),
-                "set_active_codex_account": lambda ws, a: self._handle_set_active_codex_account(
-                    ws, a.get("codex_active_account")
-                ),
-                "compose_digest": lambda ws, a: self._handle_compose_digest(ws, a.get("session_summaries")),
-            }
+        handlers = merge_handlers(
+            session_actions.ACTIONS, settings_actions.ACTIONS, project_actions.ACTIONS
         )
+        bound = {kind: functools.partial(handler, self) for kind, handler in handlers.items()}
+        # Registered last so no module's entry can replace a refusal.
         for kind in _CREDENTIAL_ACTION_KINDS_REFUSED:
-            handlers[kind] = self._refuse_credential_action
-        return handlers
+            bound[kind] = functools.partial(settings_actions.refuse_credential_action, self)
+        return bound
 
     def _build_session_handlers(self) -> dict[str, Callable[[Any, str, dict], Awaitable[None]]]:
-        return {
-            "send_message": lambda adapter, sid, a: adapter.send_message(sid, a.get("text", "")),
-            "interrupt": lambda adapter, sid, a: adapter.interrupt(sid),
-            "compact": lambda adapter, sid, a: adapter.compact(sid),
-            "end_session": self._on_end_session,
-            "respond_to_permission": lambda adapter, sid, a: adapter.respond_to_permission(
-                sid, a.get("request_id"), a.get("decision"), message=a.get("message", "")
-            ),
-            # Not an adapter capability: the offer state lives on self.agent_limits, not on any one adapter.
-            "resolve_agent_limit_offer": lambda adapter, sid, a: self.agent_limits.resolve_agent_limit_offer(
-                adapter, sid, a.get("rate_limit_type"), a.get("decision")
-            ),
-            "git_status": lambda adapter, sid, a: self._handle_git_status(adapter, sid),
-            "git_diff": lambda adapter, sid, a: self._handle_git_diff(adapter, sid, a.get("path")),
-            "list_project_files": lambda adapter, sid, a: self._handle_list_project_files(adapter, sid, a.get("path")),
-            "list_branches": lambda adapter, sid, a: self._handle_list_branches(adapter, sid),
-            "switch_branch": lambda adapter, sid, a: self._handle_switch_branch(
-                adapter, sid, a.get("name"), a.get("create") is True
-            ),
-            "get_file_content": lambda adapter, sid, a: self._handle_get_file_content(adapter, sid, a.get("path")),
-            "write_session_file": lambda adapter, sid, a: self._handle_write_session_file(
-                adapter, sid, a.get("path"), a.get("previous_content"), a.get("new_content")
-            ),
-            "get_session_digest": lambda adapter, sid, a: self._handle_session_digest(adapter, sid),
-            "set_session_auto_approve": self._on_set_session_auto_approve,
-            "set_session_permission_mode": self._on_set_session_permission_mode,
-            "set_session_model": self._on_set_session_model,
-            "set_session_sandbox": self._on_set_session_sandbox,
-            "stop_task": self._on_stop_task,
-        }
+        handlers = merge_handlers(session_actions.SESSION_ACTIONS, files_git.SESSION_ACTIONS)
+        return {kind: functools.partial(handler, self) for kind, handler in handlers.items()}
 
     async def _dispatch_action(self, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
         kind = action.get("kind")
@@ -657,45 +577,6 @@ class CompanionDaemon:
             await handler(ws, action)
             return
         await self._dispatch_session_scoped_action(ws, kind, action)
-
-    async def _on_start_session(self, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
-        # "claude_code" is the default so a caller that sends no `agent` behaves as it always did. An unknown
-        # agent is rejected outright (logged, nothing created): there is no start-specific reply event, so
-        # declining to create a session is the reply.
-        agent = action.get("agent") or "claude_code"
-        if agent not in self._session_starters:
-            logger.warning(
-                "rejected start_session agent %r: must be one of %r", agent, sorted(self._session_starters)
-            )
-            return
-        try:
-            await self._start_session_for_agent(
-                ws,
-                agent,
-                cwd=action.get("cwd"),
-                model=action.get("model"),
-                permission_mode=action.get("permission_mode"),
-                sandbox=action.get("sandbox"),
-                # Echoed back on session_started so the requesting phone recognises its own new session without
-                # comparing cwd strings (realpath resolves through symlinks, which broke that matching).
-                client_request_id=action.get("client_request_id"),
-            )
-        except Exception:
-            logger.exception("start_session failed for action %r", action)
-
-    async def _on_open_session(self, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
-        # An observed session's content only starts forwarding once the phone actually opens it. A no-op for a
-        # session this companion started, which forwards from the moment it was created.
-        self.observe_adapter.open_session(action.get("session_id"))
-
-    async def _refuse_credential_action(self, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
-        # Never stored, never echoed, never logged. A personal Claude token or Codex key is set only at this
-        # computer's own terminal (`token set`): anything typed on the phone would pass through the relay, which
-        # must not intermediate a user's provider credentials.
-        logger.warning(
-            "refused %s: personal tokens are set only on this computer (use `token set`)", action.get("kind")
-        )
-        await self._handle_get_account_settings(ws)
 
     # -- starting a session ----------------------------------------------------------------------------------
 
@@ -833,90 +714,6 @@ class CompanionDaemon:
         except Exception:
             logger.exception("action %r failed for session %r", kind, session_id)
 
-    async def _on_end_session(self, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
-        # Mark the registry 'ended' here, before the adapter drops the session, not only reactively when
-        # `_forward_events` sees session_ended. Otherwise another action for this id, dispatched in the window
-        # between the adapter popping the session and the registry write landing, would find no adapter, see the
-        # registry still 'active', and resurrect the session the user just ended. `_forward_events` keeps its own
-        # mark for a session that ends on its own.
-        if adapter is self.sdk_adapter:
-            async with self._session_registry_lock:
-                await asyncio.to_thread(session_registry.mark_session_ended, session_id, self.session_registry_path)
-        await adapter.disconnect(session_id)
-
-    async def _on_set_session_auto_approve(self, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
-        # Only the observed-session adapter still has its own auto-approve; sessions this companion starts use
-        # permission mode and model instead. Guarded explicitly rather than relying on adapters sharing a name.
-        if adapter is self.observe_adapter:
-            adapter.set_session_auto_approve(session_id, action.get("auto_approve"), action.get("llm_judge"))
-
-    async def _on_set_session_permission_mode(self, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
-        # Live, no-reconnect change, Claude sessions only (an observed session has no client of ours to send a
-        # control request to). Persisted only when the adapter reports success, so a later restart-resume picks
-        # up the live change; persisting is not what applies it.
-        if adapter is self.sdk_adapter:
-            mode = action.get("permission_mode")
-            if await adapter.set_session_permission_mode(session_id, mode):
-                await self._persist_sdk_session_registry(session_id, permission_mode=mode)
-
-    async def _on_set_session_model(self, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
-        # Same shape as the permission mode above. A Codex session takes the same action: its setter is local
-        # state only (synchronous), and Codex sessions have no registry row to persist to.
-        if adapter is self.sdk_adapter:
-            model = action.get("model")
-            if await adapter.set_session_model(session_id, model):
-                await self._persist_sdk_session_registry(session_id, model=model)
-        elif adapter is self.codex_adapter:
-            self.codex_adapter.set_session_model(session_id, action.get("model"))
-
-    async def _on_set_session_sandbox(self, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
-        # Codex only (Claude has no sandbox concept); a no-op for any other adapter.
-        if adapter is self.codex_adapter:
-            self.codex_adapter.set_session_sandbox(session_id, action.get("sandbox"))
-
-    async def _on_stop_task(self, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
-        # Stops a background subagent the session started with the "Task" tool. Claude sessions only (the other
-        # adapters have no client of ours to send the control request to). Nothing to persist.
-        if adapter is self.sdk_adapter:
-            await adapter.stop_task(session_id, action.get("task_id"))
-
-    async def _handle_list_projects(self, ws: "websockets.WebSocketClientProtocol") -> None:
-        """Sessions-screen picker (no session_id, unlike git_status/
-        git_diff): sent as a synthetic event on a fixed sentinel
-        session_id rather than through an adapter's `emit_custom`, since
-        that requires an already-connected session and this isn't scoped
-        to one. `event_id` is always 0 - the relay's replay cache keys on
-        (session_id, event_id) and just overwrites, which is exactly what
-        we want for a point-in-time snapshot with no history to replay."""
-        result = await asyncio.to_thread(projects.list_projects, None, self.recents_path)
-        event = {
-            "session_id": "_projects",
-            "event_id": 0,
-            "type": "project_list",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": {"projects": result},
-        }
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
-
-    async def _handle_list_active_sessions(self, ws: "websockets.WebSocketClientProtocol") -> None:
-        """SessionListScreen.tsx has no other way to learn what's already
-        running - it normally only ever finds out about a session by
-        witnessing its session_started event live, which a fresh screen
-        instance (e.g. navigated back to after unmounting - React
-        Navigation only keeps a *covered* screen alive, not one you've
-        actually navigated back past) never gets to see. This snapshot
-        fills that gap on mount, the same way _handle_list_projects fills
-        it for the project picker."""
-        sessions = await self._gather_active_sessions()
-        event = {
-            "session_id": "_active_sessions",
-            "event_id": 0,
-            "type": "active_sessions",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": {"sessions": sessions},
-        }
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
-
     async def _gather_active_sessions(self) -> list[dict[str, Any]]:
         """The combined snapshot _handle_list_active_sessions sends to the
         phone - extracted (Update Safety plan U3, KTD11) so
@@ -1011,485 +808,6 @@ class CompanionDaemon:
         sessions an upgrade could actually disrupt."""
         sessions = await self._gather_active_sessions()
         return sum(1 for session in sessions if session["active"])
-
-    async def _handle_list_project_sessions(
-        self, ws: "websockets.WebSocketClientProtocol", cwd: Optional[str]
-    ) -> None:
-        """Past-session browsing (R: "see previous history of the
-        project"), read-only - see companion/history.py. Sentinel
-        session_id embeds the requested cwd so a phone browsing two
-        different projects' histories in quick succession gets two
-        distinguishable cached responses rather than one clobbering the
-        other (unlike _handle_list_projects, which has only ever needed
-        one global snapshot)."""
-        if not cwd:
-            logger.warning("list_project_sessions action missing cwd")
-            return
-        result = await asyncio.to_thread(history.list_project_sessions, cwd)
-        event = {
-            "session_id": f"_history_list:{cwd}",
-            "event_id": 0,
-            "type": "session_history_list",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": {"cwd": cwd, "sessions": [asdict(s) for s in result]},
-        }
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
-
-    async def _handle_read_session_history(
-        self, ws: "websockets.WebSocketClientProtocol", session_id: Optional[str]
-    ) -> None:
-        if not session_id:
-            logger.warning("read_session_history action missing session_id")
-            return
-        events = await asyncio.to_thread(history.read_session_history, session_id)
-        # KTD8: this path sends directly over the websocket and bypasses
-        # _send_event entirely, so it needs its own redaction pass rather
-        # than inheriting _send_event's.
-        redacted_events = _redact_secrets(events if events is not None else [], self._secret_values())
-        event = {
-            "session_id": f"_history:{session_id}",
-            "event_id": 0,
-            "type": "session_history",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": {"session_id": session_id, "events": redacted_events},
-        }
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
-
-    async def _handle_get_observe_settings(self, ws: "websockets.WebSocketClientProtocol") -> None:
-        """R: "give an ability to choose what clients to use" - reports
-        every entrypoint value this build knows about plus which ones are
-        currently selected, so the phone can render a set of toggles
-        without hardcoding the list on both sides."""
-        event = {
-            "session_id": "_observe_settings",
-            "event_id": 0,
-            "type": "observe_settings",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": {
-                "known_entrypoints": list(KNOWN_ENTRYPOINTS),
-                "selected_entrypoints": sorted(self.observe_adapter.get_required_entrypoints()),
-            },
-        }
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
-
-    async def _handle_set_observe_entrypoints(
-        self, ws: "websockets.WebSocketClientProtocol", entrypoints: Optional[list]
-    ) -> None:
-        if entrypoints is None:
-            logger.warning("set_observe_entrypoints action missing entrypoints")
-            return
-        # code-review finding: a bare string (or any non-list-of-strings
-        # payload) must be rejected outright, not passed to frozenset() -
-        # frozenset() happily iterates a str's individual characters
-        # instead of raising, which would silently corrupt the configured
-        # entrypoint set rather than failing loudly. Reject-and-confirm-back
-        # matches this file's own convention elsewhere (e.g.
-        # _handle_set_active_account) for an invalid phone-supplied value.
-        if not isinstance(entrypoints, list) or not all(isinstance(e, str) for e in entrypoints):
-            logger.warning(
-                "rejected set_observe_entrypoints %r: expected a list of strings", entrypoints
-            )
-            await self._handle_get_observe_settings(ws)
-            return
-        chosen = frozenset(entrypoints)
-        self.observe_adapter.set_required_entrypoints(chosen)
-        self.config.observe_entrypoints = sorted(chosen)
-        await asyncio.to_thread(save_config, self.config_path, self.config)
-        await self._handle_get_observe_settings(ws)  # confirm back with the new state
-
-    async def _handle_get_auto_approve_settings(self, ws: "websockets.WebSocketClientProtocol") -> None:
-        """The auto-approve/AI-judgment policy (companion/auto_approve.py,
-        companion/risk_judge.py) applies to *every* session once enabled
-        here - both ones the phone starts (via start_session's own
-        auto_approve/llm_judge flags, which default to this same value -
-        see mobile/screens/SessionListScreen.tsx) and ones discovered from
-        a terminal-started `claude` session (ObserveAdapter's hook path).
-        This is a single global switch, not per-session, since an observed
-        session was never "started" by the phone at all."""
-        event = {
-            "session_id": "_auto_approve_settings",
-            "event_id": 0,
-            "type": "auto_approve_settings",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": {
-                "auto_approve": self.observe_adapter.get_auto_approve(),
-                "llm_judge": self.observe_adapter.get_llm_judge(),
-            },
-        }
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
-
-    async def _handle_set_auto_approve_settings(
-        self, ws: "websockets.WebSocketClientProtocol", auto_approve: Optional[bool], llm_judge: Optional[bool]
-    ) -> None:
-        if auto_approve is not None:
-            self.observe_adapter.set_auto_approve(bool(auto_approve))
-            self.config.observe_auto_approve = bool(auto_approve)
-        if llm_judge is not None:
-            self.observe_adapter.set_llm_judge(bool(llm_judge))
-            self.config.observe_llm_judge = bool(llm_judge)
-        await asyncio.to_thread(save_config, self.config_path, self.config)
-        await self._handle_get_auto_approve_settings(ws)  # confirm back with the new state
-
-    async def _handle_get_cli_settings(
-        self, ws: "websockets.WebSocketClientProtocol", rejected: tuple[str, ...] = ()
-    ) -> None:
-        """R7/KD5/KTD5: which Claude Code CLI binary/profile this Mac's
-        companion invokes for new SDK-owned sessions - a Mac-level setting
-        (not per-session, not per-request), so this is the whole state
-        rather than anything scoped to a session_id."""
-        event = {
-            "session_id": "_cli_settings",
-            "event_id": 0,
-            "type": "cli_settings",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": {
-                "cli_path": self.config.cli_path,
-                "cli_env": self.config.cli_env,
-                # Only present when a value just sent was refused, so the phone can say so right
-                # away instead of waiting out its pending-confirmation timeout.
-                **({"rejected": list(rejected)} if rejected else {}),
-            },
-        }
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
-
-    async def _handle_set_cli_settings(
-        self, ws: "websockets.WebSocketClientProtocol", cli_path: Optional[str], cli_env: Optional[dict]
-    ) -> None:
-        """`None` for either argument leaves that field as it was already
-        saved, same convention as _handle_set_auto_approve_settings - the
-        phone sends only the field(s) it's actually changing.
-
-        Unlike the other settings this daemon accepts over the wire,
-        cli_path/cli_env feed straight into the subprocess spawned for
-        every subsequent session (sdk_adapter.py's ClaudeAgentOptions) -
-        entirely outside the can_use_tool permission gating everything
-        else goes through. A rejected value is dropped silently from this
-        call (logged, not applied) rather than raising - the confirm-back
-        below still reports the last-accepted state either way, so the
-        phone can tell a rejection happened by comparing what it sent
-        against what comes back."""
-        rejected: list[str] = []
-        if cli_path is not None:
-            if not cli_path.strip():
-                # The phone's "leave blank to use the default" - the only way back to the
-                # default once a path has been set.
-                self.config.cli_path = None
-            elif _is_valid_remote_cli_path(cli_path):
-                self.config.cli_path = cli_path
-            else:
-                logger.warning(
-                    "rejected set_cli_settings cli_path %r: not an absolute path to an existing executable file",
-                    cli_path,
-                )
-                rejected.append("cli_path")
-        if cli_env is not None:
-            # code-review finding: cli_env must be dict-shaped (with str
-            # keys/values, matching ClaudeAgentOptions.env's own typing)
-            # before `dict(cli_env)` ever runs - a list or other non-dict
-            # payload can raise ValueError/TypeError there uncaught,
-            # dropping this whole action with no confirm-back event at all
-            # (unlike every other rejection path in this method, which logs
-            # and still falls through to the confirm-back below).
-            if not isinstance(cli_env, dict) or not all(
-                isinstance(k, str) and isinstance(v, str) for k, v in cli_env.items()
-            ):
-                logger.warning("rejected set_cli_settings cli_env %r: expected a dict of str to str", cli_env)
-                rejected.append("cli_env")
-            else:
-                dangerous = _DANGEROUS_CLI_ENV_KEYS.intersection(cli_env)
-                if not dangerous:
-                    self.config.cli_env = dict(cli_env)
-                else:
-                    logger.warning("rejected set_cli_settings cli_env: disallowed key(s) %r", sorted(dangerous))
-                    rejected.append("cli_env")
-        await asyncio.to_thread(save_config, self.config_path, self.config)
-        # confirm back with the (possibly-unchanged) state, naming anything that was refused
-        await self._handle_get_cli_settings(ws, tuple(rejected))
-
-    async def _handle_get_account_settings(self, ws: "websockets.WebSocketClientProtocol") -> None:
-        """R1/R2 (session-account-switch): which identity new SDK-owned
-        sessions launch under. Never reports personal_oauth_token's raw
-        value (KTD4) - only whether it's configured, so the phone can show
-        the "Custom auth token" option as available/unavailable without the
-        secret ever riding this response.
-
-        Codex Agent Integration plan (002), U2 (R8): the same event now
-        also carries Codex's own, independent codex_active_account/
-        codex_personal_configured fields alongside Claude's - one wider
-        payload rather than a second event, since both describe the same
-        "what does this companion report as its account settings" moment
-        and the phone already re-fetches/re-renders this whole event on any
-        one change (R10: reads self.config.codex_* only, never
-        active_account/personal_oauth_token)."""
-        event = {
-            "session_id": "_account_settings",
-            "event_id": 0,
-            "type": "account_settings",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": {
-                "active_account": self.config.active_account,
-                "personal_configured": self.config.personal_oauth_token is not None,
-                "codex_active_account": self.config.codex_active_account,
-                "codex_personal_configured": self.config.codex_personal_api_key is not None,
-            },
-        }
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
-
-    async def _handle_set_active_account(
-        self, ws: "websockets.WebSocketClientProtocol", active_account: Optional[str]
-    ) -> None:
-        """R2: rejects an unknown value, and rejects switching to
-        "personal" before a token exists (the daemon-side backstop for
-        what U4's UI already prevents by disabling that option) - same
-        reject-outright-but-still-confirm-back convention as
-        _handle_set_cli_settings."""
-        if active_account is None:
-            logger.warning("set_active_account action missing active_account")
-            await self._handle_get_account_settings(ws)
-            return
-        if active_account not in _VALID_ACCOUNTS:
-            logger.warning("rejected set_active_account %r: must be one of %r", active_account, sorted(_VALID_ACCOUNTS))
-            await self._handle_get_account_settings(ws)
-            return
-        if active_account == "personal" and self.config.personal_oauth_token is None:
-            logger.warning("rejected set_active_account 'personal': no personal_oauth_token configured yet")
-            await self._handle_get_account_settings(ws)
-            return
-        self.config.active_account = active_account
-        await asyncio.to_thread(save_config, self.config_path, self.config)
-        await self._handle_get_account_settings(ws)
-
-    async def _handle_clear_personal_account_token(self, ws: "websockets.WebSocketClientProtocol") -> None:
-        """Design fix (user report): the mobile UI's own "Remove token"
-        affordance. Also resets active_account back to 'vscode' when the
-        token being cleared is the one currently in use - mirroring
-        _handle_set_active_account's own "personal requires a token"
-        backstop, since leaving active_account='personal' with no token on
-        file would just make the *next* new session silently fall back to
-        whatever the CLI's own ambient auth resolves to, with no signal
-        anywhere that this Mac's chosen identity quietly stopped applying."""
-        self.config.personal_oauth_token = None
-        if self.config.active_account == "personal":
-            self.config.active_account = "vscode"
-        await asyncio.to_thread(save_config, self.config_path, self.config)
-        await self._handle_get_account_settings(ws)
-
-    async def _handle_set_active_codex_account(
-        self, ws: "websockets.WebSocketClientProtocol", codex_active_account: Optional[str]
-    ) -> None:
-        """Codex Agent Integration plan (002), U2 (R9/R10): mirrors
-        _handle_set_active_account exactly, one level over - rejects an
-        unknown value, and rejects switching to "personal" before a
-        codex_personal_api_key exists, same reject-outright-but-still-
-        confirm-back convention. Only ever reads/writes
-        self.config.codex_active_account - never Claude's own
-        active_account (R10)."""
-        if codex_active_account is None:
-            logger.warning("set_active_codex_account action missing codex_active_account")
-            await self._handle_get_account_settings(ws)
-            return
-        if codex_active_account not in _VALID_CODEX_ACCOUNTS:
-            logger.warning(
-                "rejected set_active_codex_account %r: must be one of %r",
-                codex_active_account,
-                sorted(_VALID_CODEX_ACCOUNTS),
-            )
-            await self._handle_get_account_settings(ws)
-            return
-        if codex_active_account == "personal" and self.config.codex_personal_api_key is None:
-            logger.warning(
-                "rejected set_active_codex_account 'personal': no codex_personal_api_key configured yet"
-            )
-            await self._handle_get_account_settings(ws)
-            return
-        self.config.codex_active_account = codex_active_account
-        await asyncio.to_thread(save_config, self.config_path, self.config)
-        await self._handle_get_account_settings(ws)
-
-    async def _handle_clear_personal_codex_account_token(self, ws: "websockets.WebSocketClientProtocol") -> None:
-        """Codex's own twin of _handle_clear_personal_account_token - only
-        ever touches codex_personal_api_key/codex_active_account, never
-        Claude's own fields (R10)."""
-        self.config.codex_personal_api_key = None
-        if self.config.codex_active_account == "personal":
-            self.config.codex_active_account = "vscode"
-        await asyncio.to_thread(save_config, self.config_path, self.config)
-        await self._handle_get_account_settings(ws)
-
-    async def _handle_git_status(self, adapter, session_id: str) -> None:
-        """U10 (R16): computes git status for the session's cwd off the
-        event loop (subprocess calls block) and injects the result into
-        the session's own event stream via `emit_custom` - it then rides
-        the same forwarding path (_forward_events) as every other event."""
-        cwd = adapter.get_cwd(session_id)
-        if cwd is None:
-            adapter.emit_custom(session_id, "git_status", is_git_repo=False)
-            return
-        status = await asyncio.to_thread(git_status.get_status, cwd)
-        adapter.emit_custom(session_id, "git_status", **status.to_dict())
-
-    async def _handle_git_diff(self, adapter, session_id: str, path: Optional[str]) -> None:
-        if not path:
-            logger.warning("git_diff action missing path for session %r", session_id)
-            return
-        cwd = adapter.get_cwd(session_id)
-        if cwd is None:
-            adapter.emit_custom(session_id, "git_diff", is_git_repo=False, path=path)
-            return
-        diff = await asyncio.to_thread(git_status.get_diff, cwd, path)
-        adapter.emit_custom(session_id, "git_diff", path=path, **diff.to_dict())
-
-    async def _handle_list_project_files(self, adapter, session_id: str, path: Optional[str]) -> None:
-        """One folder of the session's project (`path` is relative to the session's folder, empty or missing for
-        the top), sent as a `project_files` event on the session's own stream. A folder that cannot be listed
-        still gets an event with `ok: false` and a reason, so the phone is never left waiting."""
-        requested = path or ""
-        cwd = adapter.get_cwd(session_id)
-        if cwd is None:
-            adapter.emit_custom(
-                session_id, "project_files", ok=False, path=requested, reason="no_cwd", entries=[], truncated=False
-            )
-            return
-        listing = await asyncio.to_thread(git_status.list_directory, cwd, requested)
-        adapter.emit_custom(session_id, "project_files", **listing.to_dict())
-
-    async def _handle_list_branches(self, adapter, session_id: str) -> None:
-        """The session folder's local branches and the checked-out one, as a `branches` event."""
-        cwd = adapter.get_cwd(session_id)
-        if cwd is None:
-            adapter.emit_custom(session_id, "branches", ok=False, reason="no_cwd", is_git_repo=False, branches=[])
-            return
-        listing = await asyncio.to_thread(git_status.list_branches, cwd)
-        adapter.emit_custom(session_id, "branches", **listing.to_dict())
-
-    async def _handle_switch_branch(self, adapter, session_id: str, name: Optional[str], create: bool) -> None:
-        """Switch the session folder to another branch (or create one), as a `branch_switched` event with the
-        outcome. Refused for a session running somewhere else (an observed one: switching under another client's
-        feet is not ours to do) and when a switch is already running here. Whether the agent is mid-turn is not
-        known to the computer, so the phone only offers this while the session is idle."""
-        if not isinstance(name, str) or not name:
-            adapter.emit_custom(
-                session_id, "branch_switched", requested=name, ok=False, reason="invalid_name", branch=None, created=False, detail=None
-            )
-            return
-        if adapter is self.observe_adapter:
-            adapter.emit_custom(
-                session_id, "branch_switched", requested=name, ok=False, reason="observed_session", branch=name, created=create, detail=None
-            )
-            return
-        cwd = adapter.get_cwd(session_id)
-        if cwd is None:
-            adapter.emit_custom(
-                session_id, "branch_switched", requested=name, ok=False, reason="no_cwd", branch=name, created=create, detail=None
-            )
-            return
-        if self._branch_switch_lock.locked():
-            adapter.emit_custom(
-                session_id, "branch_switched", requested=name, ok=False, reason="repo_busy", branch=name, created=create, detail=None
-            )
-            return
-        async with self._branch_switch_lock:
-            result = await asyncio.to_thread(git_status.switch_branch, cwd, name, create)
-        adapter.emit_custom(session_id, "branch_switched", requested=name, **result.to_dict())
-
-    async def _handle_get_file_content(self, adapter, session_id: str, path: Optional[str]) -> None:
-        """Quick-Edit Changed Files plan, U1 (KTD10): unlike _handle_git_diff
-        above, a missing/invalid `path` always emits a specific rejection
-        event rather than a silent log-and-drop - F3 requires every
-        rejection to reach the client with a reason."""
-        if not path:
-            adapter.emit_custom(session_id, "file_content", path=path, ok=False, content=None, reason="missing_path")
-            return
-        cwd = adapter.get_cwd(session_id)
-        if cwd is None:
-            adapter.emit_custom(session_id, "file_content", path=path, ok=False, content=None, reason="no_cwd")
-            return
-        result = await asyncio.to_thread(git_status.get_file_content, cwd, path)
-        adapter.emit_custom(session_id, "file_content", path=path, **result.to_dict())
-
-    async def _handle_write_session_file(
-        self,
-        adapter,
-        session_id: str,
-        path: Optional[str],
-        previous_content: Optional[str],
-        new_content: Optional[str],
-    ) -> None:
-        """Quick-Edit Changed Files plan, U2 (KTD10): same always-emit-a-
-        rejection convention as _handle_get_file_content above. `is None`,
-        not falsy - an empty string is a legitimate previous/new content
-        (an emptied file), not a missing field."""
-        if not path or previous_content is None or new_content is None:
-            adapter.emit_custom(session_id, "write_session_file", path=path, ok=False, reason="missing_input")
-            return
-        cwd = adapter.get_cwd(session_id)
-        if cwd is None:
-            adapter.emit_custom(session_id, "write_session_file", path=path, ok=False, reason="no_cwd")
-            return
-        # code-review finding (P1): serializes concurrent dispatch of the
-        # same (session_id, path) - see this lock's own docstring in
-        # __init__ - so the second of two near-simultaneous saves sees the
-        # first one's already-written content in its own read-compare-write
-        # check (and correctly reports "conflict") instead of both racing
-        # past that check against the same stale content.
-        lock = self._write_session_file_locks.setdefault((session_id, path), asyncio.Lock())
-        async with lock:
-            result = await asyncio.to_thread(
-                git_status.write_session_file, cwd, path, previous_content, new_content
-            )
-        adapter.emit_custom(session_id, "write_session_file", path=path, **result.to_dict())
-
-    async def _handle_session_digest(self, adapter, session_id: str) -> None:
-        """AFK Digest plan (U2): on-demand "Catch me up" - same off-loop
-        I/O + emit_custom shape as _handle_git_status/_handle_git_diff
-        above. No cwd means no transcript to read (mirrors
-        _handle_git_status's own early return); a missing transcript or a
-        fail-closed digest.generate_digest (no ANTHROPIC_API_KEY, timeout,
-        any other failure) both report available=False - never an
-        exception out of the dispatch."""
-        cwd = adapter.get_cwd(session_id)
-        if cwd is None:
-            adapter.emit_custom(session_id, "session_digest", available=False, text=None)
-            return
-        events = await asyncio.to_thread(history.read_session_history, session_id, str(self.observe_adapter.projects_dir))
-        if not events:
-            adapter.emit_custom(session_id, "session_digest", available=False, text=None)
-            return
-        # Mirrors sdk_adapter.py's own risk_judge.get_api_client() gating
-        # (code-review finding: this was previously never wired, leaving
-        # digest.py's direct-API fast path unreachable in production).
-        api_client = digest.get_api_client() if self.config.risk_judge_use_api else None
-        # fix(review): discovered via real-device testing - without this,
-        # digest generation's own one-shot CLI subprocess never got the
-        # personal-account OAuth override a real session's connect() call
-        # already threads through _effective_cli_env().
-        text = await digest.generate_digest(events, api_client=api_client, env=self._effective_cli_env())
-        adapter.emit_custom(session_id, "session_digest", available=text is not None, text=text)
-
-    async def _handle_compose_digest(
-        self, ws: "websockets.WebSocketClientProtocol", session_summaries: Optional[list]
-    ) -> None:
-        """Cross-Session Digest plan (010), U1: the phone has already
-        collected one per-session digest per active session across every
-        online paired Mac (its own compose-then-collect orchestration,
-        reusing AFK Digest's get_session_digest action per session) and
-        sends the collected texts here for one final merge call. Not
-        scoped to a single session_id, so this responds the same way
-        _handle_get_account_settings does - a raw event on a sentinel
-        session_id, matching the existing "_account_settings"/
-        "_observe_settings" convention - rather than through an adapter's
-        emit_custom, which requires an already-connected real session."""
-        summaries = session_summaries or []
-        api_client = digest.get_api_client() if self.config.risk_judge_use_api else None
-        text = await digest.compose_cross_session_digest(summaries, api_client=api_client)
-        event = {
-            "session_id": "_cross_session_digest",
-            "event_id": 0,
-            "type": "cross_session_digest",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": {"available": text is not None, "text": text},
-        }
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
 
     async def _persist_sdk_session_registry(
         self, session_id: str, *, model: Optional[str] = None, permission_mode: Optional[str] = None

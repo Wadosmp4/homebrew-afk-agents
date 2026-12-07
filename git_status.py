@@ -140,6 +140,44 @@ def _looks_binary(path: str) -> bool:
         return False
 
 
+def _parse_numstat_z(output: str) -> dict[str, tuple[int, int]]:
+    """(additions, deletions) per path from `git diff --numstat -z`. Binary files report `-` and are left out, as
+    are renames' old paths: the new path carries the counts."""
+    counts: dict[str, tuple[int, int]] = {}
+    entries = output.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        parts = entry.split("\t")
+        if len(parts) != 3:
+            continue
+        added, deleted, path = parts
+        if path == "":
+            # A rename: the old and new paths follow as their own entries.
+            path = entries[i + 1] if i + 1 < len(entries) else ""
+            i += 2
+        if not path or not added.isdigit() or not deleted.isdigit():
+            continue
+        counts[path] = (int(added), int(deleted))
+    return counts
+
+
+def _count_lines(path: str) -> Optional[int]:
+    """Lines in a new file, for its additions count; None for a binary or unreadable file, or one too large to
+    count cheaply."""
+    try:
+        if os.path.getsize(path) > MAX_FILE_BYTES:
+            return None
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    if b"\0" in data[:8192]:
+        return None
+    return data.count(b"\n") + (0 if not data or data.endswith(b"\n") else 1)
+
+
 def _in_skipped_folder(relative: str) -> bool:
     return any(part in _NON_GIT_SKIPPED_NAMES for part in relative.split("/"))
 
@@ -155,9 +193,13 @@ class GitStatus:
     # More changes exist than the lists hold (see MAX_CHANGED_PATHS); `total_changes` is the real count.
     truncated: bool = False
     total_changes: int = 0
+    # Lines added and removed per listed path, against the last commit. A path without counts is binary (or too
+    # large to count); an older phone ignores the field.
+    line_counts: dict[str, dict[str, int]] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
+            "line_counts": self.line_counts,
             "is_git_repo": self.is_git_repo,
             "branch": self.branch,
             "modified": self.modified,
@@ -170,7 +212,8 @@ class GitStatus:
 
 
 def get_status(cwd: str) -> GitStatus:
-    """R16: branch, changed/added/deleted files, last commit message. Paths are relative to `cwd`.
+    """Branch, changed/added/deleted files with their line counts, and the last commit message. Paths are relative
+    to `cwd`.
 
     Returns `is_git_repo=False` (with everything else empty) rather than raising when `cwd` isn't inside a git
     repository - a session started outside version control is a normal case, not an error."""
@@ -184,10 +227,13 @@ def get_status(cwd: str) -> GitStatus:
         commit_future = executor.submit(_run_git, cwd, "log", "-1", "--pretty=%s")
         porcelain_future = executor.submit(_run_git, cwd, "status", "--porcelain", "-z", "--untracked-files=all")
         prefix_future = executor.submit(_git_prefix, cwd)
+        # --relative: paths relative to `cwd`, and only changes under it, the same view the lists give.
+        numstat_future = executor.submit(_run_git, cwd, "diff", "--numstat", "-z", "--relative", "HEAD")
         branch_result = branch_future.result()
         commit_result = commit_future.result()
         porcelain = porcelain_future.result()
         prefix = prefix_future.result()
+        numstat = numstat_future.result()
 
     branch = branch_result.stdout.strip() if branch_result.returncode == 0 else None
     if branch is None:
@@ -209,6 +255,22 @@ def get_status(cwd: str) -> GitStatus:
             {"added": added, "deleted": deleted, "modified": modified}[kind].append(path)
             kept += 1
 
+    # A repository with no commits has no HEAD to diff against; its files are all new and counted below.
+    diff_counts = _parse_numstat_z(numstat.stdout) if numstat.returncode == 0 else {}
+    line_counts: dict[str, dict[str, int]] = {}
+    for path in [*modified, *deleted, *added]:
+        if path in diff_counts:
+            additions, deletions = diff_counts[path]
+        elif path in added:
+            # Untracked files are not in `git diff`; every line of a new file is an addition.
+            lines = _count_lines(os.path.join(cwd, path))
+            if lines is None:
+                continue
+            additions, deletions = lines, 0
+        else:
+            continue
+        line_counts[path] = {"additions": additions, "deletions": deletions}
+
     return GitStatus(
         is_git_repo=True,
         branch=branch,
@@ -218,6 +280,7 @@ def get_status(cwd: str) -> GitStatus:
         last_commit=last_commit,
         truncated=len(changes) > kept,
         total_changes=len(changes),
+        line_counts=line_counts,
     )
 
 

@@ -140,17 +140,33 @@ _MUTATION_FLAGS = re.compile(r"--fix\b|--write\b|(?<!\S)-w\b")
 # prompt, same as any other unmatched command.
 _SHELL_CHAIN_OPERATORS = re.compile(r"[;&|`\n>]|\$\(")
 
-# File path patterns Edit/Write/MultiEdit must never auto-approve, even
-# when the toggle is on and the file is inside the project - same spirit
-# as the Bash denylist's secrets/credentials entries, plus dependency
-# lockfiles (a supply-chain-adjacent trust boundary) and CI/CD config.
+# File path patterns Edit/Write/MultiEdit must never auto-approve or match a
+# saved rule, even inside the project: secrets and credentials, dependency
+# lockfiles (a supply-chain-adjacent trust boundary), CI/CD config, and every
+# file that decides what runs next - git hooks, Claude's own settings and
+# hooks, MCP servers, editor tasks, direnv, build manifests and shell scripts.
+# An unattended edit to one of those, followed by an approved command that
+# runs it, would execute code the user never saw.
 _SENSITIVE_EDIT_PATTERNS = [
     re.compile(r"(^|/)\.env(\.|$)"),
+    re.compile(r"(^|/)\.envrc$"),
     re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|Gemfile\.lock|poetry\.lock)$"),
     re.compile(r"(^|/)\.github/workflows/"),
+    re.compile(r"(^|/)\.gitlab-ci\.ya?ml$"),
     re.compile(r"(^|/)(id_rsa|[^/]+\.pem|[^/]+\.ppk)$"),
     re.compile(r"(^|/)\.ssh/"),
     re.compile(r"(^|/)\.aws/"),
+    re.compile(r"(^|/)\.git/"),
+    re.compile(r"(^|/)\.husky/"),
+    re.compile(r"(^|/)\.claude/"),
+    re.compile(r"(^|/)\.mcp\.json$"),
+    re.compile(r"(^|/)\.vscode/(tasks|launch|settings)\.json$"),
+    re.compile(r"(^|/)\.pre-commit-config\.ya?ml$"),
+    re.compile(
+        r"(^|/)(package\.json|Makefile|GNUmakefile|[Jj]ustfile|Taskfile\.ya?ml|pyproject\.toml|setup\.py|setup\.cfg|"
+        r"tox\.ini|noxfile\.py|Rakefile|build\.gradle(\.kts)?|Dockerfile|docker-compose\.ya?ml)$"
+    ),
+    re.compile(r"\.(sh|bash|zsh|fish|command)$"),
 ]
 
 

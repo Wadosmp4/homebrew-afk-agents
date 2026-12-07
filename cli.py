@@ -315,6 +315,31 @@ def _token_set(args: argparse.Namespace) -> None:
     print("A running companion won't pick this up until it's restarted (`afk-claude-companion run`).")
 
 
+def _rules_list(args: argparse.Namespace) -> None:
+    from . import permission_rules
+
+    rules = permission_rules.list_rules(args.config_path)
+    if not rules:
+        print("No rules. Choose \"Always allow in this project\" on a request in the app to add one.")
+        return
+    for index, rule in enumerate(rules, start=1):
+        what = rule.command if rule.command else f"any {rule.tool}"
+        print(f"{index}. {rule.project}\n   {rule.tool}: {what}")
+
+
+def _rules_remove(args: argparse.Namespace) -> None:
+    """Removes a rule by its number in `rules list`, so a long command never has to be retyped exactly."""
+    from . import permission_rules
+
+    rules = permission_rules.list_rules(args.config_path)
+    if not 1 <= args.number <= len(rules):
+        print(f"No rule number {args.number}. Run `afk-claude-companion rules list` to see the numbers.")
+        sys.exit(1)
+    rule = rules[args.number - 1]
+    permission_rules.remove_rule(rule.project, rule.tool, rule.command, args.config_path)
+    print(f"Removed: {rule.tool} {rule.command or '(any)'} in {rule.project}")
+
+
 def _precheck(args: argparse.Namespace) -> None:
     """Update Safety plan (U3), R4-R6: this is a standalone pre-check the
     operator runs themselves before `brew upgrade` - Homebrew has no
@@ -587,6 +612,20 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Path to the companion config file (default: {DEFAULT_SESSION_REGISTRY_PATH})",
     )
     token_set_parser.set_defaults(func=_token_set)
+
+    rules_parser = subparsers.add_parser("rules", help="List or remove this Mac's \"always allow\" project rules")
+    rules_subparsers = rules_parser.add_subparsers(dest="rules_command", required=True)
+    rules_list_parser = rules_subparsers.add_parser("list", help="Show every rule, numbered")
+    rules_list_parser.set_defaults(func=_rules_list)
+    rules_remove_parser = rules_subparsers.add_parser("remove", help="Remove a rule by its number from `rules list`")
+    rules_remove_parser.add_argument("number", type=int, help="The rule's number in `rules list`")
+    rules_remove_parser.set_defaults(func=_rules_remove)
+    for sub in (rules_list_parser, rules_remove_parser):
+        sub.add_argument(
+            "--config-path",
+            default=DEFAULT_SESSION_REGISTRY_PATH,
+            help=f"Path to the companion config file (default: {DEFAULT_SESSION_REGISTRY_PATH})",
+        )
 
     precheck_parser = subparsers.add_parser(
         "precheck",

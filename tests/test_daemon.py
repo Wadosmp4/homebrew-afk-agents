@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -34,6 +36,10 @@ from companion.adapters.codex_adapter import CodexAdapter
 from companion.adapters.observe_adapter import KNOWN_ENTRYPOINTS, ObserveAdapter
 from companion.adapters.sdk_adapter import SDKAdapter
 from companion.config import CompanionConfig, load_config, save_config
+from companion import daemon as daemon_module
+from companion.actions import projects as project_actions
+from companion.actions import sessions as session_actions
+from companion.actions import settings as settings_actions
 from companion.daemon import COMPANION_VERSION, CompanionDaemon
 from companion import git_status, session_registry
 from companion.tests.test_codex_adapter import FakeCodexClient, _rate_limits_notification
@@ -460,6 +466,55 @@ async def test_run_blocks_without_reconnecting_when_relay_closes_with_version_fl
     finally:
         server.close()
         await server.wait_closed()
+
+
+async def _connection_times_after_close(tmp_path, close_code: int, watch_seconds: float) -> list[float]:
+    """Runs the daemon against a stub relay that acks each hello and then closes with `close_code`, with a 10 s
+    normal backoff, and returns when each connection arrived."""
+    port = _free_port()
+    arrivals: list[float] = []
+
+    async def handler(ws):
+        arrivals.append(asyncio.get_running_loop().time())
+        await ws.recv()  # the hello
+        await ws.send(json.dumps({"type": "ack"}))
+        await ws.close(code=close_code)
+
+    server = await websockets.serve(handler, "127.0.0.1", port)
+    try:
+        config = _fast_config(port, "irrelevant-token")
+        config.reconnect_initial_delay = 10.0
+        config.reconnect_max_delay = 10.0
+        daemon = CompanionDaemon(
+            config,
+            observe_adapter=_test_observe_adapter(tmp_path),
+            recents_path=str(tmp_path / "recent_projects.json"),
+            config_path=str(tmp_path / "companion_config.json"),
+            session_registry_path=str(tmp_path / "session_registry.db"),
+        )
+        task = asyncio.create_task(daemon.run())
+        await asyncio.sleep(watch_seconds)
+        daemon.stop()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    finally:
+        server.close()
+        await server.wait_closed()
+    return arrivals
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_code", [1012, 1001])
+async def test_the_companion_reconnects_within_a_second_when_the_relay_restarts(tmp_path, close_code):
+    arrivals = await _connection_times_after_close(tmp_path, close_code, watch_seconds=1.5)
+    assert len(arrivals) >= 2
+    assert arrivals[1] - arrivals[0] < 1.2
+
+
+@pytest.mark.asyncio
+async def test_any_other_close_still_waits_out_the_normal_backoff(tmp_path):
+    arrivals = await _connection_times_after_close(tmp_path, 1011, watch_seconds=1.5)
+    assert len(arrivals) == 1
 
 
 @pytest.mark.asyncio
@@ -3403,7 +3458,7 @@ async def test_a_cli_env_secret_never_appears_in_scrubbed_action_logging(running
     def boom(*args, **kwargs):
         raise RuntimeError("simulated dispatch failure")
 
-    monkeypatch.setattr(daemon_module, "save_config", boom)
+    monkeypatch.setattr(settings_actions, "save_config", boom)
 
     _daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
@@ -3440,17 +3495,17 @@ async def test_get_account_settings_action_reports_the_current_defaults(running_
 
 
 @pytest.mark.asyncio
-async def test_a_claude_token_action_is_refused_not_stored_and_not_logged(running_daemon, caplog):
+async def test_a_claude_token_action_is_refused_not_stored_and_not_logged(running_daemon, caplog, monkeypatch):
     """The relay refuses credentials too (so these never arrive through it); this is the computer's own refusal,
     for a relay that predates that check: a personal token is set only at the computer's own terminal. Called on
     the daemon directly because the relay in this fixture would stop the action first."""
     daemon, _port, _fake_clients = running_daemon
     replies = []
 
-    async def record_reply(ws):
+    async def record_reply(ctx, ws):
         replies.append("account_settings")
 
-    daemon._handle_get_account_settings = record_reply
+    monkeypatch.setattr(settings_actions, "handle_get_account_settings", record_reply)
     with caplog.at_level("WARNING"):
         await daemon._dispatch_action(object(), {"kind": "set_personal_account_token", "token": "sk-ant-oat-test-token"})
 
@@ -3603,14 +3658,14 @@ async def test_get_account_settings_action_reports_codex_defaults_too(running_da
 
 
 @pytest.mark.asyncio
-async def test_a_codex_key_action_is_refused_not_stored_and_not_logged(running_daemon, caplog):
+async def test_a_codex_key_action_is_refused_not_stored_and_not_logged(running_daemon, caplog, monkeypatch):
     daemon, _port, _fake_clients = running_daemon
     replies = []
 
-    async def record_reply(ws):
+    async def record_reply(ctx, ws):
         replies.append("account_settings")
 
-    daemon._handle_get_account_settings = record_reply
+    monkeypatch.setattr(settings_actions, "handle_get_account_settings", record_reply)
     with caplog.at_level("WARNING"):
         await daemon._dispatch_action(
             object(), {"kind": "set_personal_codex_account_token", "token": "sk-codex-test-token"}
@@ -5723,3 +5778,37 @@ async def test_switch_branch_is_refused_for_a_session_running_somewhere_else(run
         assert fake_clients == {}
     finally:
         await phone.close()
+
+
+class _RecordingWs:
+    def __init__(self):
+        self.sent: list[dict] = []
+
+    async def send(self, message):
+        self.sent.append(json.loads(message))
+
+
+@pytest.mark.asyncio
+async def test_every_snapshot_under_a_fixed_underscore_id_is_marked_transient(tmp_path):
+    """Snapshots sent under fixed `_` ids (project list, settings, history) are answers for whoever is looking now.
+    Marking them transient keeps them out of the relay's replay cache, where any phone naming the id could read
+    them."""
+    daemon = CompanionDaemon(
+        _fast_config(1, "token"),
+        observe_adapter=_test_observe_adapter(tmp_path),
+        recents_path=str(tmp_path / "recent_projects.json"),
+        config_path=str(tmp_path / "companion_config.json"),
+        session_registry_path=str(tmp_path / "session_registry.db"),
+    )
+    ws = _RecordingWs()
+    await project_actions.handle_list_projects(daemon, ws)
+    await project_actions.handle_list_active_sessions(daemon, ws)
+    assert [event["event"]["session_id"] for event in ws.sent] == ["_projects", "_active_sessions"]
+    assert all(event["event"]["transient"] is True for event in ws.sent)
+
+    source = "".join(
+        inspect.getsource(module) for module in (daemon_module, project_actions, settings_actions, session_actions)
+    )
+    underscore_ids = re.findall(r'"session_id": f?"(_[a-z_]+)', source)
+    assert len(underscore_ids) >= 9
+    assert source.count('"transient": True,') >= len(underscore_ids)

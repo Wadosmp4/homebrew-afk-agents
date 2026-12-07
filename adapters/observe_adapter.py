@@ -47,6 +47,7 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from .. import auto_approve as approval_policy
+from .. import permission_rules
 from .. import risk_judge
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
@@ -121,8 +122,11 @@ class ObserveAdapter:
         auto_approve: bool = False,
         llm_judge: bool = False,
         codex_sessions_dir: Optional[str] = None,
+        permission_rules_path: Optional[str] = None,
     ):
         self.projects_dir = Path(projects_dir or DEFAULT_PROJECTS_DIR)
+        # Where "always allow in this project" rules are kept; None turns rule matching off.
+        self.permission_rules_path = permission_rules_path
         # U6: same fixture-directory-injection convention as projects_dir
         # above (tests override this to a tmp_path tree rather than
         # touching the real ~/.codex/sessions).
@@ -294,6 +298,16 @@ class ObserveAdapter:
     ) -> None:
         session = self._get(session_id)
         session.resolve_permission(request_id, decision, message)
+
+    def pending_request(self, session_id: str, request_id: str) -> Optional[tuple[Any, Any, Optional[str]]]:
+        """(tool, input, cwd) of a request this session still waits on, or None."""
+        session = self._sessions.get(session_id)
+        if session is None or request_id not in session.pending:
+            return None
+        return session.pending_details.get(request_id, (None, None, session.cwd))
+
+    def pending_request_ids(self) -> list[str]:
+        return [rid for session in list(self._sessions.values()) for rid in session.pending]
 
     async def subscribe(self, session_id: str) -> AsyncIterator[Event]:
         """See drain_session_events's own docstring - drains anything
@@ -752,6 +766,26 @@ class ObserveAdapter:
             request_id = payload.get("tool_use_id") or str(uuid4())
             tool_name = payload.get("tool_name")
             tool_input = payload.get("tool_input")
+            cwd = session.cwd or (payload.get("cwd") if isinstance(payload.get("cwd"), str) else None)
+            structured = approval_policy.is_structured_question(tool_input)
+            # The never-allow check runs whatever the session's auto-approve setting: rule eligibility includes it,
+            # and the policy and judge below consult it too.
+            denylisted = approval_policy.is_denylisted(tool_name, tool_input, session.cwd)
+            eligible = permission_rules.is_rule_eligible(tool_name, tool_input, cwd)
+            if eligible and self.permission_rules_path is not None:
+                if await asyncio.to_thread(
+                    permission_rules.matches, tool_name, tool_input, cwd, self.permission_rules_path
+                ):
+                    session.emit(
+                        "permission_request",
+                        request_id=request_id,
+                        tool=tool_name,
+                        input=tool_input,
+                        auto_approved=True,
+                        judged_by="rule",
+                        rule_eligible=True,
+                    )
+                    return {"permissionDecision": "allow", "permissionDecisionReason": ""}
 
             # Same layered policy as SDKAdapter._Session.can_use_tool: the
             # denylist always wins and is never consulted by the LLM judge;
@@ -773,8 +807,7 @@ class ObserveAdapter:
             # "answer" it with a bare allow-no-message before the phone
             # ever gets to choose - the exact regression this guard exists
             # to prevent.
-            if not approval_policy.is_structured_question(tool_input) and session.auto_approve:
-                denylisted = approval_policy.is_denylisted(tool_name, tool_input, session.cwd)
+            if not structured and session.auto_approve:
                 if not denylisted and approval_policy.is_auto_approvable(tool_name, tool_input, cwd=session.cwd):
                     session.emit(
                         "permission_request",
@@ -803,11 +836,13 @@ class ObserveAdapter:
 
             future: asyncio.Future = asyncio.get_event_loop().create_future()
             session.pending[request_id] = future
+            session.pending_details[request_id] = (tool_name, tool_input, cwd)
             session.emit(
                 "permission_request",
                 request_id=request_id,
                 tool=tool_name,
                 input=tool_input,
+                rule_eligible=eligible,
             )
             decision, message = await future
             return {"permissionDecision": decision, "permissionDecisionReason": message}
@@ -872,6 +907,7 @@ class _ObserveSession:
         self.sequencer = EventSequencer(session_id)
         self.events: asyncio.Queue[Event] = asyncio.Queue()
         self.pending: dict[str, asyncio.Future] = {}
+        self.pending_details: dict[str, tuple[Any, Any, Optional[str]]] = {}
         self.tail_task: Optional[asyncio.Task] = None
         self.tool_started_at: dict[str, str] = {}
         self.cwd: Optional[str] = None  # U10 (R16): captured from a JSONL entry's own `cwd` field
@@ -964,6 +1000,7 @@ class _ObserveSession:
 
     def resolve_permission(self, request_id: str, decision: str, message: str = "") -> None:
         future = self.pending.pop(request_id, None)
+        self.pending_details.pop(request_id, None)
         if future is None:
             raise KeyError(f"no pending permission request: {request_id}")
         future.set_result((decision, message))

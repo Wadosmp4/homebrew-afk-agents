@@ -16,6 +16,13 @@ from typing import Any
 
 EVENT_TYPES = frozenset(
     {
+        # The answer to a phone action the companion can't carry out (a permission answer for a request that is
+        # no longer pending), so the phone can drop the card it was showing.
+        "action_rejected",
+        # This computer's "always allow" project rules, sent on the `_permission_rules` snapshot id.
+        "permission_rules",
+        # The rule an "Always allow" answer just saved, so the phone can offer Undo.
+        "permission_rule_saved",
         "assistant_message",
         "tool_call",
         "tool_result",
@@ -185,6 +192,8 @@ TRANSIENT_EVENT_TYPES = frozenset(
         "write_session_file",
         "branches",
         "branch_switched",
+        "action_rejected",
+        "permission_rule_saved",
     }
 )
 

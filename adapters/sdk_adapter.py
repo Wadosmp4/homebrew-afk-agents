@@ -34,11 +34,13 @@ from claude_agent_sdk import (
     TaskProgressMessage,
     TaskStartedMessage,
     TaskUpdatedMessage,
+    TERMINAL_TASK_STATUSES,
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
 )
 
+from .. import permission_rules
 from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
 from .base import cancel_and_wait, drain_session_events
@@ -67,9 +69,18 @@ class SDKAdapter:
     real `claude` subprocess.
     """
 
-    def __init__(self, client_factory: Optional[ClientFactory] = None, *, cwd: Optional[str] = None):
+    def __init__(
+        self,
+        client_factory: Optional[ClientFactory] = None,
+        *,
+        cwd: Optional[str] = None,
+        permission_rules_path: Optional[str] = None,
+    ):
         self._client_factory: ClientFactory = client_factory or (lambda options: ClaudeSDKClient(options))
         self._default_cwd = os.path.realpath(cwd) if cwd else None
+        # Where "always allow in this project" rules are kept. None turns rule matching off (tests that don't
+        # exercise rules never read the user's real file).
+        self.permission_rules_path = permission_rules_path
         self._sessions: dict[str, "_Session"] = {}
         # Bug fix (user report): one estimator for this whole adapter, not
         # per-session - an account's rate limit is shared across every
@@ -113,7 +124,11 @@ class SDKAdapter:
             raise ValueError(f"session already connected: {session_id}")
 
         cli_env = cli_env if cli_env is not None else {}
-        session = _Session(session_id, rate_limit_estimator=self._rate_limit_estimator)
+        session = _Session(
+            session_id,
+            rate_limit_estimator=self._rate_limit_estimator,
+            permission_rules_path=self.permission_rules_path,
+        )
         # Resolved (not just whatever string the phone sent) so this
         # matches what the real `claude` subprocess itself records as its
         # transcript's own cwd (it resolves symlinks internally - e.g.
@@ -368,6 +383,17 @@ class SDKAdapter:
         session = self._get(session_id)
         session.resolve_permission(request_id, decision, message)
 
+    def pending_request(self, session_id: str, request_id: str) -> Optional[tuple[str, Any, Optional[str]]]:
+        """(tool, input, cwd) of a request this session still waits on, or None."""
+        session = self._sessions.get(session_id)
+        if session is None or request_id not in session.pending:
+            return None
+        tool, tool_input = session.pending_details.get(request_id, ("", None))
+        return tool, tool_input, session.cwd
+
+    def pending_request_ids(self) -> list[str]:
+        return [rid for session in self._sessions.values() for rid in session.pending]
+
     async def disconnect(self, session_id: str) -> None:
         session = self._sessions.pop(session_id, None)
         if session is None:
@@ -447,13 +473,20 @@ class _Session:
     for (respond_to_permission resolves a Future here, unblocking the
     can_use_tool callback the SDK is awaiting on)."""
 
-    def __init__(self, session_id: str, *, rate_limit_estimator: RateLimitEstimator):
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        rate_limit_estimator: RateLimitEstimator,
+        permission_rules_path: Optional[str] = None,
+    ):
         self.session_id = session_id
+        self.permission_rules_path = permission_rules_path
         self.sequencer = EventSequencer(session_id)
         self.events: asyncio.Queue[Event] = asyncio.Queue()
         self.outbound: asyncio.Queue[str] = asyncio.Queue()
         self.pending: dict[str, asyncio.Future] = {}
-        self.auto_allowed_tools: set[str] = set()
+        self.pending_details: dict[str, tuple[str, Any]] = {}
         self.tool_started_at: dict[str, float] = {}
         # Bug fix (user report): shared across every session this adapter
         # drives (see SDKAdapter.__init__'s own comment) - not this
@@ -505,32 +538,38 @@ class _Session:
         the Future for this request, then translate the decision into the
         SDK's PermissionResultAllow/Deny.
 
-        Once a tool has been allowed once this session, later calls to
-        that same tool name skip the prompt entirely (`auto_allowed_tools`)
-        - approving "Edit" once shouldn't mean re-approving every
-        subsequent edit. A structured question is exempt: each one has
-        different content, so "allowed" never applies to it as a category
-        the way it does for Bash/Edit/etc.
+        Each Allow covers one request: allowing `Bash` once must not let a
+        later, different command run unasked. What the user chose to
+        repeat is a project rule instead (permission_rules.py), checked
+        first and never for a call on the never-allow list. A rule hit is
+        still emitted, marked `auto_approved` and `judged_by: "rule"`, so
+        the feed shows what ran.
 
-        Permission-mode-picker plan (U1): this callback used to also check
-        a rule-based denylist/allowlist policy (companion/auto_approve.py)
-        and an opt-in LLM judge (companion/risk_judge.judge_is_safe)
-        before falling through to the human prompt below, plus fire a
-        fire-and-forget Risk Explanation call alongside it. All three are
-        removed from this path - a session's own chosen native permission
-        mode is now the sole governor of tool-call approval for an
-        SDK-owned session, with nothing underneath it, including under a
-        fully permissive mode. Neither `auto_approve.py` nor
-        `risk_judge.judge_is_safe` is deleted from the codebase:
-        observe_adapter.py's own, entirely separate mechanism for observed
-        (non-SDK-owned) sessions still calls both directly."""
-        if tool_name in self.auto_allowed_tools and not _is_structured_question(tool_input):
-            return PermissionResultAllow()
-
+        The session's chosen native permission mode decides which calls
+        reach this callback at all; nothing else here judges a call."""
         request_id = getattr(context, "tool_use_id", None) or str(uuid4())
+        eligible = await asyncio.to_thread(permission_rules.is_rule_eligible, tool_name, tool_input, self.cwd)
+        if eligible and self.permission_rules_path is not None:
+            if await asyncio.to_thread(
+                permission_rules.matches, tool_name, tool_input, self.cwd, self.permission_rules_path
+            ):
+                self.emit(
+                    "permission_request",
+                    request_id=request_id,
+                    tool=tool_name,
+                    input=tool_input,
+                    auto_approved=True,
+                    judged_by="rule",
+                    rule_eligible=True,
+                )
+                return PermissionResultAllow()
+
         future: asyncio.Future = asyncio.get_event_loop().create_future()
         self.pending[request_id] = future
-        self.emit("permission_request", request_id=request_id, tool=tool_name, input=tool_input)
+        self.pending_details[request_id] = (tool_name, tool_input)
+        self.emit(
+            "permission_request", request_id=request_id, tool=tool_name, input=tool_input, rule_eligible=eligible
+        )
 
         decision, message = await future
         if decision == "allow" and _is_structured_question(tool_input) and message:
@@ -547,12 +586,12 @@ class _Session:
             # message intact, not get misread as an answered question.
             return PermissionResultDeny(message=f"User answered: {message}")
         if decision == "allow":
-            self.auto_allowed_tools.add(tool_name)
             return PermissionResultAllow()
         return PermissionResultDeny(message=message or "denied by user")
 
     def resolve_permission(self, request_id: str, decision: str, message: str = "") -> None:
         future = self.pending.pop(request_id, None)
+        self.pending_details.pop(request_id, None)
         if future is None:
             raise KeyError(f"no pending permission request: {request_id}")
         future.set_result((decision, message))

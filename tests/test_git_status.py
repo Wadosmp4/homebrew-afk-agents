@@ -963,3 +963,53 @@ def test_branch_names_with_unusual_characters_work(repo):
         assert result.ok is True, (name, result)
         assert _current_branch(repo) == name
         _git(repo, "switch", "-q", "-")
+
+
+def test_status_counts_lines_added_and_removed_per_file(repo):
+    (repo / "committed.txt").write_text("changed\nsecond\n")
+    (repo / "new.txt").write_text("one\ntwo\nthree\n")
+    (repo / "tracked_gone.txt").write_text("a\nb\n")
+    _git(repo, "add", "tracked_gone.txt")
+    _git(repo, "commit", "-q", "-m", "add file to delete")
+    (repo / "tracked_gone.txt").unlink()
+
+    counts = get_status(str(repo)).line_counts
+
+    assert counts["committed.txt"] == {"additions": 2, "deletions": 1}
+    assert counts["new.txt"] == {"additions": 3, "deletions": 0}
+    assert counts["tracked_gone.txt"] == {"additions": 0, "deletions": 2}
+    assert "line_counts" in get_status(str(repo)).to_dict()
+
+
+def test_status_leaves_binary_files_without_counts(repo):
+    (repo / "image.bin").write_bytes(b"\x00\x01\x02")
+    (repo / "committed.txt").write_text("changed\n")
+
+    counts = get_status(str(repo)).line_counts
+
+    assert "image.bin" not in counts
+    assert counts["committed.txt"] == {"additions": 1, "deletions": 1}
+
+
+def test_status_counts_relative_to_a_session_in_a_subfolder(repo):
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "mod.py").write_text("x = 1\n")
+    _git(repo, "add", "pkg/mod.py")
+    _git(repo, "commit", "-q", "-m", "pkg")
+    (repo / "pkg" / "mod.py").write_text("x = 2\ny = 3\n")
+    (repo / "committed.txt").write_text("outside the session folder\n")
+
+    counts = get_status(str(repo / "pkg")).line_counts
+
+    assert counts == {"mod.py": {"additions": 2, "deletions": 1}}
+
+
+def test_status_in_a_repository_without_commits_counts_new_files(tmp_path):
+    repo_dir = tmp_path / "fresh"
+    repo_dir.mkdir()
+    _git(repo_dir, "init", "-q")
+    (repo_dir / "a.txt").write_text("1\n2\n")
+
+    status = get_status(str(repo_dir))
+
+    assert status.line_counts == {"a.txt": {"additions": 2, "deletions": 0}}

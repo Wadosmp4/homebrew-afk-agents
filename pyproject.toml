@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "remote-claude-companion"
-version = "0.3.1"
+version = "0.4.0"
 description = "Mac companion daemon: connects to the relay and drives/observes Claude Code sessions."
 requires-python = ">=3.10"
 dependencies = [

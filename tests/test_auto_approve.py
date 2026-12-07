@@ -214,6 +214,23 @@ def test_an_edit_using_a_relative_path_resolves_against_cwd(tmp_path):
         "deploy.ppk",
         ".ssh/config",
         ".aws/credentials",
+        ".envrc",
+        ".git/hooks/pre-commit",
+        ".git/config",
+        ".husky/pre-push",
+        ".claude/settings.json",
+        ".claude/hooks/check.py",
+        ".mcp.json",
+        ".vscode/tasks.json",
+        ".pre-commit-config.yaml",
+        ".gitlab-ci.yml",
+        "package.json",
+        "web/package.json",
+        "Makefile",
+        "pyproject.toml",
+        "setup.py",
+        "scripts/deploy.sh",
+        "Dockerfile",
     ],
 )
 def test_a_sensitive_file_is_never_auto_approvable_even_inside_the_project(relative_path, tmp_path):
@@ -221,6 +238,14 @@ def test_a_sensitive_file_is_never_auto_approvable_even_inside_the_project(relat
     target.parent.mkdir(parents=True, exist_ok=True)
 
     assert is_auto_approvable("Edit", {"file_path": str(target)}, cwd=str(tmp_path)) is False
+
+
+@pytest.mark.parametrize("relative_path", ["src/app.py", "README.md", "docs/setup.md", "src/package_json.py"])
+def test_ordinary_source_files_near_the_sensitive_names_stay_approvable(relative_path, tmp_path):
+    target = tmp_path / relative_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    assert is_auto_approvable("Edit", {"file_path": str(target)}, cwd=str(tmp_path)) is True
 
 
 def test_an_edit_with_no_file_path_is_not_auto_approvable(tmp_path):
