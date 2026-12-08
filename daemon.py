@@ -57,14 +57,14 @@ from uuid import uuid4
 
 import websockets
 
-from . import history, projects, session_registry
+from . import attachments, history, projects, session_registry
 from .actions import files_git, merge_handlers
 from .actions import projects as project_actions
 from .actions import sessions as session_actions
 from .actions import settings as settings_actions
 from .actions.common import _redact_secrets
 from .agent_limit_coordinator import AgentLimitCoordinator
-from .adapters.base import AdapterProtocol
+from .adapters.base import AdapterProtocol, cancel_and_wait
 from .adapters.codex_adapter import CodexAdapter
 from .adapters.events import Event
 from .adapters.observe_adapter import ObserveAdapter
@@ -124,7 +124,7 @@ COMPANION_VERSION = _companion_version()
 
 # What this companion supports beyond the base protocol, told to the relay in every hello and passed on to phones
 # in `companion_status`, so a phone shows a feature only for computers that have it.
-COMPANION_CAPABILITIES = ("permission_rules",)
+COMPANION_CAPABILITIES = ("permission_rules", "attachments")
 
 # Close codes meaning "the relay is restarting": 1012 now, 1001 from a relay that predates it.
 RESTART_CLOSE_CODES = frozenset({1001, 1012})
@@ -212,6 +212,7 @@ class CompanionDaemon:
         config_path: Optional[str] = None,
         session_registry_path: Optional[str] = None,
         status_socket_path: Optional[str] = None,
+        attachments_root: Optional[str] = None,
     ):
         self.config = config
         # Companion-Local Token Entry & SQLite Config plan, KTD2: the
@@ -221,6 +222,18 @@ class CompanionDaemon:
         self.config_path = config_path or DEFAULT_SESSION_REGISTRY_PATH
         # Project rules sit beside the session registry and the config, in the same file.
         self.permission_rules_path = session_registry_path or self.config_path
+        # Files to and from the phone live beside the config, outside every project; a test's own config path
+        # therefore gets its own folder.
+        self.attachments = attachments.AttachmentStore(
+            attachments_root or attachments.default_attachments_root(self.config_path)
+        )
+        self.incoming_transfers = attachments.IncomingTransfers(
+            self.attachments, session_known=self._session_accepts_attachments
+        )
+        # The sending side of computer-to-phone transfers; while None, the phone's answers to an offer this
+        # computer never makes are dropped.
+        self.outgoing_transfers: Optional[attachments.OutgoingTransferHandler] = None
+        self._sweep_task: Optional[asyncio.Task] = None
         self.sdk_adapter = sdk_adapter or SDKAdapter(permission_rules_path=self.permission_rules_path)
         self.observe_adapter = observe_adapter or ObserveAdapter(
             required_entrypoints=frozenset(config.observe_entrypoints),
@@ -370,6 +383,8 @@ class CompanionDaemon:
             # the relay - exactly the situation an operator most needs it
             # to still work in.
             await self.status_server.start()
+            # Started before connecting: retention must hold even while the relay is unreachable.
+            self._sweep_task = asyncio.create_task(self._sweep_attachments_loop())
             while not self._stop_event.is_set():
                 self.state = "connecting"
                 self.connect_attempts += 1
@@ -416,6 +431,7 @@ class CompanionDaemon:
                 await self._sleep_or_stop(self._backoff)
                 self._backoff = min(self._backoff * 2, self.config.reconnect_max_delay)
         finally:
+            await cancel_and_wait(self._sweep_task)
             await self.observe_adapter.stop()
             await self.status_server.stop()
             # A still-active SDK-owned/Codex session's own background task
@@ -526,17 +542,64 @@ class CompanionDaemon:
         """The single reader of this connection. Acks for messages the
         daemon itself sent (hello/heartbeat/event) need no handling here;
         `{"type": "action", ...}` is the relay pushing a phone's action
-        (see relay/app.py's action-forwarding contract)."""
-        async for raw in ws:
+        (see relay/app.py's action-forwarding contract).
+
+        Actions run as independent tasks, unordered. `transfer` messages
+        must not: a chunk handled before its offer, or before the chunk
+        ahead of it, would be refused, so they go through a router that
+        keeps each transfer's messages in arrival order."""
+        router = attachments.TransferRouter(
+            self.incoming_transfers,
+            functools.partial(self._send_transfer, ws),
+            outgoing=self.outgoing_transfers,
+        )
+        try:
+            async for raw in ws:
+                try:
+                    message = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    # Its length only: an unparsable message may be a mangled transfer carrying file bytes.
+                    logger.warning(
+                        "dropping unparsable message from relay (%d chars)",
+                        len(raw) if isinstance(raw, (str, bytes)) else 0,
+                    )
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                kind = message.get("type")
+                if kind == "action":
+                    asyncio.create_task(self._handle_action(ws, message.get("action") or {}))
+                elif kind == "transfer":
+                    router.dispatch(message.get("from_device_id"), message.get("transfer"))
+                elif kind == "transfer_error":
+                    router.on_transfer_error(message.get("transfer_id"), message.get("detail"))
+        finally:
+            await router.close()
+            # The phone offers again after a reconnect; its offer finds the bytes already on disk.
+            self.incoming_transfers.forget_open()
+
+    async def _send_transfer(self, ws: "websockets.WebSocketClientProtocol", device_id: str, transfer: dict) -> None:
+        await ws.send(
+            json.dumps({"token": self.config.device_token, "type": "transfer", "device_id": device_id, "transfer": transfer})
+        )
+
+    async def _session_accepts_attachments(self, session_id: str) -> bool:
+        """A session this computer runs or can resume. Observed sessions are excluded: nothing can be sent into
+        them."""
+        if self._adapter_for(session_id, include_observed=False) is not None:
+            return True
+        record = await asyncio.to_thread(session_registry.get_session, session_id, self.session_registry_path)
+        return record is not None
+
+    async def _sweep_attachments_loop(self) -> None:
+        while not self._stop_event.is_set():
             try:
-                message = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
-                logger.warning("dropping malformed message from relay: %r", raw)
-                continue
-            if not isinstance(message, dict):
-                continue
-            if message.get("type") == "action":
-                asyncio.create_task(self._handle_action(ws, message.get("action") or {}))
+                removed = await asyncio.to_thread(self.attachments.sweep)
+                if removed:
+                    logger.info("attachments sweep removed %d expired files", removed)
+            except Exception:
+                logger.exception("attachments sweep failed")
+            await self._sleep_or_stop(attachments.SWEEP_INTERVAL_SECONDS)
 
     async def _handle_action(self, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
         # `_serve_connection` spawns this via asyncio.create_task (fire-and-
