@@ -79,7 +79,12 @@ async def handle_get_auto_approve_settings(ctx, ws: "websockets.WebSocketClientP
     see mobile/screens/SessionListScreen.tsx) and ones discovered from
     a terminal-started `claude` session (ObserveAdapter's hook path).
     This is a single global switch, not per-session, since an observed
-    session was never "started" by the phone at all."""
+    session was never "started" by the phone at all.
+
+    `llm_judge` is whether the judge actually runs: off while the account's
+    plan doesn't allow it. `llm_judge_choice` is the stored switch, kept
+    through a lapse so it applies again on Pro, and `llm_judge_allowed`
+    whether the plan allows the judge."""
     event = {
         "session_id": "_auto_approve_settings",
         "event_id": 0,
@@ -88,7 +93,7 @@ async def handle_get_auto_approve_settings(ctx, ws: "websockets.WebSocketClientP
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "data": {
             "auto_approve": ctx.observe_adapter.get_auto_approve(),
-            "llm_judge": ctx.observe_adapter.get_llm_judge(),
+            **ctx.observe_adapter.judge_fields(ctx.observe_adapter.get_llm_judge()),
         },
     }
     await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))

@@ -27,7 +27,7 @@ The relay forwards `transfer` messages between a phone and a computer without st
 answers with `{"token": <device token>, "type": "transfer", "device_id": <that phone id>, "transfer": T}`. The
 relay acks each forwarded message with `{"type": "ack"}`, which means forwarded and nothing more, or answers
 `{"type": "transfer_error", "transfer_id": ..., "detail": "peer_offline" | "transfer_too_large" |
-"malformed_transfer"}`. Everything below is the inner `T`.
+"malformed_transfer" | "plan_limit"}`. Everything below is the inner `T`.
 
 Each transfer has a sender and a receiver. The receiver sets the pace and the resume point.
 
@@ -74,7 +74,10 @@ Each transfer has a sender and a receiver. The receiver sets the pace and the re
   - `storage_error`: as above.
 
 After a `transfer_error` from the relay, a lost connection or a `not_offered`, the sender offers the transfer again
-when the other end is back; the receiver's answer tells it where to resume.
+when the other end is back; the receiver's answer tells it where to resume. `plan_limit` is the exception: the file
+is over the account's attachment limit (`"limit": "attachment_bytes"`), or one end is paused on the free plan (no
+`limit`). Offering again would be refused the same way, so both ends drop the transfer; what was received stays on
+disk until the sweep, so a transfer offered again after the plan changes still resumes.
 
 Phone to computer: the phone is the sender and `IncomingTransfers` the receiver; files land in `incoming/`.
 Computer to phone: the same exchange with the roles swapped. The companion offers a file from `outgoing/` (the
@@ -679,6 +682,11 @@ class IncomingTransfers:
         phone must offer again anyway, and its offer finds the bytes already received."""
         self._open.clear()
 
+    def end(self, transfer_id: Any) -> None:
+        """Drops one open offer, keeping what is on disk: the relay won't carry the rest of it."""
+        if is_valid_id(transfer_id):
+            self._open.pop(transfer_id, None)
+
     def _expire_idle(self) -> None:
         horizon = self._clock() - OPEN_TRANSFER_IDLE_SECONDS
         for transfer_id in [tid for tid, state in self._open.items() if state.last_seen < horizon]:
@@ -881,6 +889,9 @@ class OutgoingTransferHandler(Protocol):
 SendTransfer = Callable[[str, dict], Awaitable[None]]
 
 MAX_UNACKED_CHUNKS = 4
+# The relay's refusal of a transfer for the account's plan, and the limits it names (relay/gateway.py).
+PLAN_LIMIT = "plan_limit"
+_PLAN_LIMITS = frozenset({"attachment_bytes"})
 _PHONE_REASONS = frozenset(
     {"invalid_id", "malformed", "too_large", "transfer_busy", "unknown_session", "not_offered", "storage_error",
      "hash_mismatch"}
@@ -959,7 +970,7 @@ class OutgoingTransfers:
 
     def on_transfer_error(self, transfer_id: Optional[str], detail: Any) -> None:
         # The relay names the transfer but not the phone, so every download of it stops; a phone that is still
-        # there fetches again.
+        # there fetches again, unless the refusal was `plan_limit`.
         for key in [key for key in self._sending if key[0] == transfer_id]:
             del self._sending[key]
 
@@ -1099,16 +1110,24 @@ class TransferRouter:
         # Messages with an unusable id share one queue; the handler refuses each of them.
         self._enqueue(transfer_id if is_valid_id(transfer_id) else "", (from_device_id, handler, transfer))
 
-    def on_transfer_error(self, transfer_id: Any, detail: Any) -> None:
-        """The relay couldn't forward one of this computer's transfer messages (the phone went offline, say).
+    def on_transfer_error(self, transfer_id: Any, detail: Any, *, limit: Any = None) -> None:
+        """The relay couldn't forward one of this computer's transfer messages (the phone went offline, say), or
+        refused the transfer for the account's plan.
 
-        Queued behind that transfer's other messages, so the sending side sees it in the order it happened."""
-        logger.info(
-            "relay could not forward transfer %s: %s",
-            _log_id(transfer_id),
-            detail if detail in ("peer_offline", "transfer_too_large", "malformed_transfer") else "<other>",
-        )
-        if self._outgoing is not None:
+        Queued behind that transfer's other messages, so each side sees it in the order it happened."""
+        if detail == PLAN_LIMIT:
+            logger.info(
+                "relay refused transfer %s: plan limit (%s); not retrying",
+                _log_id(transfer_id),
+                limit if limit in _PLAN_LIMITS else ("paused device" if limit is None else "<other>"),
+            )
+        else:
+            logger.info(
+                "relay could not forward transfer %s: %s",
+                _log_id(transfer_id),
+                detail if detail in ("peer_offline", "transfer_too_large", "malformed_transfer") else "<other>",
+            )
+        if self._outgoing is not None or detail == PLAN_LIMIT:
             key = transfer_id if is_valid_id(transfer_id) else ""
             self._enqueue(key, (None, "error", {"transfer_id": key or None, "detail": detail}))
 
@@ -1128,7 +1147,11 @@ class TransferRouter:
                     if handler == "incoming":
                         replies = await self._incoming.handle(transfer)
                     elif handler == "error":
-                        self._outgoing.on_transfer_error(transfer["transfer_id"], transfer["detail"])
+                        if self._outgoing is not None:
+                            self._outgoing.on_transfer_error(transfer["transfer_id"], transfer["detail"])
+                        # Any other failure leaves a phone upload open for the phone's next offer to resume.
+                        if transfer["detail"] == PLAN_LIMIT:
+                            self._incoming.end(transfer["transfer_id"])
                         replies = []
                     else:
                         replies = await self._outgoing.handle(from_device_id, transfer)

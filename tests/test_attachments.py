@@ -367,6 +367,56 @@ async def test_the_router_passes_answers_to_an_outgoing_offer_to_the_outgoing_ha
     ]
 
 
+async def test_a_plan_limit_from_the_relay_is_logged_as_one_and_ends_the_transfer_on_both_sides(store, caplog):
+    seen: list[dict] = []
+
+    class Outgoing:
+        async def handle(self, from_device_id, transfer):
+            return []
+
+        def on_transfer_error(self, transfer_id, detail):
+            seen.append({"transfer_id": transfer_id, "detail": detail})
+
+    sent: list[dict] = []
+
+    async def send(device_id, transfer):
+        sent.append(transfer)
+
+    incoming = IncomingTransfers(store)
+    router = TransferRouter(incoming, send, outgoing=Outgoing())
+    payload = _payload(2)
+    router.dispatch("phone-1", _offer("p1", payload, name="secret-plans.pdf"))
+    for _ in range(200):
+        if sent:
+            break
+        await asyncio.sleep(0.01)
+    assert incoming.open_count(SESSION) == 1
+
+    with caplog.at_level(logging.INFO, logger="companion.attachments"):
+        router.on_transfer_error("p1", "plan_limit", limit="attachment_bytes")
+        for _ in range(200):
+            if seen:
+                break
+            await asyncio.sleep(0.01)
+    await asyncio.wait_for(router.close(), timeout=5)
+
+    assert seen == [{"transfer_id": "p1", "detail": "plan_limit"}]
+    assert incoming.open_count(SESSION) == 0
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "plan limit" in messages and "attachment_bytes" in messages
+    assert "<other>" not in messages and "secret-plans" not in messages
+
+
+async def test_a_plan_limit_while_paused_is_logged_without_a_named_limit(store, caplog):
+    router = TransferRouter(IncomingTransfers(store), lambda device_id, transfer: None)
+    with caplog.at_level(logging.INFO, logger="companion.attachments"):
+        router.on_transfer_error("p2", "plan_limit")
+        await asyncio.sleep(0.05)
+    await asyncio.wait_for(router.close(), timeout=5)
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "plan limit" in messages and "<other>" not in messages
+
+
 async def test_the_router_logs_transfer_messages_without_their_data(store, caplog):
     sent = []
 

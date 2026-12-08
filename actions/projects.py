@@ -66,18 +66,29 @@ async def handle_list_project_sessions(
     different projects' histories in quick succession gets two
     distinguishable cached responses rather than one clobbering the
     other (unlike handle_list_projects, which has only ever needed
-    one global snapshot)."""
+    one global snapshot).
+
+    On the free plan, sessions last active before its history window are left out (hidden, not deleted: they list
+    again on Pro). `withheld` says whether any were, so the phone can say older history is hidden only when it is;
+    `history_days` is the window, or None when nothing is withheld."""
     if not cwd:
         logger.warning("list_project_sessions action missing cwd")
         return
     result = await asyncio.to_thread(history.list_project_sessions, cwd)
+    cutoff = ctx.plan_state.history_cutoff()
+    shown = result if cutoff is None else [s for s in result if not _before(s.last_modified_at, cutoff)]
     event = {
         "session_id": f"_history_list:{cwd}",
         "event_id": 0,
         "transient": True,
         "type": "session_history_list",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "data": {"cwd": cwd, "sessions": [asdict(s) for s in result]},
+        "data": {
+            "cwd": cwd,
+            "sessions": [asdict(s) for s in shown],
+            "withheld": len(shown) < len(result),
+            "history_days": ctx.plan_state.history_days(),
+        },
     }
     await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
 
@@ -85,21 +96,52 @@ async def handle_list_project_sessions(
 async def handle_read_session_history(
     ctx, ws: "websockets.WebSocketClientProtocol", session_id: Optional[str]
 ) -> None:
+    """One past session's events. On the free plan a session last active before its history window is refused
+    with `withheld: true` and no events, which the phone shows as hidden older history; one still running on this
+    computer is never refused, since its dashboard reads its history too."""
     if not session_id:
         logger.warning("read_session_history action missing session_id")
+        return
+    if await _withheld(ctx, session_id):
+        await _send_history(ctx, ws, session_id, [], withheld=True)
         return
     events = await asyncio.to_thread(history.read_session_history, session_id)
     # Sent straight over the websocket, not through the daemon's _send_event, so it needs its own redaction.
     redacted_events = _redact_secrets(events if events is not None else [], ctx._secret_values())
+    await _send_history(ctx, ws, session_id, redacted_events, withheld=False)
+
+
+async def _send_history(ctx, ws, session_id: str, events: list, *, withheld: bool) -> None:
+    data: dict = {"session_id": session_id, "events": events, "withheld": withheld}
+    if withheld:
+        data["history_days"] = ctx.plan_state.history_days()
     event = {
         "session_id": f"_history:{session_id}",
         "event_id": 0,
         "transient": True,
         "type": "session_history",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "data": {"session_id": session_id, "events": redacted_events},
+        "data": data,
     }
     await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
+
+
+async def _withheld(ctx, session_id: str) -> bool:
+    cutoff = ctx.plan_state.history_cutoff()
+    if cutoff is None or ctx._adapter_for(session_id) is not None:
+        return False
+    last_activity = await asyncio.to_thread(history.last_activity_at, session_id)
+    return last_activity is not None and last_activity < cutoff
+
+
+def _before(timestamp: str, cutoff: datetime) -> bool:
+    try:
+        moment = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment < cutoff
 
 
 # A query longer than any folder name is a mistake or a paste; there is nothing to gain from searching for it.

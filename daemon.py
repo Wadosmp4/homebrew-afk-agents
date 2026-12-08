@@ -72,6 +72,7 @@ from .adapters.events import Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config
+from .plan_state import PlanState
 from .status_socket import StatusSocketServer
 
 logger = logging.getLogger(__name__)
@@ -126,7 +127,8 @@ COMPANION_VERSION = _companion_version()
 
 # What this companion supports beyond the base protocol, told to the relay in every hello and passed on to phones
 # in `companion_status`, so a phone shows a feature only for computers that have it.
-COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders")
+# "plan": this companion applies the relay's plan to the AI judge and to past-session history (plan_state.py).
+COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "plan")
 
 # Close codes meaning "the relay is restarting": 1012 now, 1001 from a relay that predates it.
 RESTART_CLOSE_CODES = frozenset({1001, 1012})
@@ -252,12 +254,18 @@ class CompanionDaemon:
             self.sdk_adapter.session_attachments_dir = self.attachments.ensure_session_dirs
         if hasattr(self.sdk_adapter, "attachments") and self.sdk_adapter.attachments is None:
             self.sdk_adapter.attachments = self.attachments
+        # The account's plan as the relay last sent it; until one arrives nothing is limited.
+        self.plan_state = PlanState()
         self.observe_adapter = observe_adapter or ObserveAdapter(
             required_entrypoints=frozenset(config.observe_entrypoints),
             auto_approve=config.observe_auto_approve,
             llm_judge=config.observe_llm_judge,
             permission_rules_path=self.permission_rules_path,
         )
+        # An injected adapter is gated by this daemon's plan too, unless it is a stand-in without the gate.
+        set_judge_gate = getattr(self.observe_adapter, "set_judge_gate", None)
+        if callable(set_judge_gate):
+            set_judge_gate(self.plan_state.judge_allowed)
         # Multi-Agent Adapter plan (009), U1: the third adapter this
         # registry was always meant to grow into (see U2's comment below) -
         # CodexAdapter finally goes live here, wired into start_session's
@@ -561,7 +569,8 @@ class CompanionDaemon:
         """The single reader of this connection. Acks for messages the
         daemon itself sent (hello/heartbeat/event) need no handling here;
         `{"type": "action", ...}` is the relay pushing a phone's action
-        (see relay/app.py's action-forwarding contract).
+        (see relay/app.py's action-forwarding contract), and
+        `{"type": "plan", ...}` the account's plan (plan_state.py).
 
         Actions run as independent tasks, unordered. `transfer` messages
         must not: a chunk handled before its offer, or before the chunk
@@ -591,7 +600,13 @@ class CompanionDaemon:
                 elif kind == "transfer":
                     router.dispatch(message.get("from_device_id"), message.get("transfer"))
                 elif kind == "transfer_error":
-                    router.on_transfer_error(message.get("transfer_id"), message.get("detail"))
+                    router.on_transfer_error(
+                        message.get("transfer_id"), message.get("detail"), limit=message.get("limit")
+                    )
+                elif kind == "plan":
+                    # Applied here, in arrival order, so an action read after it already sees the new plan.
+                    if self.plan_state.update(message):
+                        logger.info("plan from relay: %s", self.plan_state.describe())
         finally:
             await router.close()
             # The phone offers again after a reconnect; its offer finds the bytes already on disk. Downloads

@@ -3323,7 +3323,9 @@ async def test_set_auto_approve_settings_action_applies_globally_and_persists_to
         event = await phone.next_event()
         assert event["type"] == "auto_approve_settings"
         assert event["data"]["auto_approve"] is True
-        assert event["data"]["llm_judge"] is True
+        # The stored choice; whether the judge runs also depends on the plan the relay sent this account.
+        assert event["data"]["llm_judge_choice"] is True
+        assert event["data"]["llm_judge"] is daemon.plan_state.judge_allowed()
         assert daemon.observe_adapter.get_auto_approve() is True
         assert daemon.observe_adapter.get_llm_judge() is True
 

@@ -98,6 +98,18 @@ def find_transcript_cwd(session_id: str, projects_dir: Optional[str] = None) -> 
     return _read_cwd(transcript)
 
 
+def last_activity_at(session_id: str, projects_dir: Optional[str] = None) -> Optional[datetime]:
+    """When this past session was last active, as `list_project_sessions` reports it - None if no transcript with
+    this session_id exists anywhere under projects_dir."""
+    root = Path(projects_dir if projects_dir is not None else DEFAULT_PROJECTS_DIR)
+    if not root.is_dir():
+        return None
+    transcript = _find_transcript(session_id, root)
+    if transcript is None:
+        return None
+    return datetime.fromtimestamp(_last_activity(transcript), tz=timezone.utc)
+
+
 def read_session_history(session_id: str, projects_dir: Optional[str] = None) -> Optional[list[dict]]:
     """Every normalized event for one past session, in order - None if no
     transcript with this session_id exists anywhere under projects_dir."""
@@ -171,6 +183,14 @@ def _summarize(transcript: Path) -> SessionSummary:
     except OSError:
         pass
 
+    return SessionSummary(
+        session_id=transcript.stem,
+        last_modified_at=datetime.fromtimestamp(_last_activity(transcript), tz=timezone.utc).isoformat(),
+        preview=preview,
+    )
+
+
+def _last_activity(transcript: Path) -> float:
     last_activity = _read_last_timestamp(transcript)
     if last_activity is None:
         # Fallback only - the filesystem's mtime can be skewed by anything
@@ -183,11 +203,7 @@ def _summarize(transcript: Path) -> SessionSummary:
             last_activity = transcript.stat().st_mtime
         except OSError:
             last_activity = 0.0
-    return SessionSummary(
-        session_id=transcript.stem,
-        last_modified_at=datetime.fromtimestamp(last_activity, tz=timezone.utc).isoformat(),
-        preview=preview,
-    )
+    return last_activity
 
 
 def _read_last_timestamp(transcript: Path) -> Optional[float]:

@@ -266,3 +266,26 @@ def test_the_relay_connection_takes_the_largest_transfer_message_the_relay_forwa
         }
     )
     assert MAX_TRANSFER_DATA_CHARS + len(envelope) < RELAY_MESSAGE_MAX_BYTES
+
+
+async def test_a_transfer_refused_for_the_plan_is_logged_as_a_plan_limit(tmp_path, caplog):
+    daemon = _daemon(tmp_path)
+    ws = _QueueWs()
+    caplog.set_level(logging.INFO, logger="companion.attachments")
+    loop_task = asyncio.create_task(daemon._receive_loop(ws))
+    ws.inbound.put_nowait(
+        json.dumps(
+            {
+                "type": "transfer_error",
+                "transfer_id": "o1",
+                "detail": "plan_limit",
+                "limit": "attachment_bytes",
+                "limit_bytes": 10485760,
+                "from_device_id": "phone-7",
+            }
+        )
+    )
+    ws.inbound.put_nowait(None)
+    await asyncio.wait_for(loop_task, timeout=5)
+    assert "plan limit (attachment_bytes)" in caplog.text
+    assert ws.sent == []
