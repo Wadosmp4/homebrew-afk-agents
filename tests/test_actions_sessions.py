@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
 
-from companion.actions.sessions import SESSION_ACTIONS
+from companion.actions.sessions import DELIVERED_SENDS_KEPT, SESSION_ACTIONS
 from companion.attachments import AttachmentStore
 
 
@@ -37,8 +38,12 @@ def _finished(store: AttachmentStore, session_id: str, transfer_id: str, name: s
     (folder / f"{transfer_id}.json").write_text(json.dumps(meta))
 
 
-async def _send(store, adapter, action):
-    ctx = SimpleNamespace(attachments=store)
+def _ctx(store):
+    return SimpleNamespace(attachments=store, delivered_sends=OrderedDict())
+
+
+async def _send(store, adapter, action, ctx=None):
+    ctx = ctx or _ctx(store)
     await asyncio.wait_for(SESSION_ACTIONS["send_message"](ctx, adapter, "s1", action), timeout=5)
 
 
@@ -129,3 +134,81 @@ async def test_a_text_only_message_is_sent_exactly_as_before(store):
 
     assert adapter.sent == [("s1", "hello"), ("s1", "again"), ("s1", "")]
     assert adapter.custom == []
+
+
+@pytest.mark.asyncio
+async def test_a_message_sent_again_with_the_same_action_id_is_not_delivered_twice(store):
+    _finished(store, "s1", "t1", "shot.jpg", "image/jpeg", "embed")
+    adapter = _RecordingAdapter()
+    ctx = _ctx(store)
+    action = {"kind": "send_message", "text": "look", "attachments": ["t1"], "client_action_id": "ca-7"}
+
+    await _send(store, adapter, action, ctx)
+    await _send(store, adapter, dict(action), ctx)
+
+    assert len(adapter.sent) == 1
+    assert adapter.custom == [("s1", "action_rejected", {"reason": "already_sent", "client_action_id": "ca-7"})]
+
+
+@pytest.mark.asyncio
+async def test_a_different_action_id_with_the_same_files_is_a_new_message(store):
+    _finished(store, "s1", "t1", "shot.jpg", "image/jpeg", "embed")
+    adapter = _RecordingAdapter()
+    ctx = _ctx(store)
+
+    await _send(store, adapter, {"kind": "send_message", "text": "a", "attachments": ["t1"], "client_action_id": "x"}, ctx)
+    await _send(store, adapter, {"kind": "send_message", "text": "b", "attachments": ["t1"], "client_action_id": "y"}, ctx)
+
+    assert [text for _, text, _ in adapter.sent] == ["a", "b"]
+    assert adapter.custom == []
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_failed_to_send_can_be_sent_again(store):
+    _finished(store, "s1", "t1", "shot.jpg", "image/jpeg", "embed")
+
+    class _FailsOnce(_RecordingAdapter):
+        failed = False
+
+        async def send_message(self, session_id, text, attachments=()):
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("agent gone")
+            await super().send_message(session_id, text, attachments)
+
+    adapter = _FailsOnce()
+    ctx = _ctx(store)
+    action = {"kind": "send_message", "text": "look", "attachments": ["t1"], "client_action_id": "ca-8"}
+
+    with pytest.raises(RuntimeError):
+        await _send(store, adapter, action, ctx)
+    await _send(store, adapter, action, ctx)
+
+    assert len(adapter.sent) == 1
+    assert adapter.custom == []
+
+
+@pytest.mark.asyncio
+async def test_only_the_newest_delivered_action_ids_are_kept(store):
+    _finished(store, "s1", "t1", "shot.jpg", "image/jpeg", "embed")
+    adapter = _RecordingAdapter()
+    ctx = _ctx(store)
+    for i in range(DELIVERED_SENDS_KEPT + 5):
+        await _send(
+            store, adapter, {"kind": "send_message", "text": "", "attachments": ["t1"], "client_action_id": f"c{i}"}, ctx
+        )
+    assert len(ctx.delivered_sends) == DELIVERED_SENDS_KEPT
+    assert ("s1", "c0") not in ctx.delivered_sends
+
+
+@pytest.mark.asyncio
+async def test_a_text_only_message_sent_again_with_the_same_action_id_is_not_delivered_twice(store):
+    adapter = _TextOnlyAdapter()
+    ctx = _ctx(store)
+    action = {"kind": "send_message", "text": "and fix this", "client_action_id": "ca-9"}
+
+    await _send(store, adapter, action, ctx)
+    await _send(store, adapter, dict(action), ctx)
+
+    assert adapter.sent == [("s1", "and fix this")]
+    assert adapter.custom == [("s1", "action_rejected", {"reason": "already_sent", "client_action_id": "ca-9"})]

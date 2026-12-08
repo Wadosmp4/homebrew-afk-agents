@@ -18,13 +18,13 @@ ACTION_KINDS = {
     "clear_personal_codex_account_token", "start_session", "open_session", "list_project_sessions",
     "read_session_history", "set_observe_entrypoints", "set_auto_approve_settings", "set_cli_settings",
     "set_active_account", "set_active_codex_account", "compose_digest",
-    "set_personal_account_token", "set_personal_codex_account_token",
+    "set_personal_account_token", "set_personal_codex_account_token", "fetch_file",
 }
 SESSION_ACTION_KINDS = {
     "send_message", "interrupt", "compact", "end_session", "respond_to_permission", "resolve_agent_limit_offer",
     "git_status", "git_diff", "list_project_files", "list_branches", "switch_branch", "get_file_content",
     "write_session_file", "get_session_digest", "set_session_auto_approve", "set_session_permission_mode",
-    "set_session_model", "set_session_sandbox", "stop_task", "fetch_file",
+    "set_session_model", "set_session_sandbox", "stop_task",
 }
 
 

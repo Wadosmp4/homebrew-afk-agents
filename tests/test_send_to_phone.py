@@ -405,6 +405,53 @@ async def test_fetch_file_after_the_copy_was_swept_is_expired(wired, adapter, pr
     assert not [m for m in ws.sent if m["type"] == "transfer"]
 
 
+async def _no_resume(session_id):
+    raise AssertionError(f"a download tried to resume {session_id}")
+
+
+async def test_fetch_file_from_a_session_that_is_not_running_streams_without_resuming_it(
+    wired, adapter, project, store, tmp_path, monkeypatch
+):
+    daemon, ws = wired
+    (project / "notes.txt").write_text("kept on disk")
+    await _send(adapter, project / "notes.txt")
+    (offer,) = [e.data for e in _events(adapter) if e.type == "file_offer"]
+    await adapter.disconnect(SESSION)  # ended, or the computer restarted since
+    monkeypatch.setattr(daemon, "_try_resume_sdk_session", _no_resume)
+    phone = _Phone(ws, tmp_path / "phone")
+
+    await _fetch(daemon, ws, offer["offer_id"])
+    await asyncio.wait_for(_until_delivered(store, offer["offer_id"]), timeout=10)
+    await phone.stop()
+
+    assert phone.store.lookup_incoming(SESSION, offer["offer_id"]).path.read_text() == "kept on disk"
+    assert not [m for m in ws.sent if m["type"] == "event" and m["event"]["type"] == "session_unavailable"]
+
+
+async def test_fetch_file_refusal_for_a_session_that_is_not_running_still_reaches_the_phone(
+    wired, adapter, monkeypatch
+):
+    daemon, ws = wired
+    await adapter.disconnect(SESSION)
+    monkeypatch.setattr(daemon, "_try_resume_sdk_session", _no_resume)
+
+    await _fetch(daemon, ws, "never-offered")
+
+    (event,) = [m["event"] for m in ws.sent if m["type"] == "event"]
+    assert event["session_id"] == SESSION
+    assert event["type"] == "action_rejected"
+    assert event["data"] == {"reason": "not_offered", "offer_id": "never-offered", "client_action_id": "ca-1"}
+
+
+async def test_fetch_file_with_an_invalid_session_id_is_ignored(wired, adapter):
+    daemon, ws = wired
+    await daemon._dispatch_action(
+        ws, {"kind": "fetch_file", "session_id": "../etc", "offer_id": "o1", "requester_device_id": PHONE}
+    )
+    assert ws.sent == []
+    assert _rejections(adapter) == []
+
+
 # --- the sending side ------------------------------------------------------------------------------------------------
 
 

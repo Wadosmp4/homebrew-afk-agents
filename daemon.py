@@ -46,6 +46,7 @@ import contextlib
 import functools
 import importlib.metadata
 import json
+from collections import OrderedDict
 import logging
 import os
 import pathlib
@@ -191,6 +192,11 @@ def _scrub_action_for_logging(action: dict[str, Any]) -> dict[str, Any]:
 _PRECEDENCE_ENV_KEYS_TO_NEUTRALIZE_FOR_PERSONAL = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
 
+# Above the largest transfer message the relay forwards (1 MiB of base64 data plus its envelope). The library's 1 MiB
+# default would close the whole connection, every session with it, on one oversized chunk.
+RELAY_MESSAGE_MAX_BYTES = 2 * 1024 * 1024
+
+
 class CompanionDaemon:
     """Owns one persistent (reconnecting) connection to the relay, plus the
     SDK-owned, observe-only, and Codex-owned adapters that connection's
@@ -231,6 +237,9 @@ class CompanionDaemon:
         self.incoming_transfers = attachments.IncomingTransfers(
             self.attachments, session_known=self._session_accepts_attachments
         )
+        # Messages with files already handed to an agent, by (session id, client action id). The phone sends one
+        # again when it missed the echo across a reconnect; the agent must not get it twice.
+        self.delivered_sends: "OrderedDict[tuple[str, str], None]" = OrderedDict()
         # The sending side of computer-to-phone transfers, started by the phone's `fetch_file`.
         self.outgoing_transfers: Optional[attachments.OutgoingTransferHandler] = attachments.OutgoingTransfers(
             self.attachments
@@ -454,7 +463,7 @@ class CompanionDaemon:
 
     async def _connect_and_serve(self) -> None:
         self._last_close_code = None
-        async with websockets.connect(self.config.relay_url) as ws:
+        async with websockets.connect(self.config.relay_url, max_size=RELAY_MESSAGE_MAX_BYTES) as ws:
             try:
                 await self._authenticate_and_serve(ws)
             finally:
@@ -596,11 +605,12 @@ class CompanionDaemon:
 
     async def _session_accepts_attachments(self, session_id: str) -> bool:
         """A session this computer runs or can resume. Observed sessions are excluded: nothing can be sent into
-        them."""
+        them. Nor are ended ones, which are never resumed: the message the files are for would be refused after
+        the whole upload."""
         if self._adapter_for(session_id, include_observed=False) is not None:
             return True
         record = await asyncio.to_thread(session_registry.get_session, session_id, self.session_registry_path)
-        return record is not None
+        return record is not None and record.status != "ended"
 
     async def _sweep_attachments_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -632,7 +642,7 @@ class CompanionDaemon:
 
     def _build_action_handlers(self) -> dict[str, Callable[["websockets.WebSocketClientProtocol", dict], Awaitable[None]]]:
         handlers = merge_handlers(
-            session_actions.ACTIONS, settings_actions.ACTIONS, project_actions.ACTIONS
+            session_actions.ACTIONS, settings_actions.ACTIONS, project_actions.ACTIONS, attachment_actions.ACTIONS
         )
         bound = {kind: functools.partial(handler, self) for kind, handler in handlers.items()}
         # Registered last so no module's entry can replace a refusal.
@@ -642,7 +652,7 @@ class CompanionDaemon:
 
     def _build_session_handlers(self) -> dict[str, Callable[[Any, str, dict], Awaitable[None]]]:
         handlers = merge_handlers(
-            session_actions.SESSION_ACTIONS, files_git.SESSION_ACTIONS, attachment_actions.SESSION_ACTIONS
+            session_actions.SESSION_ACTIONS, files_git.SESSION_ACTIONS
         )
         return {kind: functools.partial(handler, self) for kind, handler in handlers.items()}
 
@@ -758,16 +768,32 @@ class CompanionDaemon:
 
     async def _report_session_unavailable(self, ws: "websockets.WebSocketClientProtocol", session_id: str) -> None:
         """Tell the phone no adapter owns this session (e.g. after the computer rebooted mid-session), so a tap on
-        "End session" or "Catch me up" does not silently do nothing. No adapter exists to emit through, so the
-        event goes straight out on `ws`."""
+        "End session" or "Catch me up" does not silently do nothing."""
+        await self._send_direct_event(ws, session_id, "session_unavailable")
+
+    async def _send_direct_event(
+        self, ws: "websockets.WebSocketClientProtocol", session_id: str, type_: str, **data: Any
+    ) -> None:
+        """An event for a session no adapter has: it goes straight out on `ws`, outside any session's stream."""
         event = {
             "session_id": session_id,
             "event_id": 0,
-            "type": "session_unavailable",
+            "type": type_,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": {},
+            "data": data,
         }
         await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
+
+    async def emit_session_event(
+        self, ws: "websockets.WebSocketClientProtocol", session_id: str, type_: str, **data: Any
+    ) -> None:
+        """An answer about a session that must not start or resume it: through the adapter that already has the
+        session, or straight out on `ws` when none does."""
+        adapter = self._adapter_for(session_id)
+        if adapter is not None:
+            adapter.emit_custom(session_id, type_, **data)
+        else:
+            await self._send_direct_event(ws, session_id, type_, **data)
 
     async def _dispatch_session_scoped_action(
         self, ws: "websockets.WebSocketClientProtocol", kind: Optional[str], action: dict[str, Any]

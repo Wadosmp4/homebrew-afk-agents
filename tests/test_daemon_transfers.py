@@ -12,7 +12,7 @@ import uuid
 
 import pytest
 
-from companion import attachments
+from companion import attachments, session_registry
 from companion.attachments import CHUNK_BYTES
 from companion.config import CompanionConfig
 from companion.daemon import CompanionDaemon
@@ -182,6 +182,43 @@ async def test_an_offer_for_a_session_this_computer_does_not_know_is_refused(tmp
     assert ws.sent[0]["transfer"] == {"kind": "reject", "transfer_id": "u1", "reason": "unknown_session"}
 
 
+@pytest.mark.parametrize("ended", [False, True])
+async def test_an_offer_for_a_registered_session_is_accepted_unless_it_ended(tmp_path, ended):
+    daemon = _daemon(tmp_path)
+    session_registry.upsert_session(
+        "sess-9", cwd=str(tmp_path), model=None, permission_mode=None, path=daemon.session_registry_path
+    )
+    if ended:
+        session_registry.mark_session_ended("sess-9", path=daemon.session_registry_path)
+    ws = _QueueWs()
+    loop_task = asyncio.create_task(daemon._receive_loop(ws))
+    ws.inbound.put_nowait(
+        json.dumps(
+            {
+                "type": "transfer",
+                "from_device_id": "phone-7",
+                "transfer": {
+                    "kind": "offer",
+                    "transfer_id": "u2",
+                    "session_id": "sess-9",
+                    "name": "a.txt",
+                    "mime": "text/plain",
+                    "size": 1,
+                    "sha256": "a" * 64,
+                    "role": "file",
+                },
+            }
+        )
+    )
+    await asyncio.wait_for(ws.sent_event.wait(), timeout=5)
+    ws.inbound.put_nowait(None)
+    await asyncio.wait_for(loop_task, timeout=5)
+    if ended:
+        assert ws.sent[0]["transfer"] == {"kind": "reject", "transfer_id": "u2", "reason": "unknown_session"}
+    else:
+        assert ws.sent[0]["transfer"]["kind"] == "accept"
+
+
 async def test_an_unparsable_message_is_logged_by_length_only(tmp_path, caplog):
     daemon = _daemon(tmp_path)
     ws = _QueueWs()
@@ -215,3 +252,17 @@ async def test_the_sweep_runs_when_the_daemon_starts(tmp_path):
         daemon.stop()
         await asyncio.wait_for(task, timeout=5)
     assert daemon._sweep_task is None or daemon._sweep_task.done()
+
+
+def test_the_relay_connection_takes_the_largest_transfer_message_the_relay_forwards():
+    from companion.daemon import RELAY_MESSAGE_MAX_BYTES
+    from relay.protocol import MAX_TRANSFER_DATA_CHARS
+
+    envelope = json.dumps(
+        {
+            "type": "transfer",
+            "from_device_id": "f" * 64,
+            "transfer": {"kind": "chunk", "transfer_id": "t" * 64, "offset": 100 * 1024 * 1024, "data": ""},
+        }
+    )
+    assert MAX_TRANSFER_DATA_CHARS + len(envelope) < RELAY_MESSAGE_MAX_BYTES

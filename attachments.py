@@ -81,7 +81,7 @@ Computer to phone: the same exchange with the roles swapped. The companion offer
 offer's `transfer_id` is the file's offer id, `role` is `file`) to the phone that asked for it, sends the chunks,
 and on the phone's `complete` records the delivery with `AttachmentStore.mark_delivered`. `TransferRouter` sends
 `offer` and `chunk` to the incoming side and `accept`, `reject`, `chunk_ack`, `complete` and `failed` to an
-`OutgoingTransferHandler` (`OutgoingTransfers`). The phone asks for a download with the `fetch_file` session action
+`OutgoingTransferHandler` (`OutgoingTransfers`). The phone asks for a download with the `fetch_file` action
 (companion/actions/attachments.py), naming an offer id from a `file_offer` event; nothing else can be fetched.
 
 Retention

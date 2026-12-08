@@ -5,7 +5,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Awaitable, Optional
 
 import websockets
 
@@ -196,12 +196,19 @@ async def on_respond_to_permission(ctx, adapter, session_id: str, action: dict[s
 async def on_send_message(ctx, adapter, session_id: str, action: dict[str, Any]) -> None:
     """Sends the user's text, with the files the phone uploaded for it beforehand. The message reaches the agent
     only once every listed file has arrived complete for this session; otherwise the phone gets an
-    `action_rejected` naming the ids it must upload again, and the agent sees nothing."""
+    `action_rejected` naming the ids it must upload again, and the agent sees nothing. A message already
+    delivered under the same `client_action_id` is answered `already_sent` instead of delivered again."""
     text = action.get("text", "")
     ids = action.get("attachments")
+    client_action_id = action.get("client_action_id")
+    key = (session_id, client_action_id) if isinstance(client_action_id, str) and client_action_id else None
+    if key is not None and key in ctx.delivered_sends:
+        # The phone missed the echo and sent it again; it takes this answer as the echo.
+        adapter.emit_custom(session_id, "action_rejected", reason="already_sent", client_action_id=client_action_id)
+        return
     if not ids:
         # Text-only messages keep the two-argument call, so an adapter without attachment support still works.
-        await adapter.send_message(session_id, text)
+        await _deliver(ctx, key, adapter.send_message(session_id, text))
         return
     resolved = []
     missing: list[Any] = []
@@ -220,10 +227,29 @@ async def on_send_message(ctx, adapter, session_id: str, action: dict[str, Any])
             "action_rejected",
             reason="attachments_missing",
             attachment_ids=missing,
-            client_action_id=action.get("client_action_id"),
+            client_action_id=client_action_id,
         )
         return
-    await adapter.send_message(session_id, text, attachments=tuple(resolved))
+    await _deliver(ctx, key, adapter.send_message(session_id, text, attachments=tuple(resolved)))
+
+
+async def _deliver(ctx, key: Optional[tuple[str, str]], send: Awaitable[None]) -> None:
+    """Runs the send, remembering `key` as delivered. Recorded before the send, so a repeat arriving while it is
+    under way is not delivered as well; forgotten again if the send fails."""
+    if key is not None:
+        ctx.delivered_sends[key] = None
+        while len(ctx.delivered_sends) > DELIVERED_SENDS_KEPT:
+            ctx.delivered_sends.popitem(last=False)
+    try:
+        await send
+    except BaseException:
+        if key is not None:
+            ctx.delivered_sends.pop(key, None)
+        raise
+
+
+# Far more than any phone has unconfirmed at once; only the newest are kept.
+DELIVERED_SENDS_KEPT = 1000
 
 
 ACTIONS = {

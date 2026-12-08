@@ -1558,6 +1558,11 @@ async def test_an_ended_session_is_not_resurrected_by_a_later_resume_attempt(
         # delete it) and the daemon has no in-memory adapter for it anymore
         # (disconnect() already popped it) - exactly the state a stale
         # phone-side reference to an ended session would find.
+        # Otherwise the observer can pick up the transcript below and own the session as observed before the
+        # send_message arrives, which answers it instead of the resume check this test is about.
+        watcher = daemon.observe_adapter._watch_task
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
         project_dir = daemon.observe_adapter.projects_dir / "my-repo"
         project_dir.mkdir(parents=True, exist_ok=True)
         (project_dir / f"{session_id}.jsonl").write_text(
