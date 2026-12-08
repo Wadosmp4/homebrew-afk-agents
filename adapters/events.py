@@ -171,6 +171,9 @@ EVENT_TYPES = frozenset(
         # by U2 per the plan's own file list, but not yet emitted by
         # anything - see daemon.py's _start_agent_handoff, U3's seam.
         "agent_handoff_result",
+        # A file the agent sent to the phone (`send_to_phone`): {offer_id, name, mime, size, sha256, kind, caption}.
+        # No bytes and no path; the phone downloads it with `fetch_file`. Stored, so it survives replay.
+        "file_offer",
     }
 )
 

@@ -24,7 +24,7 @@ SESSION_ACTION_KINDS = {
     "send_message", "interrupt", "compact", "end_session", "respond_to_permission", "resolve_agent_limit_offer",
     "git_status", "git_diff", "list_project_files", "list_branches", "switch_branch", "get_file_content",
     "write_session_file", "get_session_digest", "set_session_auto_approve", "set_session_permission_mode",
-    "set_session_model", "set_session_sandbox", "stop_task",
+    "set_session_model", "set_session_sandbox", "stop_task", "fetch_file",
 }
 
 

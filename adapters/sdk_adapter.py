@@ -17,6 +17,8 @@ import base64
 import contextlib
 import logging
 import os
+import stat
+import warnings
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from time import monotonic
@@ -25,6 +27,7 @@ from uuid import uuid4
 
 from claude_agent_sdk import (
     AssistantMessage,
+    CanUseToolShadowedWarning,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     CLIConnectionError,
@@ -40,10 +43,20 @@ from claude_agent_sdk import (
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
+    create_sdk_mcp_server,
+    tool,
 )
 
 from .. import permission_rules
-from ..attachments import IncomingFile, attachment_metadata, format_attachment_note
+from ..attachments import (
+    MAX_FILE_BYTES,
+    AttachmentStore,
+    FileTooLarge,
+    IncomingFile,
+    attachment_kind,
+    attachment_metadata,
+    format_attachment_note,
+)
 from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
 from .base import cancel_and_wait, drain_session_events
@@ -62,6 +75,22 @@ ClientFactory = Callable[[ClaudeAgentOptions], Any]
 # open-ended.
 _LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS = 10.0
 
+# The in-process MCP server every session gets, and the name the CLI knows its one tool by. Listed in
+# `allowed_tools` so the CLI runs it without asking: the tool asks itself, through the session's own permission
+# request, before it sends anything from outside the project.
+AFK_SERVER = "afk"
+SEND_TO_PHONE = "send_to_phone"
+SEND_TO_PHONE_TOOL = f"mcp__{AFK_SERVER}__{SEND_TO_PHONE}"
+# The SDK warns that an allowed tool bypasses `can_use_tool`; for this one tool that is the point.
+warnings.filterwarnings("ignore", message=f".*{SEND_TO_PHONE_TOOL}", category=CanUseToolShadowedWarning)
+_SEND_TO_PHONE_DESCRIPTION = (
+    "Send a file from this computer to the user's phone, where it shows up in the chat for them to open or save. "
+    "Use it when the user asks you to send, share or give them a file, or when a file (a report, an export, an "
+    "image, a build) is the most useful answer to what they asked. `path` is relative to the working directory or "
+    "absolute; `caption` is an optional short note shown with the file. Files up to 100 MB. Files outside the "
+    "project need the user's approval first."
+)
+
 
 class SDKAdapter:
     """Manages the SDK-owned sessions this companion process started.
@@ -79,6 +108,7 @@ class SDKAdapter:
         cwd: Optional[str] = None,
         permission_rules_path: Optional[str] = None,
         session_attachments_dir: Optional[Callable[[str], Path]] = None,
+        attachments: Optional[AttachmentStore] = None,
     ):
         self._client_factory: ClientFactory = client_factory or (lambda options: ClaudeSDKClient(options))
         self._default_cwd = os.path.realpath(cwd) if cwd else None
@@ -89,6 +119,9 @@ class SDKAdapter:
         # the session's `add_dirs`, so Claude reads those files without a permission prompt. None leaves
         # `add_dirs` empty.
         self.session_attachments_dir = session_attachments_dir
+        # Where `send_to_phone` keeps the copies it offers. None leaves the tool off: there would be nowhere to
+        # keep them.
+        self.attachments = attachments
         self._sessions: dict[str, "_Session"] = {}
         # Bug fix (user report): one estimator for this whole adapter, not
         # per-session - an account's rate limit is shared across every
@@ -136,6 +169,7 @@ class SDKAdapter:
             session_id,
             rate_limit_estimator=self._rate_limit_estimator,
             permission_rules_path=self.permission_rules_path,
+            attachments=self.attachments,
         )
         # Resolved (not just whatever string the phone sent) so this
         # matches what the real `claude` subprocess itself records as its
@@ -182,9 +216,16 @@ class SDKAdapter:
             except Exception:
                 # The session still starts; only files sent from the phone would then need a permission prompt.
                 logger.warning("could not create the attachments folder for %s", session_id, exc_info=True)
+        mcp_servers: dict[str, Any] = {}
+        allowed_tools: list[str] = []
+        if self.attachments is not None:
+            mcp_servers[AFK_SERVER] = session.afk_server()
+            allowed_tools.append(SEND_TO_PHONE_TOOL)
         options = ClaudeAgentOptions(
             cwd=session.cwd,
             add_dirs=add_dirs,
+            mcp_servers=mcp_servers,
+            allowed_tools=allowed_tools,
             model=model,
             permission_mode=permission_mode,
             can_use_tool=session.can_use_tool,
@@ -495,6 +536,10 @@ class SDKAdapter:
             raise KeyError(f"unknown SDK-owned session: {session_id}") from None
 
 
+def _tool_error(text: str) -> dict:
+    return {"content": [{"type": "text", "text": text}], "is_error": True}
+
+
 def _message_content(text: str, attachments: Sequence[IncomingFile]) -> list[dict]:
     """The caption, then each `embed` picture as an image block, then a note with every saved file's path so
     Claude can open the originals and other files itself. Reads the pictures: call from a thread."""
@@ -522,9 +567,11 @@ class _Session:
         *,
         rate_limit_estimator: RateLimitEstimator,
         permission_rules_path: Optional[str] = None,
+        attachments: Optional[AttachmentStore] = None,
     ):
         self.session_id = session_id
         self.permission_rules_path = permission_rules_path
+        self.attachments = attachments
         self.sequencer = EventSequencer(session_id)
         self.events: asyncio.Queue[Event] = asyncio.Queue()
         # A plain string, or a list of content blocks for a message with attachments.
@@ -609,14 +656,7 @@ class _Session:
                 )
                 return PermissionResultAllow()
 
-        future: asyncio.Future = asyncio.get_event_loop().create_future()
-        self.pending[request_id] = future
-        self.pending_details[request_id] = (tool_name, tool_input)
-        self.emit(
-            "permission_request", request_id=request_id, tool=tool_name, input=tool_input, rule_eligible=eligible
-        )
-
-        decision, message = await future
+        decision, message = await self._ask(request_id, tool_name, tool_input, rule_eligible=eligible)
         if decision == "allow" and _is_structured_question(tool_input) and message:
             # A structured-choice tool call can't be "allowed" through in
             # the normal sense: allowing it just lets the real tool run,
@@ -633,6 +673,110 @@ class _Session:
         if decision == "allow":
             return PermissionResultAllow()
         return PermissionResultDeny(message=message or "denied by user")
+
+    async def _ask(self, request_id: str, tool_name: str, tool_input: Any, *, rule_eligible: bool) -> tuple[str, str]:
+        """Shows the phone a permission card and waits for its (decision, message)."""
+        future: asyncio.Future = asyncio.get_event_loop().create_future()
+        self.pending[request_id] = future
+        self.pending_details[request_id] = (tool_name, tool_input)
+        self.emit(
+            "permission_request", request_id=request_id, tool=tool_name, input=tool_input, rule_eligible=rule_eligible
+        )
+        return await future
+
+    # -- send_to_phone ------------------------------------------------------------------------------------------
+
+    def afk_server(self) -> Any:
+        @tool(
+            SEND_TO_PHONE,
+            _SEND_TO_PHONE_DESCRIPTION,
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "The file to send."},
+                    "caption": {"type": "string", "description": "A short note shown with the file."},
+                },
+                "required": ["path"],
+            },
+        )
+        async def send_to_phone(args: dict) -> dict:
+            return await self.send_to_phone(args)
+
+        return create_sdk_mcp_server(AFK_SERVER, tools=[send_to_phone])
+
+    def _readable_without_asking(self, real_path: str) -> bool:
+        """Inside the project or this session's attachments folder, after following every symlink: the places
+        the session can read anyway."""
+        roots = []
+        if self.cwd:
+            roots.append(os.path.realpath(self.cwd))
+        if self.attachments is not None:
+            with contextlib.suppress(ValueError):
+                roots.append(os.path.realpath(self.attachments.session_dir(self.session_id)))
+        return any(real_path == root or real_path.startswith(root.rstrip(os.sep) + os.sep) for root in roots)
+
+    async def send_to_phone(self, args: dict) -> dict:
+        """Copies a file into the session's `outgoing/` folder and announces it with a stored `file_offer` event;
+        the phone downloads it later by offer id. The copy is what the phone gets, so edits made after this call
+        don't change it."""
+        raw_path, caption = args.get("path"), args.get("caption")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return _tool_error("Give the path of the file to send.")
+        if not isinstance(caption, str) or not caption.strip():
+            caption = None
+        if self.attachments is None:
+            return _tool_error("Sending files to the phone is not available in this session.")
+        expanded = os.path.expanduser(raw_path)
+        if not os.path.isabs(expanded) and self.cwd:
+            expanded = os.path.join(self.cwd, expanded)
+        real_path = os.path.realpath(expanded)
+        try:
+            info = await asyncio.to_thread(os.stat, real_path)
+        except OSError:
+            return _tool_error(f"Not sent: {raw_path} does not exist.")
+        if stat.S_ISDIR(info.st_mode):
+            return _tool_error(f"Not sent: {raw_path} is a folder. Send a file, or make an archive of the folder first.")
+        if not stat.S_ISREG(info.st_mode):
+            return _tool_error(f"Not sent: {raw_path} is not a regular file.")
+        if info.st_size > MAX_FILE_BYTES:
+            return _tool_error(f"Not sent: {raw_path} is over 100 MB, the most the phone can receive.")
+
+        if not self._readable_without_asking(real_path):
+            request_id = f"send-{uuid4().hex}"
+            # The resolved path, so the card shows the file that would actually leave, not a symlink's name.
+            decision, message = await self._ask(request_id, SEND_TO_PHONE, {"path": real_path}, rule_eligible=False)
+            if decision != "allow":
+                said = f" They said: {message}" if message else ""
+                return _tool_error(f"Not sent: the user declined sending {raw_path} to the phone.{said}")
+
+        name = os.path.basename(real_path)
+        try:
+            kept = await asyncio.to_thread(self.attachments.save_outgoing, self.session_id, real_path, name=name)
+        except FileTooLarge:
+            return _tool_error(f"Not sent: {raw_path} is over 100 MB, the most the phone can receive.")
+        except (OSError, ValueError) as exc:
+            logger.warning("send_to_phone could not copy a file (%s)", type(exc).__name__)
+            return _tool_error(f"Not sent: {raw_path} could not be read.")
+        self.emit(
+            "file_offer",
+            offer_id=kept.offer_id,
+            name=kept.name,
+            mime=kept.mime,
+            size=kept.size,
+            sha256=kept.sha256,
+            kind=attachment_kind(kept.mime),
+            caption=caption,
+        )
+        logger.info("send_to_phone offered %s: %d bytes", kept.offer_id, kept.size)
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"Sent {kept.name} ({kept.size} bytes) to the user's phone. It appears in the chat, "
+                    "where they can open or save it.",
+                }
+            ]
+        }
 
     def resolve_permission(self, request_id: str, decision: str, message: str = "") -> None:
         future = self.pending.pop(request_id, None)

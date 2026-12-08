@@ -13,6 +13,7 @@ outside every project, so stray screenshots never show up in a repo. Per file in
     <id>-<name>      a finished file (`<name>` passed through `safe_file_name`)
     <id>.json        what is known about it: name, mime, size, sha256, role, and whether it is complete
                      (incoming) or when it was delivered (outgoing)
+    swept.log        (outgoing only) offer ids whose copies the sweep deleted, so a late fetch hears `expired`
 
 Every id that becomes part of a path, session ids included, must match `[A-Za-z0-9_-]{1,64}`, and every path is
 checked to resolve inside `<root>/<session-id>/`: the phone chooses these ids, and a `../` in one must not reach
@@ -80,7 +81,8 @@ Computer to phone: the same exchange with the roles swapped. The companion offer
 offer's `transfer_id` is the file's offer id, `role` is `file`) to the phone that asked for it, sends the chunks,
 and on the phone's `complete` records the delivery with `AttachmentStore.mark_delivered`. `TransferRouter` sends
 `offer` and `chunk` to the incoming side and `accept`, `reject`, `chunk_ack`, `complete` and `failed` to an
-`OutgoingTransferHandler`.
+`OutgoingTransferHandler` (`OutgoingTransfers`). The phone asks for a download with the `fetch_file` session action
+(companion/actions/attachments.py), naming an offer id from a `file_offer` event; nothing else can be fetched.
 
 Retention
 ---------
@@ -107,7 +109,7 @@ import os
 import re
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Protocol
 
@@ -128,6 +130,8 @@ SWEEP_INTERVAL_SECONDS = 6 * 3600
 MAX_NAME_LENGTH = 120
 ROLES = ("embed", "original", "file")
 DEFAULT_MIME = "application/octet-stream"
+# In `outgoing/`: the offer ids whose copies the sweep deleted, one per line, so a late fetch hears `expired`.
+SWEPT_LEDGER = "swept.log"
 
 INCOMING_KINDS = frozenset({"offer", "chunk"})
 OUTGOING_KINDS = frozenset({"accept", "reject", "chunk_ack", "complete", "failed"})
@@ -505,6 +509,20 @@ class AttachmentStore:
             float(delivered_at) if isinstance(delivered_at, (int, float)) else None,
         )
 
+    def was_swept(self, session_id: Any, offer_id: Any) -> bool:
+        """Whether the sweep deleted the copy for `offer_id`, so a fetch can be answered `expired` rather than
+        `not_offered`. Remembered for 7 days after the sweep."""
+        if not (is_valid_id(session_id) and is_valid_id(offer_id)):
+            return False
+        path = self.outgoing_dir(session_id) / SWEPT_LEDGER
+        try:
+            if path.is_symlink() or not path.is_file():
+                return False
+            with open(path, encoding="utf-8") as f:
+                return any(line.strip() == offer_id for line in f)
+        except OSError:
+            return False
+
     def mark_delivered(self, session_id: Any, offer_id: Any, *, at: Optional[float] = None) -> bool:
         """Records that the phone has the file, which starts its 7 days. False if there is no such copy."""
         if self.lookup_outgoing(session_id, offer_id) is None:
@@ -571,6 +589,7 @@ class AttachmentStore:
     def _sweep_outgoing(self, folder: Path, cutoff: float) -> int:
         removed = 0
         kept: set[str] = set()
+        swept: list[str] = []
         for meta_path in list(folder.glob("*.json")):
             offer_id = meta_path.stem
             meta = _read_json(meta_path)
@@ -584,8 +603,19 @@ class AttachmentStore:
                     if path.exists():
                         _unlink(path)
                         removed += 1
+                swept.append(offer_id)
                 continue
             kept.update({meta_path.name, file_path.name})
+        if swept:
+            ledger = folder / SWEPT_LEDGER
+            try:
+                if not ledger.is_symlink():
+                    with open(ledger, "a", encoding="utf-8") as f:
+                        f.write("".join(f"{offer_id}\n" for offer_id in swept))
+                    # Just written, so it waits out its own 7 days under the age rule below from now on.
+                    kept.add(SWEPT_LEDGER)
+            except OSError:
+                logger.warning("could not record swept outgoing attachments")
         for entry in list(folder.iterdir()):
             if entry.name in kept or (entry.is_dir() and not entry.is_symlink()):
                 continue
@@ -845,8 +875,184 @@ class OutgoingTransferHandler(Protocol):
 
     def on_transfer_error(self, transfer_id: Optional[str], detail: Any) -> None: ...
 
+    def forget_open(self) -> None: ...
+
 
 SendTransfer = Callable[[str, dict], Awaitable[None]]
+
+MAX_UNACKED_CHUNKS = 4
+_PHONE_REASONS = frozenset(
+    {"invalid_id", "malformed", "too_large", "transfer_busy", "unknown_session", "not_offered", "storage_error",
+     "hash_mismatch"}
+)
+
+
+@dataclass
+class _InFlight:
+    start: int
+    end: int
+    # Sent before a rewind, from a place the phone no longer expects: its answer is awaited but ignored.
+    stale: bool = False
+
+
+@dataclass
+class _Sending:
+    file: OutgoingFile
+    device_id: str
+    last_seen: float
+    accepted: bool = False
+    next_offset: int = 0
+    in_flight: "list[_InFlight]" = field(default_factory=list)
+
+
+class OutgoingTransfers:
+    """The sending end of computer-to-phone transfers.
+
+    `start` offers a kept copy from `outgoing/` to the phone that asked for it. The phone's answers then come
+    through `TransferRouter`, one at a time per transfer, and `handle` returns the chunks to send next.
+
+    Everything here is per connection and forgotten when it ends: the phone fetches again and its `accept`
+    says where to resume, so no state of ours has to survive a reconnect or a restart.
+
+    The phone answers every chunk with exactly one `chunk_ack`, in order, so each answer belongs to the oldest
+    chunk still in flight. An answer that doesn't match where that chunk ended means the phone holds less than
+    expected: sending rewinds to the offset it reports, and the answers to chunks already sent past that point
+    are consumed without rewinding again."""
+
+    def __init__(self, store: AttachmentStore, *, clock: Callable[[], float] = time.monotonic):
+        self.store = store
+        self._clock = clock
+        self._sending: dict[tuple[str, str], _Sending] = {}
+
+    def forget_open(self) -> None:
+        self._sending.clear()
+
+    def _expire_idle(self) -> None:
+        horizon = self._clock() - OPEN_TRANSFER_IDLE_SECONDS
+        for key in [key for key, state in self._sending.items() if state.last_seen < horizon]:
+            del self._sending[key]
+
+    async def start(self, file: OutgoingFile, device_id: str, send: SendTransfer) -> None:
+        """Offers `file` to `device_id`. A second fetch of the same file by the same phone starts over from
+        that phone's answer."""
+        self._expire_idle()
+        key = (file.offer_id, device_id)
+        state = _Sending(file, device_id, self._clock())
+        self._sending[key] = state
+        offer = {
+            "kind": "offer",
+            "transfer_id": file.offer_id,
+            "session_id": file.session_id,
+            "name": file.name,
+            "mime": file.mime,
+            "size": file.size,
+            "sha256": file.sha256,
+            "role": "file",
+        }
+        logger.info("transfer %s offered to the phone: %d bytes", file.offer_id, file.size)
+        try:
+            await send(device_id, offer)
+        except Exception as exc:
+            logger.warning("transfer %s: could not send the offer (%s)", file.offer_id, type(exc).__name__)
+            if self._sending.get(key) is state:
+                del self._sending[key]
+
+    def on_transfer_error(self, transfer_id: Optional[str], detail: Any) -> None:
+        # The relay names the transfer but not the phone, so every download of it stops; a phone that is still
+        # there fetches again.
+        for key in [key for key in self._sending if key[0] == transfer_id]:
+            del self._sending[key]
+
+    async def handle(self, from_device_id: str, transfer: dict) -> list[dict]:
+        kind, transfer_id = transfer.get("kind"), transfer.get("transfer_id")
+        if not is_valid_id(transfer_id):
+            return []
+        key = (transfer_id, from_device_id)
+        state = self._sending.get(key)
+        if state is None:
+            # Not ours, from another phone, or from before a reconnect.
+            logger.debug("transfer %s: %s with no download in progress", transfer_id, _log_kind(kind))
+            return []
+        state.last_seen = self._clock()
+        size = state.file.size
+        if kind == "accept":
+            have = transfer.get("have_bytes")
+            if not _is_int(have) or have < 0 or have > size:
+                have = 0
+            state.accepted = True
+            state.next_offset = have
+            state.in_flight.clear()
+            logger.info("transfer %s accepted by the phone, resuming at %d", transfer_id, have)
+            return await self._fill(key, state)
+        if kind == "chunk_ack":
+            offset = transfer.get("offset")
+            if not state.accepted or not _is_int(offset) or offset < 0 or offset > size:
+                return []
+            self._on_ack(state, offset)
+            return await self._fill(key, state)
+        if kind == "complete":
+            del self._sending[key]
+            delivered = await asyncio.to_thread(self.store.mark_delivered, state.file.session_id, transfer_id)
+            logger.info("transfer %s delivered: %d bytes%s", transfer_id, size, "" if delivered else " (copy gone)")
+            return []
+        if kind in ("failed", "reject"):
+            del self._sending[key]
+            reason = transfer.get("reason")
+            logger.info(
+                "transfer %s stopped: phone answered %s (%s)",
+                transfer_id,
+                kind,
+                reason if reason in _PHONE_REASONS else "<other>",
+            )
+            return []
+        return []
+
+    @staticmethod
+    def _on_ack(state: _Sending, offset: int) -> None:
+        for index, chunk in enumerate(state.in_flight):
+            if not chunk.stale and chunk.end == offset:
+                del state.in_flight[: index + 1]
+                return
+        if state.in_flight:
+            answered = state.in_flight.pop(0)
+            if answered.stale:
+                return
+            for chunk in state.in_flight:
+                chunk.stale = True
+            logger.info("transfer %s: phone holds %d, resending from there", state.file.offer_id, offset)
+            state.next_offset = offset
+        elif offset < state.next_offset:
+            state.next_offset = offset
+
+    async def _fill(self, key: tuple[str, str], state: _Sending) -> list[dict]:
+        replies: list[dict] = []
+        size = state.file.size
+        while len(state.in_flight) < MAX_UNACKED_CHUNKS and state.next_offset < size:
+            start = state.next_offset
+            length = min(CHUNK_BYTES, size - start)
+            try:
+                raw = await asyncio.to_thread(_read_at, state.file.path, start, length)
+            except OSError as exc:
+                logger.warning("transfer %s: could not read the kept copy (%s)", key[0], type(exc).__name__)
+                raw = b""
+            if len(raw) != length:
+                # The copy was swept or cut short underneath us; the phone's next fetch hears `expired`.
+                self._sending.pop(key, None)
+                return replies
+            if self._sending.get(key) is not state:
+                return []  # a newer fetch replaced this one while the read ran
+            state.in_flight.append(_InFlight(start, start + length))
+            state.next_offset = start + length
+            replies.append(
+                {"kind": "chunk", "transfer_id": key[0], "offset": start, "data": base64.b64encode(raw).decode("ascii")}
+            )
+        return replies
+
+
+def _read_at(path: Path, offset: int, length: int) -> bytes:
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return f.read(length)
 
 
 class TransferRouter:

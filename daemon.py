@@ -58,6 +58,7 @@ from uuid import uuid4
 import websockets
 
 from . import attachments, history, projects, session_registry
+from .actions import attachments as attachment_actions
 from .actions import files_git, merge_handlers
 from .actions import projects as project_actions
 from .actions import sessions as session_actions
@@ -230,15 +231,18 @@ class CompanionDaemon:
         self.incoming_transfers = attachments.IncomingTransfers(
             self.attachments, session_known=self._session_accepts_attachments
         )
-        # The sending side of computer-to-phone transfers; while None, the phone's answers to an offer this
-        # computer never makes are dropped.
-        self.outgoing_transfers: Optional[attachments.OutgoingTransferHandler] = None
+        # The sending side of computer-to-phone transfers, started by the phone's `fetch_file`.
+        self.outgoing_transfers: Optional[attachments.OutgoingTransferHandler] = attachments.OutgoingTransfers(
+            self.attachments
+        )
         self._sweep_task: Optional[asyncio.Task] = None
         self.sdk_adapter = sdk_adapter or SDKAdapter(permission_rules_path=self.permission_rules_path)
         # An injected adapter (tests, the e2e stack) gets this daemon's folder too, unless it brought its own or
         # is a stand-in without the setting.
         if hasattr(self.sdk_adapter, "session_attachments_dir") and self.sdk_adapter.session_attachments_dir is None:
             self.sdk_adapter.session_attachments_dir = self.attachments.ensure_session_dirs
+        if hasattr(self.sdk_adapter, "attachments") and self.sdk_adapter.attachments is None:
+            self.sdk_adapter.attachments = self.attachments
         self.observe_adapter = observe_adapter or ObserveAdapter(
             required_entrypoints=frozenset(config.observe_entrypoints),
             auto_approve=config.observe_auto_approve,
@@ -579,8 +583,11 @@ class CompanionDaemon:
                     router.on_transfer_error(message.get("transfer_id"), message.get("detail"))
         finally:
             await router.close()
-            # The phone offers again after a reconnect; its offer finds the bytes already on disk.
+            # The phone offers again after a reconnect; its offer finds the bytes already on disk. Downloads
+            # likewise: the phone fetches again and its `accept` says where to resume.
             self.incoming_transfers.forget_open()
+            if self.outgoing_transfers is not None:
+                self.outgoing_transfers.forget_open()
 
     async def _send_transfer(self, ws: "websockets.WebSocketClientProtocol", device_id: str, transfer: dict) -> None:
         await ws.send(
@@ -634,7 +641,9 @@ class CompanionDaemon:
         return bound
 
     def _build_session_handlers(self) -> dict[str, Callable[[Any, str, dict], Awaitable[None]]]:
-        handlers = merge_handlers(session_actions.SESSION_ACTIONS, files_git.SESSION_ACTIONS)
+        handlers = merge_handlers(
+            session_actions.SESSION_ACTIONS, files_git.SESSION_ACTIONS, attachment_actions.SESSION_ACTIONS
+        )
         return {kind: functools.partial(handler, self) for kind, handler in handlers.items()}
 
     async def _dispatch_action(self, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
