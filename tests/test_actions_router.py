@@ -13,7 +13,7 @@ from companion.tests.test_daemon import _RecordingWs, _fast_config, _test_observ
 # Every action kind the daemon handles.
 ACTION_KINDS = {
     "list_permission_rules", "remove_permission_rule",
-    "list_projects", "list_active_sessions", "get_observe_settings", "get_auto_approve_settings",
+    "list_projects", "find_folders", "list_active_sessions", "get_observe_settings", "get_auto_approve_settings",
     "get_cli_settings", "get_account_settings", "clear_personal_account_token",
     "clear_personal_codex_account_token", "start_session", "open_session", "list_project_sessions",
     "read_session_history", "set_observe_entrypoints", "set_auto_approve_settings", "set_cli_settings",

@@ -10,7 +10,7 @@ from typing import Optional
 
 import websockets
 
-from .. import history, projects
+from .. import folder_search, history, projects
 from .common import _redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -102,8 +102,29 @@ async def handle_read_session_history(
     await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
 
 
+# A query longer than any folder name is a mistake or a paste; there is nothing to gain from searching for it.
+MAX_FOLDER_QUERY_LENGTH = 200
+
+
+async def handle_find_folders(ctx, ws: "websockets.WebSocketClientProtocol", query, request_id) -> None:
+    """The new-session sheet's "Another folder" search: folders whose name matches what was typed, so the phone needn't
+    know a full path. The request id comes back so the phone can drop an answer to an older query."""
+    query = query if isinstance(query, str) else ""
+    result = await asyncio.to_thread(folder_search.find_folders, query[:MAX_FOLDER_QUERY_LENGTH])
+    event = {
+        "session_id": "_folders",
+        "event_id": 0,
+        "transient": True,
+        "type": "folder_search",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "data": {"query": query, "request_id": request_id if isinstance(request_id, str) else None, **result},
+    }
+    await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
+
+
 ACTIONS = {
     "list_projects": lambda ctx, ws, a: handle_list_projects(ctx, ws),
+    "find_folders": lambda ctx, ws, a: handle_find_folders(ctx, ws, a.get("query"), a.get("request_id")),
     "list_active_sessions": lambda ctx, ws, a: handle_list_active_sessions(ctx, ws),
     "list_project_sessions": lambda ctx, ws, a: handle_list_project_sessions(ctx, ws, a.get("cwd")),
     "read_session_history": lambda ctx, ws, a: handle_read_session_history(ctx, ws, a.get("session_id")),

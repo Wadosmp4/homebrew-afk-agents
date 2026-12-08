@@ -147,7 +147,7 @@ On Linux this is usually simpler than Homebrew: it needs only Python 3.10 or new
 
 ```bash
 python3 -m venv ~/.afk-claude
-~/.afk-claude/bin/pip install "git+https://github.com/Wadosmp4/homebrew-afk-claude.git@v0.5.0"
+~/.afk-claude/bin/pip install "git+https://github.com/Wadosmp4/homebrew-afk-claude.git@v0.6.0"
 ~/.afk-claude/bin/afk-claude-companion setup
 ```
 
@@ -176,7 +176,7 @@ loginctl enable-linger "$USER"      # keeps it running when you are logged out
 systemctl --user status afk-claude-companion
 ```
 
-To update later: `~/.afk-claude/bin/afk-claude-companion update` (version 0.3.1 and newer; it restarts the service for you). On 0.3.0, once by hand: `~/.afk-claude/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-claude.git@<new version>"`, then `systemctl --user restart afk-claude-companion`. To use Codex as well, add the extra: `pip install "remote-claude-companion[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-claude.git@v0.5.0"`.
+To update later: `~/.afk-claude/bin/afk-claude-companion update` (version 0.3.1 and newer; it restarts the service for you). On 0.3.0, once by hand: `~/.afk-claude/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-claude.git@<new version>"`, then `systemctl --user restart afk-claude-companion`. To use Codex as well, add the extra: `pip install "remote-claude-companion[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-claude.git@v0.6.0"`.
 
 ## Other ways to run it
 

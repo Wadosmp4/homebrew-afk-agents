@@ -126,7 +126,7 @@ COMPANION_VERSION = _companion_version()
 
 # What this companion supports beyond the base protocol, told to the relay in every hello and passed on to phones
 # in `companion_status`, so a phone shows a feature only for computers that have it.
-COMPANION_CAPABILITIES = ("permission_rules", "attachments")
+COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders")
 
 # Close codes meaning "the relay is restarting": 1012 now, 1001 from a relay that predates it.
 RESTART_CLOSE_CODES = frozenset({1001, 1012})
