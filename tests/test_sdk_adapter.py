@@ -1672,3 +1672,141 @@ async def test_a_new_message_drops_a_held_waiting_for_input(adapter):
     client.push(_task_done("t1"))
     assert await _types_until_quiet(events, 1) == ["task_update"]
     await _assert_nothing_more(adapter)
+
+
+# --- messages with attachments ------------------------------------------------------------------------------
+
+import base64 as _base64  # noqa: E402
+
+from companion.attachments import ATTACHMENT_NOTE_HEADER, AttachmentStore, IncomingFile  # noqa: E402
+
+
+def _incoming(store: AttachmentStore, transfer_id, name, mime, role, data=b"bytes"):
+    path = store.ensure_session_dirs("s1") / "incoming" / f"{transfer_id}-{name}"
+    path.write_bytes(data)
+    return IncomingFile(transfer_id, "s1", path, name, mime, len(data), role, "0" * 64)
+
+
+async def _queued_prompt(client):
+    return await asyncio.wait_for(client.connected_prompt.__anext__(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_a_picture_and_its_original_reach_claude_as_text_image_and_path_note(adapter, tmp_path):
+    store = AttachmentStore(tmp_path / "attachments")
+    embed = _incoming(store, "t1", "shot.jpg", "image/jpeg", "embed", b"\xff\xd8jpeg")
+    original = _incoming(store, "t2", "shot.heic", "image/heic", "original", b"heic-bytes")
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+
+    await adapter.send_message("s1", "what is this?", attachments=(embed, original))
+
+    queued = await _queued_prompt(client)
+    content = queued["message"]["content"]
+    assert content[0] == {"type": "text", "text": "what is this?"}
+    assert content[1] == {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/jpeg", "data": _base64.b64encode(b"\xff\xd8jpeg").decode()},
+    }
+    assert len(content) == 3
+    note = content[2]
+    assert note["type"] == "text"
+    assert note["text"].startswith(ATTACHMENT_NOTE_HEADER)
+    assert str(embed.path) in note["text"] and str(original.path) in note["text"]
+    assert "shot.jpg" in note["text"] and "shot.heic" in note["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_pdf_reaches_claude_as_a_path_note_without_an_image_block(adapter, tmp_path):
+    store = AttachmentStore(tmp_path / "attachments")
+    pdf = _incoming(store, "t3", "report.pdf", "application/pdf", "file", b"%PDF-1.7")
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+
+    await adapter.send_message("s1", "summarise", attachments=(pdf,))
+
+    content = (await _queued_prompt(client))["message"]["content"]
+    assert [block["type"] for block in content] == ["text", "text"]
+    assert content[0]["text"] == "summarise"
+    assert f": {pdf.path}" in content[1]["text"]
+    assert str(pdf.path).startswith(str(store.session_dir("s1")))
+
+
+@pytest.mark.asyncio
+async def test_an_empty_caption_sends_no_caption_block(adapter, tmp_path):
+    store = AttachmentStore(tmp_path / "attachments")
+    embed = _incoming(store, "t1", "shot.png", "image/png", "embed", b"png")
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+
+    await adapter.send_message("s1", "", attachments=(embed,))
+
+    content = (await _queued_prompt(client))["message"]["content"]
+    assert [block["type"] for block in content] == ["image", "text"]
+
+
+@pytest.mark.asyncio
+async def test_text_only_send_message_queues_plain_string_content(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    await adapter.send_message("s1", "hello claude")
+
+    user_event = await asyncio.wait_for(events.__anext__(), timeout=1)
+    assert user_event.data == {"text": "hello claude"}
+    assert await _queued_prompt(client) == {
+        "type": "user",
+        "session_id": "",
+        "message": {"role": "user", "content": "hello claude"},
+        "parent_tool_use_id": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_user_message_event_carries_attachment_metadata_and_no_bytes_or_paths(adapter, tmp_path):
+    store = AttachmentStore(tmp_path / "attachments")
+    embed = _incoming(store, "t1", "shot.jpg", "image/jpeg", "embed", b"\xff\xd8jpeg")
+    pdf = _incoming(store, "t3", "report.pdf", "application/pdf", "file", b"%PDF-1.7")
+    await adapter.connect("s1")
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    await adapter.send_message("s1", "look", attachments=(embed, pdf))
+
+    user_event = await asyncio.wait_for(events.__anext__(), timeout=1)
+    assert user_event.type == "user_message"
+    assert user_event.data == {
+        "text": "look",
+        "attachments": [
+            {"id": "t1", "name": "shot.jpg", "mime": "image/jpeg", "size": 6, "kind": "image", "role": "embed"},
+            {"id": "t3", "name": "report.pdf", "mime": "application/pdf", "size": 8, "kind": "file", "role": "file"},
+        ],
+    }
+    serialized = repr(user_event.data)
+    assert _base64.b64encode(b"\xff\xd8jpeg").decode() not in serialized
+    assert str(tmp_path) not in serialized
+
+
+@pytest.mark.asyncio
+async def test_connect_creates_the_attachment_folders_and_adds_them_to_add_dirs(tmp_path):
+    store = AttachmentStore(tmp_path / "attachments")
+    clients = []
+
+    def factory(options):
+        clients.append(FakeSDKClient(options))
+        return clients[-1]
+
+    adapter = SDKAdapter(client_factory=factory, session_attachments_dir=store.ensure_session_dirs)
+    try:
+        await adapter.connect("s1")
+        await adapter.disconnect("s1")
+        await adapter.connect("s1", resume="s1")
+    finally:
+        for session_id in list(adapter.discover_sessions()):
+            await adapter.disconnect(session_id)
+
+    session_dir = store.session_dir("s1")
+    assert (session_dir / "incoming").is_dir() and (session_dir / "outgoing").is_dir()
+    assert [list(c.options.add_dirs) for c in clients] == [[session_dir], [session_dir]]

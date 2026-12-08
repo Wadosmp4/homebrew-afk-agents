@@ -193,6 +193,39 @@ async def on_respond_to_permission(ctx, adapter, session_id: str, action: dict[s
     )
 
 
+async def on_send_message(ctx, adapter, session_id: str, action: dict[str, Any]) -> None:
+    """Sends the user's text, with the files the phone uploaded for it beforehand. The message reaches the agent
+    only once every listed file has arrived complete for this session; otherwise the phone gets an
+    `action_rejected` naming the ids it must upload again, and the agent sees nothing."""
+    text = action.get("text", "")
+    ids = action.get("attachments")
+    if not ids:
+        # Text-only messages keep the two-argument call, so an adapter without attachment support still works.
+        await adapter.send_message(session_id, text)
+        return
+    resolved = []
+    missing: list[Any] = []
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        missing = list(ids) if isinstance(ids, list) else []
+    else:
+        for transfer_id in dict.fromkeys(ids):
+            found = await asyncio.to_thread(ctx.attachments.lookup_incoming, session_id, transfer_id)
+            if found is None:
+                missing.append(transfer_id)
+            else:
+                resolved.append(found)
+    if missing or not resolved:
+        adapter.emit_custom(
+            session_id,
+            "action_rejected",
+            reason="attachments_missing",
+            attachment_ids=missing,
+            client_action_id=action.get("client_action_id"),
+        )
+        return
+    await adapter.send_message(session_id, text, attachments=tuple(resolved))
+
+
 ACTIONS = {
     "start_session": on_start_session,
     "open_session": on_open_session,
@@ -200,7 +233,7 @@ ACTIONS = {
 }
 
 SESSION_ACTIONS = {
-    "send_message": lambda ctx, adapter, sid, a: adapter.send_message(sid, a.get("text", "")),
+    "send_message": on_send_message,
     "interrupt": lambda ctx, adapter, sid, a: adapter.interrupt(sid),
     "compact": lambda ctx, adapter, sid, a: adapter.compact(sid),
     "end_session": on_end_session,

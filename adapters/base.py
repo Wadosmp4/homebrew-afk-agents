@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional, Protocol, runtime_checkable
 
@@ -110,7 +110,8 @@ async def cancel_and_wait(task: Optional[Any]) -> None:
 class AdapterProtocol(Protocol):
     def discover_sessions(self) -> list[str]: ...
 
-    async def send_message(self, session_id: str, text: str) -> Any: ...
+    # `attachments` holds resolved `companion.attachments.IncomingFile` records, in the order the phone sent them.
+    async def send_message(self, session_id: str, text: str, attachments: Sequence[Any] = ()) -> Any: ...
 
     async def interrupt(self, session_id: str) -> Any: ...
 

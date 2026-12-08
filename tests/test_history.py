@@ -341,3 +341,106 @@ def test_read_session_history_returns_none_if_the_transcript_becomes_unreadable(
     monkeypatch.setattr("builtins.open", _flaky_open)
 
     assert read_session_history("session-1", str(projects_dir)) is None
+
+
+def _attachment_entry(tmp_path):
+    """A user transcript line as the SDK adapter sends a message with a picture, its original and a PDF."""
+    from companion.attachments import AttachmentStore, IncomingFile, format_attachment_note
+
+    incoming = AttachmentStore(tmp_path / "attachments").ensure_session_dirs("session-1") / "incoming"
+    files = []
+    for transfer_id, name, mime, role, data in [
+        ("ab-12", "shot (1).jpg", "image/jpeg", "embed", b"jpeg"),
+        ("cd34", "shot (1).heic", "image/heic", "original", b"heic-bytes"),
+        ("ef56", "report.pdf", "application/pdf", "file", b"%PDF"),
+    ]:
+        path = incoming / f"{transfer_id}-{name}"
+        path.write_bytes(data)
+        files.append(IncomingFile(transfer_id, "session-1", path, name, mime, len(data), role, "0" * 64))
+    files[2].path.unlink()  # swept since: still listed, with no size
+    return {
+        "type": "user",
+        "cwd": "/Users/x/app",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "anBlZw=="}},
+                {"type": "text", "text": format_attachment_note(files)},
+            ],
+        },
+    }
+
+
+def test_a_message_with_attachments_is_one_user_message_with_its_album(tmp_path):
+    projects_dir = tmp_path / "claude-projects"
+    _write_transcript(projects_dir / "-a" / "session-1.jsonl", [_attachment_entry(tmp_path)])
+
+    events = read_session_history("session-1", str(projects_dir))
+
+    assert events == [
+        {
+            "type": "user_message",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "data": {
+                "text": "what is this?",
+                "attachments": [
+                    {"id": "ab-12", "name": "shot (1).jpg", "mime": "image/jpeg", "size": 4, "kind": "image", "role": "embed"},
+                    {"id": "cd34", "name": "shot (1).heic", "mime": "image/heic", "size": 10, "kind": "image", "role": "original"},
+                    {"id": "ef56", "name": "report.pdf", "mime": "application/pdf", "size": None, "kind": "file", "role": "file"},
+                ],
+            },
+        }
+    ]
+    assert "anBlZw==" not in json.dumps(events)
+
+
+def test_a_caption_alone_still_previews_and_a_note_never_does(tmp_path):
+    projects_dir = tmp_path / "claude-projects"
+    entry = _attachment_entry(tmp_path)
+    no_caption = json.loads(json.dumps(entry))
+    no_caption["message"]["content"] = no_caption["message"]["content"][1:]
+    _write_transcript(projects_dir / "-a" / "session-1.jsonl", [entry])
+    _write_transcript(projects_dir / "-b" / "session-2.jsonl", [no_caption])
+
+    previews = {s.session_id: s.preview for s in list_project_sessions("/Users/x/app", str(projects_dir))}
+    events = read_session_history("session-2", str(projects_dir))
+
+    assert previews == {"session-1": "what is this?", "session-2": None}
+    assert [e["type"] for e in events] == ["user_message"]
+    assert events[0]["data"]["text"] == ""
+    assert len(events[0]["data"]["attachments"]) == 3
+
+
+def test_a_pasted_image_without_a_note_is_one_user_message_with_an_image(tmp_path):
+    projects_dir = tmp_path / "claude-projects"
+    _write_transcript(
+        projects_dir / "-a" / "session-1.jsonl",
+        [
+            {
+                "type": "user",
+                "timestamp": "t",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "cG5n"}},
+                        {"type": "text", "text": "see this"},
+                    ],
+                },
+            }
+        ],
+    )
+
+    events = read_session_history("session-1", str(projects_dir))
+
+    assert events == [
+        {
+            "type": "user_message",
+            "timestamp": "t",
+            "data": {
+                "text": "see this",
+                "attachments": [{"id": None, "name": "image", "mime": "image/png", "size": None, "kind": "image", "role": "embed"}],
+            },
+        }
+    ]

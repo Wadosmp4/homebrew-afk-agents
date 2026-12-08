@@ -53,9 +53,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, Callable, Optional
 
+from ..attachments import attachment_metadata, format_attachment_note
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
 from .events import Event, EventSequencer
@@ -327,11 +328,16 @@ class CodexAdapter:
         # docstring for the private-attribute access path this depends on.
         session.notification_task = asyncio.create_task(self._drain_account_notifications(session))
 
-    async def send_message(self, session_id: str, text: str) -> None:
+    async def send_message(self, session_id: str, text: str, attachments: Sequence[Any] = ()) -> None:
         from openai_codex import TextInput
 
         session = self._get(session_id)
-        session.emit("user_message", text=text)
+        if attachments:
+            turn_input: Any = _turn_input(text, attachments)
+            session.emit("user_message", text=text, attachments=[attachment_metadata(f) for f in attachments])
+        else:
+            turn_input = TextInput(text=text)
+            session.emit("user_message", text=text)
         # Code-review fix: a still-running previous turn's background task
         # must not be silently overwritten/orphaned by this turn's own
         # current_turn/stream_task assignment below - cancel it first so
@@ -349,7 +355,7 @@ class CodexAdapter:
         session.turn_starting = True
         try:
             turn_handle = await session.thread.turn(
-                TextInput(text=text), model=session.model, sandbox=session.sandbox
+                turn_input, model=session.model, sandbox=session.sandbox
             )
         except Exception as exc:
             session.turn_starting = False
@@ -880,3 +886,19 @@ class _CodexSession:
             return
         self._ended = True
         self.emit("session_ended", reason=reason)
+
+
+def _turn_input(text: str, attachments: Sequence[Any]) -> list:
+    """The caption, with a path note for files Codex should open itself, followed by one `LocalImageInput` per
+    picture prepared for viewing. Codex's sandbox already lets it read the attachments folder."""
+    from openai_codex import LocalImageInput, TextInput
+
+    pictures = [f for f in attachments if f.role == "embed"]
+    others = [f for f in attachments if f.role != "embed"]
+    caption = text
+    if others:
+        note = format_attachment_note(others)
+        caption = f"{text}\n\n{note}" if text else note
+    items: list = [TextInput(text=caption)] if caption else []
+    items.extend(LocalImageInput(path=str(f.path)) for f in pictures)
+    return items

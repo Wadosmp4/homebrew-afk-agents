@@ -96,6 +96,7 @@ class FakeThread:
     def __init__(self):
         self.turns: list[FakeTurnHandle] = []
         self.turn_kwargs: list[dict] = []
+        self.turn_inputs: list = []
         self.compact_calls = 0
         self.raise_on_turn: Exception | None = None
         self.raise_on_compact: Exception | None = None
@@ -104,6 +105,7 @@ class FakeThread:
         if self.raise_on_turn is not None:
             raise self.raise_on_turn
         self.turn_kwargs.append(kwargs)
+        self.turn_inputs.append(input)
         handle = FakeTurnHandle()
         self.turns.append(handle)
         return handle
@@ -1337,3 +1339,55 @@ async def test_a_turn_error_mid_subagent_produces_a_synthetic_error_tool_result_
 
     error_event = await asyncio.wait_for(events.__anext__(), timeout=1)
     assert error_event.type == "error"
+
+
+# --- messages with attachments ------------------------------------------------------------------------------
+
+
+def _incoming(tmp_path, transfer_id, name, mime, role, data=b"bytes"):
+    from companion.attachments import AttachmentStore, IncomingFile
+
+    folder = AttachmentStore(tmp_path / "attachments").ensure_session_dirs("s1") / "incoming"
+    path = folder / f"{transfer_id}-{name}"
+    path.write_bytes(data)
+    return IncomingFile(transfer_id, "s1", path, name, mime, len(data), role, "0" * 64)
+
+
+@pytest.mark.asyncio
+async def test_send_message_with_a_picture_turns_with_text_and_a_local_image(adapter, tmp_path):
+    from openai_codex import LocalImageInput, TextInput
+
+    picture = _incoming(tmp_path, "t1", "shot.jpg", "image/jpeg", "embed")
+    original = _incoming(tmp_path, "t2", "shot.heic", "image/heic", "original")
+    await adapter.connect("s1", cwd="/repo")
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    await adapter.send_message("s1", "what is this?", attachments=(picture, original))
+
+    user_event = await asyncio.wait_for(events.__anext__(), timeout=1)
+    assert user_event.type == "user_message"
+    assert user_event.data["text"] == "what is this?"
+    assert [a["id"] for a in user_event.data["attachments"]] == ["t1", "t2"]
+    turn_input = adapter._test_clients["latest"].threads[0].turn_inputs[0]
+    assert isinstance(turn_input, list)
+    assert isinstance(turn_input[0], TextInput)
+    assert turn_input[0].text.startswith("what is this?")
+    assert str(original.path) in turn_input[0].text
+    assert str(picture.path) not in turn_input[0].text
+    assert turn_input[1:] == [LocalImageInput(path=str(picture.path))]
+
+
+@pytest.mark.asyncio
+async def test_text_only_send_message_still_turns_with_a_single_text_input(adapter):
+    from openai_codex import TextInput
+
+    await adapter.connect("s1", cwd="/repo")
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    await adapter.send_message("s1", "hello")
+
+    user_event = await asyncio.wait_for(events.__anext__(), timeout=1)
+    assert user_event.data == {"text": "hello"}
+    assert adapter._test_clients["latest"].threads[0].turn_inputs == [TextInput(text="hello")]

@@ -235,6 +235,10 @@ class CompanionDaemon:
         self.outgoing_transfers: Optional[attachments.OutgoingTransferHandler] = None
         self._sweep_task: Optional[asyncio.Task] = None
         self.sdk_adapter = sdk_adapter or SDKAdapter(permission_rules_path=self.permission_rules_path)
+        # An injected adapter (tests, the e2e stack) gets this daemon's folder too, unless it brought its own or
+        # is a stand-in without the setting.
+        if hasattr(self.sdk_adapter, "session_attachments_dir") and self.sdk_adapter.session_attachments_dir is None:
+            self.sdk_adapter.session_attachments_dir = self.attachments.ensure_session_dirs
         self.observe_adapter = observe_adapter or ObserveAdapter(
             required_entrypoints=frozenset(config.observe_entrypoints),
             auto_approve=config.observe_auto_approve,

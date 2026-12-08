@@ -105,7 +105,6 @@ import logging
 import mimetypes
 import os
 import re
-import shutil
 import time
 import uuid
 from dataclasses import dataclass
@@ -266,6 +265,92 @@ def _unlink(path: Path) -> None:
         path.unlink()
     except FileNotFoundError:
         pass
+
+
+# -- messages with attachments --------------------------------------------------------------------------------
+#
+# A message the phone sends with files reaches the agent with a path note: a text block telling it where each file
+# is saved. The transcript keeps that note, and history rebuilds the message's attachments from it, so the note's
+# format is parsed as well as written and both sides live here.
+#
+#     [AFK attachments] The user attached these files; they are saved on this computer:
+#     - photo.jpg (picture, shown above): /…/attachments/<session>/incoming/<id>-photo.jpg
+#     - report.pdf (file): /…/attachments/<session>/incoming/<id>-report.pdf
+#
+# A name never contains "/" (`safe_file_name`), and every path is absolute, so the first ": /" on a line separates
+# the two. The label is the last " (…)" before it.
+
+ATTACHMENT_NOTE_HEADER = "[AFK attachments] The user attached these files; they are saved on this computer:"
+_ROLE_LABELS = {"embed": "picture, shown above", "original": "full-size original", "file": "file"}
+_LABEL_ROLES = {label: role for role, label in _ROLE_LABELS.items()}
+
+
+def attachment_kind(mime: Any) -> str:
+    return "image" if isinstance(mime, str) and mime.startswith("image/") else "file"
+
+
+def attachment_metadata(file: IncomingFile) -> dict:
+    """What the phone is told about an attachment: no bytes and no path on this computer."""
+    return {
+        "id": file.transfer_id,
+        "name": file.name,
+        "mime": file.mime,
+        "size": file.size,
+        "kind": attachment_kind(file.mime),
+        # Lets the phone show a picture once: its `embed` copy in the album and the `original` behind it for saving.
+        "role": file.role,
+    }
+
+
+def format_attachment_note(files: "list[IncomingFile] | tuple[IncomingFile, ...]") -> str:
+    lines = [ATTACHMENT_NOTE_HEADER]
+    for file in files:
+        label = _ROLE_LABELS.get(file.role, _ROLE_LABELS["file"])
+        lines.append(f"- {file.name} ({label}): {os.path.abspath(file.path)}")
+    return "\n".join(lines)
+
+
+def parse_attachment_note(text: Any) -> Optional[list[dict]]:
+    """The attachments a path note lists, as `attachment_metadata` shapes them; None if `text` is not a path note.
+
+    The id comes from the `<id>-<name>` file name, the MIME type from the name's extension, and the size from the
+    file if it is still there (None once swept)."""
+    if not isinstance(text, str):
+        return None
+    lines = text.split("\n")
+    if lines[0].strip() != ATTACHMENT_NOTE_HEADER:
+        return None
+    entries: list[dict] = []
+    for line in lines[1:]:
+        if not line.startswith("- "):
+            continue
+        head, sep, rest = line[2:].partition(": /")
+        if not sep:
+            continue
+        path = "/" + rest
+        name, paren, label = head.rpartition(" (")
+        if paren and label.endswith(")") and label[:-1] in _LABEL_ROLES:
+            role = _LABEL_ROLES[label[:-1]]
+        else:
+            name, role = head, "file"
+        base = os.path.basename(path)
+        transfer_id = base[: -(len(name) + 1)] if base.endswith("-" + name) else None
+        mime = mimetypes.guess_type(name)[0] or DEFAULT_MIME
+        try:
+            size: Optional[int] = os.path.getsize(path)
+        except OSError:
+            size = None
+        entries.append(
+            {
+                "id": transfer_id if is_valid_id(transfer_id) else None,
+                "name": name,
+                "mime": mime,
+                "size": size,
+                "kind": attachment_kind(mime),
+                "role": role,
+            }
+        )
+    return entries
 
 
 class AttachmentStore:

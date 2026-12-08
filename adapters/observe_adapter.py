@@ -40,7 +40,7 @@ import os
 import re
 import stat
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
@@ -271,7 +271,7 @@ class ObserveAdapter:
         session.emit("session_auto_approve", auto_approve=session.auto_approve, llm_judge=session.llm_judge)
         return True
 
-    async def send_message(self, session_id: str, text: str) -> UnsupportedOperation:
+    async def send_message(self, session_id: str, text: str, attachments: Sequence[Any] = ()) -> UnsupportedOperation:
         return UnsupportedOperation(operation="send_message", reason="not supported for observed sessions")
 
     async def interrupt(self, session_id: str) -> UnsupportedOperation:

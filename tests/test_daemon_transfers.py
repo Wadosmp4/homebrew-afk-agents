@@ -72,7 +72,7 @@ def _daemon(tmp_path, **kw) -> CompanionDaemon:
     )
     return CompanionDaemon(
         config,
-        sdk_adapter=_FakeAdapter(),
+        sdk_adapter=kw.pop("sdk_adapter", _FakeAdapter()),
         observe_adapter=_FakeAdapter(),
         codex_adapter=_FakeAdapter(),
         recents_path=str(tmp_path / "recent_projects.json"),
@@ -91,6 +91,14 @@ def test_the_hello_lists_attachments_among_the_capabilities(tmp_path):
 def test_the_attachments_folder_defaults_to_beside_the_config_file(tmp_path):
     assert _daemon(tmp_path).attachments.root == tmp_path / "attachments"
     assert _daemon(tmp_path, attachments_root=str(tmp_path / "elsewhere")).attachments.root == tmp_path / "elsewhere"
+
+
+def test_claude_sessions_get_the_attachments_folder_of_this_daemon(tmp_path):
+    from companion.adapters.sdk_adapter import SDKAdapter
+
+    daemon = _daemon(tmp_path, sdk_adapter=None)
+    assert isinstance(daemon.sdk_adapter, SDKAdapter)
+    assert daemon.sdk_adapter.session_attachments_dir == daemon.attachments.ensure_session_dirs
 
 
 async def test_transfer_messages_are_handled_in_order_and_answered_to_the_sending_phone(tmp_path, monkeypatch):

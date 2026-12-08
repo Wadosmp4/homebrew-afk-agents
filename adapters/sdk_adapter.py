@@ -13,10 +13,12 @@ fields beyond what's captured in each event's `data`.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import logging
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
+from pathlib import Path
 from time import monotonic
 from typing import Any, Optional
 from uuid import uuid4
@@ -41,6 +43,7 @@ from claude_agent_sdk import (
 )
 
 from .. import permission_rules
+from ..attachments import IncomingFile, attachment_metadata, format_attachment_note
 from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
 from .base import cancel_and_wait, drain_session_events
@@ -75,12 +78,17 @@ class SDKAdapter:
         *,
         cwd: Optional[str] = None,
         permission_rules_path: Optional[str] = None,
+        session_attachments_dir: Optional[Callable[[str], Path]] = None,
     ):
         self._client_factory: ClientFactory = client_factory or (lambda options: ClaudeSDKClient(options))
         self._default_cwd = os.path.realpath(cwd) if cwd else None
         # Where "always allow in this project" rules are kept. None turns rule matching off (tests that don't
         # exercise rules never read the user's real file).
         self.permission_rules_path = permission_rules_path
+        # Creates a session's folder for files from the phone and returns it (blocking I/O). The folder goes in
+        # the session's `add_dirs`, so Claude reads those files without a permission prompt. None leaves
+        # `add_dirs` empty.
+        self.session_attachments_dir = session_attachments_dir
         self._sessions: dict[str, "_Session"] = {}
         # Bug fix (user report): one estimator for this whole adapter, not
         # per-session - an account's rate limit is shared across every
@@ -167,8 +175,16 @@ class SDKAdapter:
         # (a legitimate "leave the SDK default alone" sentinel for an
         # Optional[str] field), env=None would raise a TypeError on every
         # single session start, not just when a CLI profile is configured.
+        add_dirs: list[Path] = []
+        if self.session_attachments_dir is not None:
+            try:
+                add_dirs.append(await asyncio.to_thread(self.session_attachments_dir, session_id))
+            except Exception:
+                # The session still starts; only files sent from the phone would then need a permission prompt.
+                logger.warning("could not create the attachments folder for %s", session_id, exc_info=True)
         options = ClaudeAgentOptions(
             cwd=session.cwd,
+            add_dirs=add_dirs,
             model=model,
             permission_mode=permission_mode,
             can_use_tool=session.can_use_tool,
@@ -234,12 +250,20 @@ class SDKAdapter:
         # control request on its own time, and the conversation must not wait on it.
         session.context_task = asyncio.create_task(session._emit_context_usage())
 
-    async def send_message(self, session_id: str, text: str) -> None:
+    async def send_message(self, session_id: str, text: str, attachments: Sequence[IncomingFile] = ()) -> None:
         session = self._get(session_id)
+        content: Any = text
+        if attachments:
+            # Read before anything is emitted, so a file that vanished since it was resolved fails the send
+            # instead of leaving a bubble for a message Claude never got.
+            content = await asyncio.to_thread(_message_content, text, attachments)
         # A new turn starts: whatever "waiting for input" was being held back for the previous one is moot.
         session.deferred_waiting = None
-        session.emit("user_message", text=text)
-        await session.outbound.put(text)
+        if attachments:
+            session.emit("user_message", text=text, attachments=[attachment_metadata(f) for f in attachments])
+        else:
+            session.emit("user_message", text=text)
+        await session.outbound.put(content)
 
     async def interrupt(self, session_id: str) -> None:
         """Cancels the in-flight turn only - the session itself stays open
@@ -471,6 +495,20 @@ class SDKAdapter:
             raise KeyError(f"unknown SDK-owned session: {session_id}") from None
 
 
+def _message_content(text: str, attachments: Sequence[IncomingFile]) -> list[dict]:
+    """The caption, then each `embed` picture as an image block, then a note with every saved file's path so
+    Claude can open the originals and other files itself. Reads the pictures: call from a thread."""
+    blocks: list[dict] = []
+    if text:
+        blocks.append({"type": "text", "text": text})
+    for file in attachments:
+        if file.role == "embed":
+            data = base64.b64encode(Path(file.path).read_bytes()).decode("ascii")
+            blocks.append({"type": "image", "source": {"type": "base64", "media_type": file.mime, "data": data}})
+    blocks.append({"type": "text", "text": format_attachment_note(attachments)})
+    return blocks
+
+
 class _Session:
     """One SDK-owned session's mutable state: the SDK client, the shared
     event sequencer/queue, the outbound message stream driving the
@@ -489,7 +527,8 @@ class _Session:
         self.permission_rules_path = permission_rules_path
         self.sequencer = EventSequencer(session_id)
         self.events: asyncio.Queue[Event] = asyncio.Queue()
-        self.outbound: asyncio.Queue[str] = asyncio.Queue()
+        # A plain string, or a list of content blocks for a message with attachments.
+        self.outbound: asyncio.Queue[Any] = asyncio.Queue()
         self.pending: dict[str, asyncio.Future] = {}
         self.pending_details: dict[str, tuple[str, Any]] = {}
         self.tool_started_at: dict[str, float] = {}
@@ -531,11 +570,11 @@ class _Session:
         line to the CLI subprocess's stdin, so the shape must match the
         SDK's own streaming user-message format exactly."""
         while True:
-            text = await self.outbound.get()
+            content = await self.outbound.get()
             yield {
                 "type": "user",
                 "session_id": "",
-                "message": {"role": "user", "content": text},
+                "message": {"role": "user", "content": content},
                 "parent_tool_use_id": None,
             }
 

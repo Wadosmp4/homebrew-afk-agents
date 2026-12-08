@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .adapters.events import truncate_tool_result_content
+from .attachments import ATTACHMENT_NOTE_HEADER, attachment_kind, parse_attachment_note
 from .projects import DEFAULT_PROJECTS_DIR
 
 _CWD_SCAN_MAX_LINES = 50  # see companion/projects.py's identical constant for why line count, not bytes
@@ -229,8 +230,37 @@ def _first_text(content: Any) -> Optional[str]:
     if isinstance(content, list):
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
+                if _is_attachment_note(block.get("text")):
+                    continue
                 return block.get("text")
     return None
+
+
+def _is_attachment_note(text: Any) -> bool:
+    return isinstance(text, str) and text.startswith(ATTACHMENT_NOTE_HEADER)
+
+
+def _message_with_attachments(content: list, timestamp: str) -> Optional[dict]:
+    """One `user_message` for a user entry carrying pictures or the attachments path note: the caption as its
+    text, and attachments rebuilt from the note, so the phone shows one bubble with its album. None for an entry
+    with neither. Picture data never leaves this function; a picture with no note (one pasted in the terminal)
+    is listed without a name."""
+    blocks = [b for b in content if isinstance(b, dict)]
+    notes = [b.get("text") for b in blocks if b.get("type") == "text" and _is_attachment_note(b.get("text"))]
+    images = [b for b in blocks if b.get("type") == "image"]
+    if not notes and not images:
+        return None
+    texts = [b.get("text") for b in blocks if b.get("type") == "text" and isinstance(b.get("text"), str)]
+    caption = "\n\n".join(t for t in texts if not _is_attachment_note(t))
+    attachments: list[dict] = []
+    for note in notes:
+        attachments.extend(parse_attachment_note(note) or [])
+    if not notes:
+        for image in images:
+            source = image.get("source") if isinstance(image.get("source"), dict) else {}
+            mime = source.get("media_type") if isinstance(source.get("media_type"), str) else "image/*"
+            attachments.append({"id": None, "name": "image", "mime": mime, "size": None, "kind": attachment_kind(mime), "role": "embed"})
+    return {"type": "user_message", "timestamp": timestamp, "data": {"text": caption, "attachments": attachments}}
 
 
 def _events_from_entry(entry: dict, tool_started_at: dict[str, str]) -> list[dict]:
@@ -259,6 +289,10 @@ def _events_from_entry(entry: dict, tool_started_at: dict[str, str]) -> list[dic
         if isinstance(content, str):
             events.append({"type": "user_message", "timestamp": timestamp, "data": {"text": content}})
         elif isinstance(content, list):
+            with_attachments = _message_with_attachments(content, timestamp)
+            if with_attachments is not None:
+                events.append(with_attachments)
+                content = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"]
             for block in content:
                 if block.get("type") == "tool_result":
                     tool_use_id = block.get("tool_use_id")
