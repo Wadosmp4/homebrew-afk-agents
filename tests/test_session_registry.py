@@ -11,6 +11,7 @@ from companion.session_registry import (
     get_session,
     list_known_sessions,
     mark_session_ended,
+    mark_session_has_messages,
     upsert_session,
 )
 
@@ -276,3 +277,39 @@ def test_ensure_table_columns_reraises_a_genuine_non_duplicate_error(tmp_path):
             ensure_table_columns(conn, "t", {"bad col name": "not a real type ("})
     finally:
         conn.close()
+
+
+def test_whether_a_session_has_messages_is_unknown_until_recorded(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    upsert_session("s1", cwd="/tmp/app", model=None, permission_mode=None, path=path)
+
+    assert get_session("s1", path).has_messages is None
+
+
+def test_a_new_session_starts_without_messages_and_keeps_that_across_a_settings_update(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    upsert_session("s1", cwd="/tmp/app", model=None, permission_mode=None, has_messages=False, path=path)
+    upsert_session("s1", cwd="/tmp/app", model="claude-opus-5", permission_mode="plan", path=path)
+
+    assert get_session("s1", path).has_messages is False
+
+
+def test_a_first_message_is_recorded_and_survives_later_updates(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    upsert_session("s1", cwd="/tmp/app", model=None, permission_mode=None, has_messages=False, path=path)
+
+    mark_session_has_messages("s1", path)
+    upsert_session("s1", cwd="/tmp/app", model=None, permission_mode="plan", path=path)
+
+    assert get_session("s1", path).has_messages is True
+    assert [r.has_messages for r in list_known_sessions(path=path)] == [True]
+
+
+def test_recording_a_message_for_an_unknown_session_is_a_no_op(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    upsert_session("s1", cwd="/tmp/app", model=None, permission_mode=None, has_messages=False, path=path)
+
+    mark_session_has_messages("nope", path)
+
+    assert get_session("nope", path) is None
+    assert get_session("s1", path).has_messages is False

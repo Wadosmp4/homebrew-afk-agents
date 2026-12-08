@@ -35,10 +35,9 @@ from typing import Optional
 
 DEFAULT_SESSION_REGISTRY_PATH = os.path.expanduser("~/.config/remote-claude-companion/session_registry.db")
 
-# code-review finding: shared across the INSERT and both SELECT statements
-# below so adding/renaming a column can't drift between them and
-# _row_to_record's positional unpacking.
-_COLUMNS = "session_id, cwd, model, permission_mode, status, created_at, updated_at"
+# Shared by the INSERT and every SELECT so a column can't drift between them and _row_to_record's positional
+# unpacking.
+_COLUMNS = "session_id, cwd, model, permission_mode, status, created_at, updated_at, has_messages"
 
 
 @dataclass
@@ -50,6 +49,10 @@ class SessionRecord:
     status: str  # "active" | "ended"
     created_at: str
     updated_at: str
+    # Whether the user has sent the session anything. None for a row written before this was tracked. The CLI
+    # writes a session's transcript only with its first message, so this is what tells a session that never got
+    # one (safe to start afresh under its id) from one whose transcript the CLI has since cleaned up.
+    has_messages: Optional[bool] = None
 
 
 def ensure_table_columns(conn: sqlite3.Connection, table: str, column_ddl_by_name: dict[str, str]) -> None:
@@ -97,26 +100,15 @@ def _connect(path: str) -> sqlite3.Connection:
         )
         """
     )
-    # Permission-mode-picker plan (U2), KTD4: CREATE TABLE IF NOT EXISTS
-    # above is a no-op against a `sessions` table this companion already
-    # created on some earlier run - real installations have one on disk
-    # under the OLD schema (auto_approve/llm_judge INTEGER NOT NULL
-    # columns, no permission_mode column at all). This ALTER TABLE is the
-    # only piece of this migration that actually reaches such a file; the
-    # CREATE TABLE statement above only ever fires for a genuinely fresh
-    # install with no `sessions` table yet. auto_approve/llm_judge
-    # themselves are deliberately left in place on an upgraded table,
-    # simply unused from here on - SQLite's ALTER TABLE DROP COLUMN
-    # support is version-dependent/fragile, and R7 explicitly does not
-    # require translating an old row's auto_approve/llm_judge into an
-    # equivalent permission_mode: a session resuming under the old system
-    # just loses that setting.
-    ensure_table_columns(conn, "sessions", {"permission_mode": "TEXT"})
+    # CREATE TABLE IF NOT EXISTS does nothing to a table an older companion created, so columns added since are
+    # added here. An old table's auto_approve/llm_judge columns stay, unused: SQLite's DROP COLUMN support varies
+    # by version, and an old row's settings are not translated into a permission_mode.
+    ensure_table_columns(conn, "sessions", {"permission_mode": "TEXT", "has_messages": "INTEGER"})
     return conn
 
 
 def _row_to_record(row: tuple) -> SessionRecord:
-    session_id, cwd, model, permission_mode, status, created_at, updated_at = row
+    session_id, cwd, model, permission_mode, status, created_at, updated_at, has_messages = row
     return SessionRecord(
         session_id=session_id,
         cwd=cwd,
@@ -125,6 +117,7 @@ def _row_to_record(row: tuple) -> SessionRecord:
         status=status,
         created_at=created_at,
         updated_at=updated_at,
+        has_messages=None if has_messages is None else bool(has_messages),
     )
 
 
@@ -134,39 +127,22 @@ def upsert_session(
     cwd: str,
     model: Optional[str],
     permission_mode: Optional[str],
+    has_messages: Optional[bool] = None,
     path: Optional[str] = None,
 ) -> None:
-    """Insert or update this session's row, always setting status='active'
-    - even over a previously-'ended' row (U3's _try_resume_sdk_session is
-    what guards against silently resurrecting an ended session; this
-    function's job is just to record current settings, not enforce that
-    policy). `created_at` is preserved across an update; `updated_at`
-    always bumps to now."""
+    """Insert or update this session's row, always setting status='active', even over an 'ended' row: the daemon's
+    resume path is what refuses to bring an ended session back; this only records settings. `created_at` is kept
+    across an update, `updated_at` bumps to now, and `has_messages` is kept unless given."""
     path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
     now = datetime.now(timezone.utc).isoformat()
-    # code-review finding: `with conn:` only commits/rolls back the
-    # transaction on exit - sqlite3.Connection's context-manager protocol
-    # does not close() the connection. contextlib.closing is what actually
-    # releases it, matching this module's own "short-lived, closed"
-    # documented behavior above.
+    # `with conn:` only commits or rolls back; contextlib.closing is what releases the connection.
     with contextlib.closing(_connect(path)) as conn, conn:
         existing = conn.execute("SELECT created_at FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         created_at = existing[0] if existing is not None else now
-        # A table migrated from the pre-permission_mode schema (KTD4, see
-        # _connect()) still has its old auto_approve/llm_judge columns -
-        # deliberately left in place, not dropped - but they're NOT NULL
-        # with no default, unlike a freshly-created table, which never has
-        # them at all. SQLite enforces NOT NULL while constructing the
-        # candidate row for INSERT ... ON CONFLICT regardless of whether
-        # the conflict resolution ends up redirecting into DO UPDATE - so
-        # omitting them here would fail *every* upsert against a migrated
-        # table, including one that's really just updating an existing
-        # row's permission_mode. A fresh table must NOT reference columns
-        # it was never given, or this would fail the other way around
-        # ("no such column"). Detected per call (not cached) since this is
-        # already a short-lived, per-call connection with no long-lived
-        # state to stash it in - matching this module's own low-frequency
-        # access pattern.
+        # A table migrated from the oldest schema still has auto_approve/llm_judge, NOT NULL with no default.
+        # SQLite checks NOT NULL while building the candidate row even when ON CONFLICT turns it into an update, so
+        # they need values here; a fresh table doesn't have them, so they can't always be named. Checked per call,
+        # as the connection itself is per call.
         table_columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
         legacy_columns = [name for name in ("auto_approve", "llm_judge") if name in table_columns]
         extra_columns = "".join(f", {name}" for name in legacy_columns)
@@ -174,15 +150,16 @@ def upsert_session(
         conn.execute(
             f"""
             INSERT INTO sessions ({_COLUMNS}{extra_columns})
-            VALUES (?, ?, ?, ?, 'active', ?, ?{extra_values})
+            VALUES (?, ?, ?, ?, 'active', ?, ?, ?{extra_values})
             ON CONFLICT(session_id) DO UPDATE SET
                 cwd = excluded.cwd,
                 model = excluded.model,
                 permission_mode = excluded.permission_mode,
                 status = 'active',
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                has_messages = COALESCE(excluded.has_messages, sessions.has_messages)
             """,
-            (session_id, cwd, model, permission_mode, created_at, now),
+            (session_id, cwd, model, permission_mode, created_at, now, None if has_messages is None else int(has_messages)),
         )
 
 
@@ -209,6 +186,13 @@ def mark_session_ended(session_id: str, path: Optional[str] = None) -> None:
             "UPDATE sessions SET status = 'ended', updated_at = ? WHERE session_id = ?",
             (now, session_id),
         )
+
+
+def mark_session_has_messages(session_id: str, path: Optional[str] = None) -> None:
+    """Records that the user has sent this session something. No-op for an unknown session_id."""
+    path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
+    with contextlib.closing(_connect(path)) as conn, conn:
+        conn.execute("UPDATE sessions SET has_messages = 1 WHERE session_id = ?", (session_id,))
 
 
 def list_known_sessions(*, status: Optional[str] = None, path: Optional[str] = None) -> list[SessionRecord]:

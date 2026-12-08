@@ -325,6 +325,8 @@ class CompanionDaemon:
         # collisions) rather than silently forwarding the wrong session's
         # events forever.
         self._forwarding_adapter: dict[str, object] = {}
+        # Claude sessions whose first message the registry already holds, so later messages skip the write.
+        self._recorded_first_message: set[str] = set()
         # _receive_loop dispatches every inbound action as its own
         # asyncio.create_task, unordered - so two actions that each read-
         # modify-write the same on-disk file (session_registry.py's
@@ -743,6 +745,7 @@ class CompanionDaemon:
                         cwd=resolved_cwd,
                         model=model,
                         permission_mode=permission_mode,
+                        has_messages=False,
                         path=self.session_registry_path,
                     )
         return session_id
@@ -993,56 +996,43 @@ class CompanionDaemon:
         return None
 
     async def _try_resume_sdk_session(self, session_id: str) -> Optional[SDKAdapter]:
-        """sdk_adapter's in-memory _sessions is wiped on every companion
-        restart (see SDKAdapter.connect's own docstring) - a session_id the
-        phone still references from before the restart isn't a phone error,
-        it's a real, disk-backed transcript the daemon just doesn't know
-        about anymore. Reconnect via the SDK's own `resume` support (same
-        session_id, no fork - see connect()'s comment) instead of silently
-        dropping whatever action prompted this, so a message sent right
-        after a restart is delivered rather than vanishing.
+        """Reconnects a Claude session the daemon no longer holds, so an action for it after a companion restart is
+        delivered rather than lost: a restart empties sdk_adapter's in-memory sessions, but the phone still knows
+        the id.
 
-        model/permission_mode come from session_registry.py's saved record
-        when there is one (written by start_session) - falling back to the
-        transcript's own cwd plus permission_mode=None (SDK default) only
-        for a session that predates this being tracked at all, or that
-        predates permission_mode existing as a concept (R7/AE3: no mode is
-        retroactively assigned just because an old row still has its
-        now-unused auto_approve/llm_judge columns set). Returns None (falls
-        through to the normal
-        "unknown session_id" warning) if no matching transcript exists, the
-        registry already marks this session 'ended' (R5 - an ended session
-        must not be silently resurrected just because its transcript still
-        exists on disk; the explicit end action needs to stay durable), or
-        the resume attempt itself fails - e.g. a session id that was never
-        real, or one already too old for the CLI to load."""
-        cwd = await asyncio.to_thread(
-            history.find_transcript_cwd, session_id, str(self.observe_adapter.projects_dir)
-        )
-        if cwd is None:
-            return None
+        A session with a transcript is resumed from it, in the transcript's own cwd. A session with none, which the
+        registry says never got a message, is started again under the same id in its saved cwd: the CLI writes a
+        transcript only with the first message, so there is nothing to resume and nothing to lose. A missing
+        transcript for a session that did have messages means the CLI cleaned it up, and starting afresh there
+        would quietly drop the conversation, so that, like an id this machine never knew, gets None.
+
+        Settings come from the registry when it has them, else the SDK defaults. An ended session gets None even
+        with its transcript still on disk: ending must stay final. So does a registry that can't be read, since
+        that check can't then be made, and a connect that fails."""
         try:
             async with self._session_registry_lock:
                 saved = await asyncio.to_thread(
                     session_registry.get_session, session_id, self.session_registry_path
                 )
         except Exception:
-            # code-review finding: a registry I/O failure here must fail
-            # closed (refuse to resume), not fail open by falling through
-            # as if this were simply a never-tracked session - the whole
-            # point of this read is R5's "don't resume something that was
-            # explicitly ended" check, and permitting a resume we couldn't
-            # actually verify defeats that guarantee rather than degrading
-            # gracefully.
             logger.exception("session_registry read failed while resuming %r - refusing to resume", session_id)
             return None
         if saved is not None and saved.status == "ended":
             return None
+        cwd = await asyncio.to_thread(
+            history.find_transcript_cwd, session_id, str(self.observe_adapter.projects_dir)
+        )
+        resume: Optional[str] = session_id
+        if cwd is None:
+            if saved is None or saved.has_messages is not False:
+                return None
+            cwd = saved.cwd
+            resume = None
         try:
             await self.sdk_adapter.connect(
                 session_id,
                 cwd=cwd,
-                resume=session_id,
+                resume=resume,
                 model=saved.model if saved is not None else None,
                 permission_mode=saved.permission_mode if saved is not None else None,
                 # Same as the start_session call site above: cli_path/
@@ -1143,34 +1133,29 @@ class CompanionDaemon:
         try:
             async for event in adapter.subscribe(session_id):
                 await self._send_event(ws, event)
-                # R5: `session_ended` (SDKAdapter.end()'s own docstring:
-                # "interrupt(), disconnect(), and a natural end-of-stream in
-                # read_loop can all reach here") is the one funnel point for
-                # every way an SDK-owned session actually stops - hooking
-                # here durably marks the registry 'ended' whichever path
-                # got here, not just an explicit end_session action.
-                # Code-review fix (stale comment): this used to claim a
-                # crash (read_loop's except-branch) never reaches end() and
-                # so leaves the registry row 'active' - no longer true,
-                # read_loop's own except-branch calls self.end("crashed"),
-                # which reaches this same "session_ended" funnel like every
-                # other end path. Observed sessions have no registry row at
-                # all (KTD4) - that's the one real "not tracked here" case.
+                # Every way a Claude session stops (end, interrupt, disconnect, a crash, the stream ending) emits
+                # session_ended, so this is where the registry learns it, whichever path got there. Observed
+                # sessions have no registry row.
                 if adapter is self.sdk_adapter and event.type == "session_ended":
                     async with self._session_registry_lock:
                         await asyncio.to_thread(
                             session_registry.mark_session_ended, session_id, self.session_registry_path
                         )
-                # Agent Limit Handoff plan, U2 (KTD3): this is the one
-                # point every adapter-emitted event already crosses on its
-                # way to the phone, so it's also the one place to watch for
-                # a REAL "rate_limit" reading (never "rate_limit_estimate" -
-                # a calibrated guess alone must never raise an offer, R2's
-                # own key decision) and derive/escalate/clear this key's
-                # offer from it. `agent_for_adapter` returns None for any
-                # adapter other than sdk_adapter/codex_adapter (ObserveAdapter
-                # never emits "rate_limit" at all - see events.py's own
-                # comment on that event type), so this is unreachable there.
+                # Every message reaches Claude echoed as user_message, whether the phone sent it or a handoff
+                # seeded it, so this is where the registry learns the session has a transcript to resume.
+                if (
+                    adapter is self.sdk_adapter
+                    and event.type == "user_message"
+                    and session_id not in self._recorded_first_message
+                ):
+                    async with self._session_registry_lock:
+                        await asyncio.to_thread(
+                            session_registry.mark_session_has_messages, session_id, self.session_registry_path
+                        )
+                    self._recorded_first_message.add(session_id)
+                # Every adapter event crosses here on its way to the phone, so this is where a real rate_limit
+                # reading raises, escalates or clears an agent-limit offer. Only real readings count, never
+                # rate_limit_estimate: a guess must not raise an offer. Observed sessions never emit rate_limit.
                 if event.type == "rate_limit":
                     agent = self.agent_limits.agent_for_adapter(adapter)
                     if agent is not None:

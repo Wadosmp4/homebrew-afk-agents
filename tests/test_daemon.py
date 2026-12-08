@@ -25,6 +25,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from typing import Optional
 
 import pytest
 import pytest_asyncio
@@ -2219,6 +2220,80 @@ async def test_send_message_for_a_session_id_with_no_matching_transcript_still_w
         event = await phone.next_event()
         assert event["type"] == "session_unavailable"
         assert event["session_id"] == "never-existed"
+    finally:
+        await phone.close()
+
+
+async def _registry_has_messages(daemon: CompanionDaemon, session_id: str) -> Optional[bool]:
+    """The forwarder records a first message just after sending its echo, so the phone can see it first."""
+    for _ in range(100):
+        record = session_registry.get_session(session_id, daemon.session_registry_path)
+        if record is not None and record.has_messages:
+            return True
+        await asyncio.sleep(0.01)
+    record = session_registry.get_session(session_id, daemon.session_registry_path)
+    return None if record is None else record.has_messages
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_never_got_a_message_starts_again_under_its_own_id_after_a_restart(
+    running_daemon, phone_token
+):
+    """The CLI writes a transcript only with the first message, so a session started and left empty has nothing
+    to resume after a companion restart. Its first message still reaches it: the session starts again under the
+    same id, in its saved folder, with its saved settings."""
+    daemon, port, fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action(
+            {"kind": "start_session", "cwd": "/tmp/some-repo", "model": "claude-opus-5", "permission_mode": "plan"}
+        )
+        started = await phone.next_event()
+        session_id = started["session_id"]
+        real_cwd = daemon.sdk_adapter.get_cwd(session_id)
+        assert session_registry.get_session(session_id, daemon.session_registry_path).has_messages is False
+        await _simulate_ungraceful_restart(daemon, session_id)
+
+        await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "first words"})
+
+        restarted = await _next_sdk_session_started(phone, session_id)
+        assert restarted["data"]["model"] == "claude-opus-5"
+        assert restarted["data"]["permission_mode"] == "plan"
+        message_event = await phone.next_event()
+        assert message_event["type"] == "user_message"
+        assert message_event["data"]["text"] == "first words"
+        options = fake_clients[len(fake_clients) - 1].options
+        assert options.resume is None
+        assert options.session_id == session_id
+        assert options.cwd == real_cwd
+        assert await _registry_has_messages(daemon, session_id) is True
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_had_messages_is_not_started_afresh_when_its_transcript_is_gone(
+    running_daemon, phone_token
+):
+    """A session that did get messages but has no transcript any more had it cleaned up by the CLI: starting it
+    afresh would silently drop the conversation the phone still shows, so the phone hears it is unavailable."""
+    daemon, port, fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
+        session_id = (await phone.next_event())["session_id"]
+        await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "hello"})
+        assert (await phone.next_event())["type"] == "user_message"
+        assert await _registry_has_messages(daemon, session_id) is True
+        clients_before = len(fake_clients)
+        await _simulate_ungraceful_restart(daemon, session_id)
+
+        await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "still there?"})
+
+        event = await phone.next_event()
+        assert event["type"] == "session_unavailable"
+        assert event["session_id"] == session_id
+        assert len(fake_clients) == clients_before
     finally:
         await phone.close()
 
