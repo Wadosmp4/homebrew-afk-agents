@@ -14,13 +14,13 @@ later units.
 ### Via Homebrew (recommended for a fresh Mac or Linux machine)
 
 ```bash
-brew tap Wadosmp4/afk-claude
-brew install afk-claude-companion
+brew tap Wadosmp4/afk-agents
+brew install afk-agents
 ```
 
 Works the same way on mainstream glibc-based Linux distributions (Ubuntu,
 Debian, Fedora, and similar) as on Mac - Homebrew resolves the platform
-differences itself. `brew services start afk-claude-companion` leaves it
+differences itself. `brew services start afk-agents` leaves it
 running in the background and auto-starting on login/reboot on both.
 
 ### From a checkout
@@ -29,7 +29,7 @@ running in the background and auto-starting on login/reboot on both.
 python3 -m venv .venv          # from the repo root, shared with relay/
 source .venv/bin/activate
 pip install -r companion/requirements.txt
-pip install .                  # from the repo root - installs the afk-claude-companion CLI
+pip install .                  # from the repo root - installs the afk-agents CLI
 ```
 
 ## Pairing a new machine
@@ -41,7 +41,7 @@ relay URL, database, or token ever typed by hand (`--relay-url` falls
 back to the `AFK_RELAY_URL` environment variable if you've set one):
 
 ```bash
-afk-claude-companion setup
+afk-agents setup
 ```
 
 - Already has a config? Just prints your phone's pairing code.
@@ -49,7 +49,7 @@ afk-claude-companion setup
   generated locally (`python3 -m relay.bootstrap_companion` - see
   `relay/README.md`'s "First-time setup")? Answer "y" when asked, enter
   it, and `setup` claims this companion's first device token, writes
-  `~/.config/remote-claude-companion/config.json` itself, then
+  `~/.config/afk-agents/config.json` itself, then
   immediately prints your phone's pairing code too.
 - No config, and no bootstrap code - just an already-paired phone?
   Answer "n" and `setup` requests a short code, prints it, and waits for
@@ -62,7 +62,7 @@ If you already know a phone is paired and want to skip `setup`'s
 question:
 
 ```bash
-afk-claude-companion pair --relay-url https://your-relay-host
+afk-agents pair --relay-url https://your-relay-host
 ```
 
 This prints a short code and waits. Open the mobile app, go to "Connect a
@@ -76,7 +76,7 @@ request/approve/claim design.
 If you already have a device token some other way (scripting, etc):
 
 ```bash
-afk-claude-companion configure --relay-url wss://your-relay-host/ws/companion --device-token <token>
+afk-agents configure --relay-url wss://your-relay-host/ws/companion --device-token <token>
 ```
 
 which writes the same config file (override the path with
@@ -91,7 +91,7 @@ hand-writing an authenticated `curl` call against `/pairing/register`.
 without re-running `setup`:
 
 ```bash
-afk-claude-companion pairing-code
+afk-agents pairing-code
 ```
 
 Prints a relay address and a 6-digit code - enter both in the mobile
@@ -101,23 +101,23 @@ full walkthrough from a fresh deploy through a paired phone.
 ## Running manually
 
 ```bash
-afk-claude-companion run
+afk-agents run
 # or, from a checkout without installing:
 python3 -m companion.daemon
 ```
 
 ## Running as a background service
 
-**Via Homebrew** (recommended): `brew services start afk-claude-companion` -
+**Via Homebrew** (recommended): `brew services start afk-agents` -
 the formula's `service` block handles `launchd` registration for you.
 
 **Manually**, from a checkout:
 
-1. Copy `companion/launchd/com.remoteclaude.companion.plist` to
+1. Copy `companion/launchd/com.afkagents.companion.plist` to
    `~/Library/LaunchAgents/`.
 2. Replace `PYTHON_BIN` with your venv's `python3` path and `REPO_ROOT` with
    this checkout's absolute path.
-3. `launchctl load ~/Library/LaunchAgents/com.remoteclaude.companion.plist`
+3. `launchctl load ~/Library/LaunchAgents/com.afkagents.companion.plist`
 
 Either way, the daemon should appear connected in the relay's device
 registry within one heartbeat interval.
@@ -134,11 +134,11 @@ API call to a fast model instead:
 
 ```bash
 pip install anthropic   # not a default companion dependency
-sqlite3 ~/.config/remote-claude-companion/session_registry.db "UPDATE config SET digest_use_api = 1"
+sqlite3 ~/.config/afk-agents/session_registry.db "UPDATE config SET digest_use_api = 1"
 ```
 
 and set `ANTHROPIC_API_KEY` wherever the daemon itself runs (`launchd`'s
-plist, or your shell before `afk-claude-companion run`), then restart it.
+plist, or your shell before `afk-agents run`), then restart it.
 
 Both steps are deliberate: having the variable in the environment alone
 never turns this on, so a subscription-only user's behavior and cost never
