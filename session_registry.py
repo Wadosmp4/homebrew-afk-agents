@@ -10,7 +10,7 @@ again, not just be resumable on demand.
 A small local SQLite file, not the relay's Postgres - the companion runs on
 the user's own machine while the relay runs on a separate server (see
 relay/db.py's DATABASE_URL), so companion-side state can't live there
-anyway. Same `~/.config/remote-claude-companion/` directory convention as
+anyway. Same `~/.config/afk-agents/` directory convention as
 config.py/projects.py/session_settings.py. Python's stdlib `sqlite3` avoids
 adding a new dependency; each call opens a short-lived connection and closes
 it, matching the low-frequency access pattern (session start/settings-
@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
-DEFAULT_SESSION_REGISTRY_PATH = os.path.expanduser("~/.config/remote-claude-companion/session_registry.db")
+DEFAULT_SESSION_REGISTRY_PATH = os.path.expanduser("~/.config/afk-agents/session_registry.db")
 
 # Shared by the INSERT and every SELECT so a column can't drift between them and _row_to_record's positional
 # unpacking.

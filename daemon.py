@@ -106,7 +106,7 @@ def _companion_version() -> str:
     anticipated), so a broken lookup still degrades to "rejected as too
     old" rather than crashing every connection attempt."""
     try:
-        return importlib.metadata.version("remote-claude-companion")
+        return importlib.metadata.version("afk-agents")
     except importlib.metadata.PackageNotFoundError:
         pass
     try:
@@ -142,7 +142,7 @@ RESTART_RETRY_JITTER_S = 1.0
 # hook to wire this into (see this unit's plan), so it's a standalone
 # command the operator runs themselves - never something `brew upgrade`
 # itself depends on or blocks on (R5).
-DEFAULT_STATUS_SOCKET_PATH = os.path.expanduser("~/.config/remote-claude-companion/status.sock")
+DEFAULT_STATUS_SOCKET_PATH = os.path.expanduser("~/.config/afk-agents/status.sock")
 
 # code-review finding (P1): the post-restart SDK-resume fast path below
 # (`_adapter_for(session_id, include_observed=False)` before ever trying
@@ -297,7 +297,7 @@ class CompanionDaemon:
         self.session_registry_path = session_registry_path
         # Update Safety plan (U3), R4/R6, KTD10: same injectability reason
         # as the paths above - tests must never bind the real
-        # ~/.config/remote-claude-companion/status.sock, and a machine
+        # ~/.config/afk-agents/status.sock, and a machine
         # running two daemons in parallel (dev + real) needs distinct
         # sockets too. The server itself lives in status_socket.py (code
         # review finding, maintainability) - this daemon only supplies the
@@ -430,7 +430,7 @@ class CompanionDaemon:
                     # cleanly would just have launchd/brew's KeepAlive
                     # respawn the process into the exact retry loop this
                     # exists to eliminate (see this file's module docstring
-                    # and Formula/afk-claude-companion.rb's service block).
+                    # and Formula/afk-agents.rb's service block).
                     # Blocking on _stop_event instead keeps the process
                     # alive - satisfying KeepAlive's "long-running service"
                     # expectation - while genuinely never reconnecting; only
@@ -441,7 +441,7 @@ class CompanionDaemon:
                         logger.error(
                             "relay rejected this companion's connection for being below "
                             "the supported version floor - it will NOT retry until "
-                            "upgraded and restarted (run `afk-claude-companion update`): %s",
+                            "upgraded and restarted (run `afk-agents update`): %s",
                             exc.reason,
                         )
                         await self._stop_event.wait()

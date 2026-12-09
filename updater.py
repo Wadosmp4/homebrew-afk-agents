@@ -1,4 +1,4 @@
-"""`afk-claude-companion update`: take a new companion version from the command line.
+"""`afk-agents update`: take a new companion version from the command line.
 
 Replaces the by-hand sequence (`brew update && brew upgrade ... && brew services restart ...` on a
 Mac, `pip install --upgrade ... && systemctl --user restart ...` on Linux) with one command that
@@ -30,13 +30,13 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
-PACKAGE_NAME = "remote-claude-companion"
-BREW_FORMULA = "afk-claude-companion"
-GITHUB_REPO = "Wadosmp4/homebrew-afk-claude"
+PACKAGE_NAME = "afk-agents"
+BREW_FORMULA = "afk-agents"
+GITHUB_REPO = "Wadosmp4/homebrew-afk-agents"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 PIP_SOURCE = f"git+https://github.com/{GITHUB_REPO}.git"
-SYSTEMD_UNIT = "afk-claude-companion"
-LAUNCHD_LABEL = "com.remoteclaude.companion"
+SYSTEMD_UNIT = "afk-agents"
+LAUNCHD_LABEL = "com.afkagents.companion"
 
 
 class UpdateError(Exception):
@@ -67,7 +67,7 @@ def parse_version(text: str) -> tuple[int, ...]:
 
 def fetch_latest_version(timeout: float = 10.0) -> str:
     request = urllib.request.Request(
-        LATEST_RELEASE_URL, headers={"Accept": "application/vnd.github+json", "User-Agent": "afk-claude-companion"}
+        LATEST_RELEASE_URL, headers={"Accept": "application/vnd.github+json", "User-Agent": "afk-agents"}
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -147,7 +147,7 @@ def run_update(
         return 0
     echo(f"Installed: {have}. Available: {target}." if to is None else f"Installed: {have}. Requested: {target}.")
     if check_only:
-        echo("Run `afk-claude-companion update` to install it.")
+        echo("Run `afk-agents update` to install it.")
         return 0
 
     plan = build_plan(target, install, pinned=to is not None)

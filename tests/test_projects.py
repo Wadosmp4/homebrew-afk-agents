@@ -143,7 +143,7 @@ def test_list_projects_pins_recents_first_then_other_known_projects(tmp_path):
 
     _write_transcript(projects_dir / "-a", "s1", str(project_a))
     _write_transcript(projects_dir / "-b", "s2", str(project_b))
-    record_recent(str(project_b), recents_path)  # "b" started via Remote Claude - should come first
+    record_recent(str(project_b), recents_path)  # "b" started from the app - should come first
 
     result = list_projects(str(projects_dir), recents_path)
 
@@ -153,7 +153,7 @@ def test_list_projects_pins_recents_first_then_other_known_projects(tmp_path):
 
 
 def test_list_projects_includes_a_recent_path_claude_code_has_no_record_of(tmp_path):
-    """A path started via Remote Claude is still surfaced even if it has
+    """A path started from the app is still surfaced even if it has
     since fallen out of (or never had) a ~/.claude/projects transcript -
     unlike discover_projects, the recents list is never existence-checked
     (it's a plain "you were just here" breadcrumb, not a claim Claude Code

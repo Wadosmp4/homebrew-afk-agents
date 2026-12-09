@@ -316,10 +316,19 @@ def test_companion_version_falls_back_to_pyproject_toml_when_package_not_install
     def _raise(name):
         raise importlib.metadata.PackageNotFoundError(name)
 
-    fake_pyproject = 'other = "ignored"\nversion = "1.2.3"\nname = "remote-claude-companion"\n'
+    fake_pyproject = 'other = "ignored"\nversion = "1.2.3"\nname = "afk-agents"\n'
     monkeypatch.setattr(importlib.metadata, "version", _raise)
     monkeypatch.setattr(pathlib.Path, "read_text", lambda self: fake_pyproject)
     assert daemon_module._companion_version() == "1.2.3"
+
+
+def test_companion_version_is_read_from_the_afk_agents_package(monkeypatch):
+    import importlib.metadata
+
+    from companion import daemon as daemon_module
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: {"afk-agents": "0.7.0"}[name])
+    assert daemon_module._companion_version() == "0.7.0"
 
 
 def test_companion_version_falls_back_to_0_0_0_when_neither_source_is_available(monkeypatch):
@@ -353,7 +362,7 @@ def test_companion_version_falls_back_to_0_0_0_when_pyproject_toml_has_no_versio
         raise importlib.metadata.PackageNotFoundError(name)
 
     monkeypatch.setattr(importlib.metadata, "version", _raise)
-    monkeypatch.setattr(pathlib.Path, "read_text", lambda self: 'name = "remote-claude-companion"\n')
+    monkeypatch.setattr(pathlib.Path, "read_text", lambda self: 'name = "afk-agents"\n')
     assert daemon_module._companion_version() == "0.0.0"
 
 
@@ -947,7 +956,7 @@ class _FakePhone:
 
 
 async def _set_token_on_the_computer(daemon, which: str, token: str) -> None:
-    """What `afk-claude-companion token set claude|codex` does at the computer's own terminal - the only way a
+    """What `afk-agents token set claude|codex` does at the computer's own terminal - the only way a
     personal token gets in (one sent from the phone is refused, see the refusal tests below). Done here directly
     on the running daemon's config, then saved, so the settings handlers see it."""
     field = "personal_oauth_token" if which == "claude" else "codex_personal_api_key"

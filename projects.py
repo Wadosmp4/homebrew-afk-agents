@@ -1,6 +1,6 @@
 """Project discovery for the Sessions screen's picker: every project
 Claude Code has ever touched, plus this companion's own record of
-projects recently started via Remote Claude specifically.
+projects recently started from the app specifically.
 
 Discovery reads each `~/.claude/projects/<dir>/` directory's own newest
 transcript for its `cwd` field, rather than decoding the directory's own
@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Optional
 
 DEFAULT_PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
-DEFAULT_RECENTS_PATH = os.path.expanduser("~/.config/remote-claude-companion/recent_projects.json")
+DEFAULT_RECENTS_PATH = os.path.expanduser("~/.config/afk-agents/recent_projects.json")
 MAX_RECENTS = 20
 # A byte-limited read of the file's start can miss cwd entirely: a single
 # early entry (e.g. a large "system" prompt line) can run past any fixed
@@ -97,7 +97,7 @@ def _iso(mtime: float) -> str:
 
 
 def record_recent(path: str, recents_path: Optional[str] = None) -> None:
-    """Bump `path` to the front of the recently-started-via-Remote-Claude
+    """Bump `path` to the front of the recently-started-from-the-app
     list - called every time `start_session` fires (see daemon.py)."""
     recents_path = recents_path if recents_path is not None else DEFAULT_RECENTS_PATH
     recents = _load_recents(recents_path)
@@ -119,7 +119,7 @@ def _load_recents(recents_path: str) -> list[str]:
 
 def list_projects(projects_dir: Optional[str] = None, recents_path: Optional[str] = None) -> list[dict]:
     """The Sessions screen's picker list: paths recently started via
-    Remote Claude pinned to the top (most recent first), then every other
+    the app pinned to the top (most recent first), then every other
     Claude-Code-known project by last-touched time."""
     recents_path = recents_path if recents_path is not None else DEFAULT_RECENTS_PATH
     recents = _load_recents(recents_path)

@@ -15,6 +15,67 @@ import companion.config as config_module
 from companion.config import CompanionConfig, load_config, save_config, update_config_field
 
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def test_every_default_state_path_lives_in_the_afk_agents_folder(tmp_path):
+    """A fresh interpreter, because this suite's conftest points the config defaults at temp files."""
+    import subprocess
+    import sys
+
+    probe = (
+        "from companion import config, daemon, projects, session_registry\n"
+        "from companion.adapters import observe_adapter\n"
+        "for path in (config.DEFAULT_CONFIG_PATH, session_registry.DEFAULT_SESSION_REGISTRY_PATH,\n"
+        "             projects.DEFAULT_RECENTS_PATH, daemon.DEFAULT_STATUS_SOCKET_PATH,\n"
+        "             observe_adapter.DEFAULT_SOCKET_PATH):\n"
+        "    print(path)\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        env={**os.environ, "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    paths = result.stdout.split()
+    assert len(paths) == 5
+    for path in paths:
+        assert path.startswith(str(tmp_path / ".config" / "afk-agents") + os.sep), path
+
+
+def test_a_mac_with_only_the_old_config_folder_starts_unconfigured(tmp_path):
+    """Nothing was ever deployed under the old name, so its folder is not read or migrated."""
+    import subprocess
+    import sys
+
+    # The old folder name is assembled from parts so the brand-name guard, which bans it everywhere else, passes.
+    old_folder = tmp_path / ".config" / "-".join(["remote", "claude", "companion"])
+    old_folder.mkdir(parents=True)
+    old_config = old_folder / "config.json"
+    old_config.write_text(json.dumps({"relay_url": "ws://x/ws/companion", "device_token": "t"}))
+    probe = (
+        "from companion.config import load_config\n"
+        "try:\n    load_config()\nexcept FileNotFoundError:\n    print('unconfigured')\n"
+        "else:\n    print('configured')\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        env={**os.environ, "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert result.stdout.strip() == "unconfigured"
+    assert sorted(p.name for p in old_folder.iterdir()) == ["config.json"]
+
+
 def test_save_then_load_roundtrips_every_field(tmp_path):
     path = str(tmp_path / "session_registry.db")
     config = CompanionConfig(

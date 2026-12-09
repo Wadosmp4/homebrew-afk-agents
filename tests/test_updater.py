@@ -1,4 +1,4 @@
-"""`afk-claude-companion update`: every outside effect (network, subprocess, the daemon's status
+"""`afk-agents update`: every outside effect (network, subprocess, the daemon's status
 socket) is replaced, so these drive the real decision flow."""
 import urllib.error
 
@@ -71,7 +71,7 @@ def test_a_pip_install_upgrades_then_restarts_the_systemd_user_service():
     assert _update(rec) == 0
     upgrade, restart = rec.commands
     assert upgrade[1:4] == ["-m", "pip", "install"] and upgrade[-1].endswith("@v0.3.1")
-    assert restart == ["systemctl", "--user", "restart", "afk-claude-companion"]
+    assert restart == ["systemctl", "--user", "restart", "afk-agents"]
     assert "Updated to 0.3.1" in rec.text
 
 
@@ -80,8 +80,8 @@ def test_homebrew_installs_upgrade_and_restart_through_brew():
     assert _update(rec, install="homebrew") == 0
     assert rec.commands == [
         ["brew", "update"],
-        ["brew", "upgrade", "afk-claude-companion"],
-        ["brew", "services", "restart", "afk-claude-companion"],
+        ["brew", "upgrade", "afk-agents"],
+        ["brew", "services", "restart", "afk-agents"],
     ]
 
 
@@ -150,9 +150,44 @@ def test_a_failed_version_lookup_is_a_plain_message(monkeypatch):
         updater.fetch_latest_version()
 
 
+def test_the_update_check_reads_releases_from_the_renamed_public_repo(monkeypatch):
+    """Read the repo directly rather than through GitHub's redirect from the old name."""
+    requested = []
+
+    class _Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"tag_name": "v0.7.0"}'
+
+    def fake_urlopen(request, timeout):
+        requested.append(request.full_url)
+        return _Response()
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
+    assert updater.fetch_latest_version() == "0.7.0"
+    assert requested == ["https://api.github.com/repos/Wadosmp4/homebrew-afk-agents/releases/latest"]
+
+
+def test_the_installed_version_is_read_from_the_afk_agents_package(monkeypatch):
+    monkeypatch.setattr(updater.importlib.metadata, "version", lambda name: {"afk-agents": "0.7.0"}[name])
+    assert updater.installed_version() == "0.7.0"
+
+
+def test_a_launchd_install_is_restarted_by_its_afk_agents_label(monkeypatch):
+    monkeypatch.setattr(updater, "_have", lambda command: command == "launchctl")
+    assert updater.restart_command("pip", platform="darwin", uid=501) == [
+        "launchctl", "kickstart", "-k", "gui/501/com.afkagents.companion",
+    ]
+
+
 def test_homebrew_is_recognised_by_its_cellar_path():
-    assert updater.detect_install("/opt/homebrew/Cellar/afk-claude-companion/0.3.0/libexec/bin/python", "/x") == "homebrew"
-    assert updater.detect_install("/home/me/.afk-claude/bin/python", "/home/me/.afk-claude") == "pip"
+    assert updater.detect_install("/opt/homebrew/Cellar/afk-agents/0.3.0/libexec/bin/python", "/x") == "homebrew"
+    assert updater.detect_install("/home/me/.afk-agents/bin/python", "/home/me/.afk-agents") == "pip"
 
 
 def test_the_cli_passes_its_flags_through_and_exits_nonzero_when_the_user_must_act(monkeypatch):

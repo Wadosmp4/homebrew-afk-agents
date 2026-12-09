@@ -1,4 +1,4 @@
-"""Command-line entry point for the companion, installed as `afk-claude-companion`
+"""Command-line entry point for the companion, installed as `afk-agents`
 (see the repo-root pyproject.toml's [project.scripts] and the Homebrew formula).
 
 Seven subcommands:
@@ -91,7 +91,7 @@ def _configure(args: argparse.Namespace) -> None:
         CompanionConfig(relay_url=args.relay_url, device_token=args.device_token),
     )
     print(f"Config written to {args.config_path}")
-    print("Run `afk-claude-companion run` to start the daemon.")
+    print("Run `afk-agents run` to start the daemon.")
 
 
 def _run(args: argparse.Namespace) -> None:
@@ -202,7 +202,7 @@ def _request_and_await_companion_approval(
         return False
 
     code = result["code"]
-    print(f"Enter this code in the AFK Claude app to connect this Mac: {code}")
+    print(f"Enter this code in the AFK Agents app to connect this Mac: {code}")
     print(f"(expires at {result['expires_at']})")
     print("Waiting for approval...")
 
@@ -236,9 +236,9 @@ def _pair(args: argparse.Namespace) -> None:
         relay_url, label, args.timeout, args.poll_interval, args.config_path
     )
     if approved is True:
-        print("Run `afk-claude-companion run` to start the daemon.")
+        print("Run `afk-agents run` to start the daemon.")
     elif approved is None:
-        print("Timed out waiting for approval - run `afk-claude-companion pair` again.")
+        print("Timed out waiting for approval - run `afk-agents pair` again.")
 
 
 def _print_phone_pairing_code(relay_url: str, device_token: str, show_relay: bool = False) -> None:
@@ -256,11 +256,11 @@ def _print_phone_pairing_code(relay_url: str, device_token: str, show_relay: boo
         return
 
     if show_relay:
-        print("Enter these in the AFK Claude app's Pair screen:")
+        print("Enter these in the AFK Agents app's Pair screen:")
         print(f"  Relay address: {relay_url}")
         print(f"  Pairing code:  {result['code']}")
     else:
-        print("Enter this code in the AFK Claude app:")
+        print("Enter this code in the AFK Agents app:")
         print(f"  Pairing code:  {result['code']}")
     print(f"(expires at {result['expires_at']})")
 
@@ -275,7 +275,7 @@ def _pairing_code(args: argparse.Namespace) -> None:
         config = load_config(args.config_path)
     except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
         print(f"Could not read config at {args.config_path}: {exc}")
-        print("Run `afk-claude-companion setup` first.")
+        print("Run `afk-agents setup` first.")
         return
 
     relay_url = _derive_http_url(config.relay_url)
@@ -299,7 +299,7 @@ def _token_set(args: argparse.Namespace) -> None:
     try:
         load_config(args.config_path)
     except (OSError, ValueError, TypeError, sqlite3.Error):
-        print(f"No existing config at {args.config_path} - run `afk-claude-companion setup` first.")
+        print(f"No existing config at {args.config_path} - run `afk-agents setup` first.")
         sys.exit(1)
 
     # code-review finding (P1): the load-mutate-save pattern this used to
@@ -312,7 +312,7 @@ def _token_set(args: argparse.Namespace) -> None:
     field = "personal_oauth_token" if args.agent == "claude" else "codex_personal_api_key"
     update_config_field(args.config_path, **{field: token})
     print(f"{label} personal token saved locally.")
-    print("A running companion won't pick this up until it's restarted (`afk-claude-companion run`).")
+    print("A running companion won't pick this up until it's restarted (`afk-agents run`).")
 
 
 def _rules_list(args: argparse.Namespace) -> None:
@@ -333,7 +333,7 @@ def _rules_remove(args: argparse.Namespace) -> None:
 
     rules = permission_rules.list_rules(args.config_path)
     if not 1 <= args.number <= len(rules):
-        print(f"No rule number {args.number}. Run `afk-claude-companion rules list` to see the numbers.")
+        print(f"No rule number {args.number}. Run `afk-agents rules list` to see the numbers.")
         sys.exit(1)
     rule = rules[args.number - 1]
     permission_rules.remove_rule(rule.project, rule.tool, rule.command, args.config_path)
@@ -473,9 +473,9 @@ def _setup(args: argparse.Namespace) -> None:
             relay_url, label, DEFAULT_PAIR_TIMEOUT_SECONDS, DEFAULT_PAIR_POLL_INTERVAL_SECONDS, args.config_path
         )
         if approved is True:
-            print("Run `afk-claude-companion run` to start the daemon.")
+            print("Run `afk-agents run` to start the daemon.")
         elif approved is None:
-            print("Timed out waiting for approval - run `afk-claude-companion setup` again.")
+            print("Timed out waiting for approval - run `afk-agents setup` again.")
         return
 
     try:
@@ -494,7 +494,7 @@ def _setup(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="afk-claude-companion")
+    parser = argparse.ArgumentParser(prog="afk-agents")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     run_parser = subparsers.add_parser("run", help="Start the companion daemon")
@@ -586,7 +586,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pairing_code_parser = subparsers.add_parser(
         "pairing-code",
-        help="Print a relay address + short code to pair a phone with the AFK Claude app",
+        help="Print a relay address + short code to pair a phone with the AFK Agents app",
     )
     pairing_code_parser.add_argument(
         "--config-path",

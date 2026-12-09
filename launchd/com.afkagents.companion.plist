@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.remoteclaude.companion</string>
+    <string>com.afkagents.companion</string>
 
     <!-- Replace both placeholders at install time (see companion/README.md):
          PYTHON_BIN  - the venv's python3 (e.g. /Users/you/repo/.venv/bin/python3)
@@ -23,8 +23,8 @@
     <true/>
 
     <key>StandardOutPath</key>
-    <string>/tmp/remote-claude-companion.log</string>
+    <string>/tmp/afk-agents.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/remote-claude-companion.err.log</string>
+    <string>/tmp/afk-agents.err.log</string>
 </dict>
 </plist>

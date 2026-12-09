@@ -1,7 +1,7 @@
 """Companion configuration: relay URL and device identity.
 
 Contract for U1 (relay): `device_token` is a companion-kind bearer token.
-The normal path to getting one is `afk-claude-companion setup` (cli.py) -
+The normal path to getting one is `afk-agents setup` (cli.py) -
 claiming a one-time bootstrap code a relay operator generated locally
 via `relay/bootstrap_companion.py` (an operator action against the
 database, not an HTTP call - see relay/auth.py's module docstring for
@@ -57,7 +57,7 @@ from .session_registry import DEFAULT_SESSION_REGISTRY_PATH, ensure_table_column
 # DEFAULT_SESSION_REGISTRY_PATH convention) needs the migrated-path
 # derivation to follow the patched value, which a module-load-time-frozen
 # constant would not.
-DEFAULT_CONFIG_PATH = os.path.expanduser("~/.config/remote-claude-companion/config.json")
+DEFAULT_CONFIG_PATH = os.path.expanduser("~/.config/afk-agents/config.json")
 
 # `setup`/`pair` (cli.py) fall back to this when --relay-url isn't passed,
 # mirroring how the mobile app bakes in EXPO_PUBLIC_RELAY_URL at build time

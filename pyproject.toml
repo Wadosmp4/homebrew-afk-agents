@@ -3,8 +3,8 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "remote-claude-companion"
-version = "0.6.0"
+name = "afk-agents"
+version = "0.7.0"
 description = "Mac companion daemon: connects to the relay and drives/observes Claude Code sessions."
 requires-python = ">=3.10"
 dependencies = [
@@ -17,7 +17,7 @@ dependencies = [
 codex = ["openai-codex>=0.147.0,<0.148.0"]
 
 [project.scripts]
-afk-claude-companion = "companion.cli:main"
+afk-agents = "companion.cli:main"
 
 # fix(review): this file's own directory - `companion/` in the monorepo,
 # or the exported public repo's own root once `git subtree split

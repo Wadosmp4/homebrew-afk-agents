@@ -59,7 +59,7 @@ DEFAULT_PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
 # alongside DEFAULT_PROJECTS_DIR above, not replacing it - see the module
 # docstring.
 DEFAULT_CODEX_SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
-DEFAULT_SOCKET_PATH = os.path.expanduser("~/.config/remote-claude-companion/hooks.sock")
+DEFAULT_SOCKET_PATH = os.path.expanduser("~/.config/afk-agents/hooks.sock")
 DEFAULT_WATCH_POLL_INTERVAL = 1.0
 DEFAULT_TAIL_POLL_INTERVAL = 0.5
 # Safeguards for pointing this at the real ~/.claude/projects, which can

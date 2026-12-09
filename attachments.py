@@ -6,7 +6,7 @@ Folder layout
     <root>/<session-id>/incoming/   files the phone sent
     <root>/<session-id>/outgoing/   copies of files the agent sends to the phone
 
-`<root>` is `attachments/` beside the companion's config file (`~/.config/remote-claude-companion/attachments`),
+`<root>` is `attachments/` beside the companion's config file (`~/.config/afk-agents/attachments`),
 outside every project, so stray screenshots never show up in a repo. Per file in either folder:
 
     <id>.part        an incoming file still being received
