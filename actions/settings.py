@@ -72,19 +72,11 @@ async def handle_set_observe_entrypoints(
 
 
 async def handle_get_auto_approve_settings(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
-    """The auto-approve/AI-judgment policy (companion/auto_approve.py,
-    companion/risk_judge.py) applies to *every* session once enabled
-    here - both ones the phone starts (via start_session's own
-    auto_approve/llm_judge flags, which default to this same value -
-    see mobile/screens/SessionListScreen.tsx) and ones discovered from
-    a terminal-started `claude` session (ObserveAdapter's hook path).
-    This is a single global switch, not per-session, since an observed
-    session was never "started" by the phone at all.
-
-    `llm_judge` is whether the judge actually runs: off while the account's
-    plan doesn't allow it. `llm_judge_choice` is the stored switch, kept
-    through a lapse so it applies again on Pro, and `llm_judge_allowed`
-    whether the plan allows the judge."""
+    """The rule-based auto-approve policy (companion/auto_approve.py) for
+    sessions discovered from a terminal-started `claude` session
+    (ObserveAdapter's hook path). A single global switch, not
+    per-session, since an observed session was never "started" by the
+    phone at all; each session copies it when discovered."""
     event = {
         "session_id": "_auto_approve_settings",
         "event_id": 0,
@@ -93,21 +85,17 @@ async def handle_get_auto_approve_settings(ctx, ws: "websockets.WebSocketClientP
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "data": {
             "auto_approve": ctx.observe_adapter.get_auto_approve(),
-            **ctx.observe_adapter.judge_fields(ctx.observe_adapter.get_llm_judge()),
         },
     }
     await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
 
 
 async def handle_set_auto_approve_settings(
-    ctx, ws: "websockets.WebSocketClientProtocol", auto_approve: Optional[bool], llm_judge: Optional[bool]
+    ctx, ws: "websockets.WebSocketClientProtocol", auto_approve: Optional[bool]
 ) -> None:
     if auto_approve is not None:
         ctx.observe_adapter.set_auto_approve(bool(auto_approve))
         ctx.config.observe_auto_approve = bool(auto_approve)
-    if llm_judge is not None:
-        ctx.observe_adapter.set_llm_judge(bool(llm_judge))
-        ctx.config.observe_llm_judge = bool(llm_judge)
     await asyncio.to_thread(save_config, ctx.config_path, ctx.config)
     await handle_get_auto_approve_settings(ctx, ws)  # confirm back with the new state
 
@@ -335,7 +323,7 @@ ACTIONS = {
     "clear_personal_codex_account_token": lambda ctx, ws, a: handle_clear_personal_codex_account_token(ctx, ws),
     "set_observe_entrypoints": lambda ctx, ws, a: handle_set_observe_entrypoints(ctx, ws, a.get("entrypoints")),
     "set_auto_approve_settings": lambda ctx, ws, a: handle_set_auto_approve_settings(
-        ctx, ws, a.get("auto_approve"), a.get("llm_judge")
+        ctx, ws, a.get("auto_approve")
     ),
     "set_cli_settings": lambda ctx, ws, a: handle_set_cli_settings(ctx, ws, a.get("cli_path"), a.get("cli_env")),
     "set_active_account": lambda ctx, ws, a: handle_set_active_account(ctx, ws, a.get("active_account")),

@@ -316,7 +316,7 @@ class AgentLimitCoordinator:
         handoff (`agent == "claude_code"`), mirroring
         CompanionDaemon._handle_session_digest's own argument-gathering
         (read_session_history against observe_adapter.projects_dir, then
-        generate_digest with the same risk_judge_use_api-gated api_client
+        generate_digest with the same digest_use_api-gated api_client
         and effective_cli_env()) - a Codex-originated handoff skips
         straight to diff-only, permanently, not as a failure case, since
         Codex sessions have no persisted on-disk transcript generate_digest
@@ -330,7 +330,7 @@ class AgentLimitCoordinator:
                 history.read_session_history, session_id, str(self.observe_adapter.projects_dir)
             )
             if events:
-                api_client = digest.get_api_client() if self.config.risk_judge_use_api else None
+                api_client = digest.get_api_client() if self.config.digest_use_api else None
                 digest_text = await digest.generate_digest(
                     events, api_client=api_client, env=self._effective_cli_env()
                 )

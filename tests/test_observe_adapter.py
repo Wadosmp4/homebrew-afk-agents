@@ -601,65 +601,7 @@ async def test_auto_approve_off_by_default_still_prompts_for_observed_sessions(a
 
 
 @pytest.mark.asyncio
-async def test_llm_judge_auto_approves_an_observed_session_command_on_a_safe_verdict(tmp_path, monkeypatch):
-    """llm_judge is opt-in and separate from auto_approve, same as the
-    phone-started path - a command the allowlist doesn't cover still gets
-    auto-approved when the (faked) judge answers SAFE."""
-    from claude_agent_sdk import AssistantMessage, TextBlock
-
-    from companion import risk_judge
-
-    async def fake_query(*, prompt, options):
-        yield AssistantMessage(content=[TextBlock(text="SAFE: ordinary command")], model="claude")
-
-    monkeypatch.setattr(risk_judge, "query", fake_query)
-
-    projects_dir = tmp_path / "projects"
-    projects_dir.mkdir()
-    project_dir = projects_dir / "my-repo"
-    project_dir.mkdir()
-    transcript = project_dir / "session-llm.jsonl"
-    transcript.touch()
-
-    a = ObserveAdapter(
-        projects_dir=str(projects_dir),
-        socket_path=_short_socket_path(),
-        watch_poll_interval=FAST_POLL,
-        tail_poll_interval=FAST_POLL,
-        auto_approve=True,
-        llm_judge=True,
-    )
-    await a.start()
-    try:
-        await _wait_until(lambda: "session-llm" in a.discover_sessions())
-        events = a.subscribe("session-llm")
-        await events.__anext__()  # session_started
-
-        response = await _send_hook_async(
-            a.socket_path,
-            "PermissionRequest",
-            {"session_id": "session-llm", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "some-custom-script.sh"}},
-        )
-        assert response == {"permissionDecision": "allow", "permissionDecisionReason": ""}
-
-        event = await events.__anext__()
-        assert event.type == "permission_request"
-        assert event.data["auto_approved"] is True
-        assert event.data["judged_by"] == "llm"
-    finally:
-        await a.stop()
-
-
-@pytest.mark.asyncio
-async def test_llm_judge_is_never_consulted_for_a_denylisted_observed_session_command(tmp_path, monkeypatch):
-    from companion import risk_judge
-
-    async def judge_should_not_be_called(*, prompt, options):
-        raise AssertionError("the LLM judge must never be consulted for a denylisted command")
-        yield  # pragma: no cover - makes this a generator function
-
-    monkeypatch.setattr(risk_judge, "query", judge_should_not_be_called)
-
+async def test_a_denylisted_observed_session_command_goes_to_the_phone_even_with_auto_approve_on(tmp_path):
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -673,7 +615,6 @@ async def test_llm_judge_is_never_consulted_for_a_denylisted_observed_session_co
         watch_poll_interval=FAST_POLL,
         tail_poll_interval=FAST_POLL,
         auto_approve=True,
-        llm_judge=True,
     )
     await a.start()
     try:
@@ -699,25 +640,13 @@ async def test_llm_judge_is_never_consulted_for_a_denylisted_observed_session_co
 
 
 @pytest.mark.asyncio
-async def test_auto_approve_never_resolves_a_structured_question_even_with_llm_judge_on(tmp_path, monkeypatch):
-    """Regression: AskUserQuestion must always fall through to the
-    blocking human-prompt path, even with both auto_approve and llm_judge
-    enabled - "is this safe" is the wrong question for it (the real
-    answer is the phone's chosen option, which only respond_to_permission
-    can carry back). Before this guard, a SAFE verdict from the judge
-    (or, in principle, a permissive is_auto_approvable) would silently
-    resolve the question with a bare allow before the phone ever chose,
-    breaking the "choosing options" feature entirely for observed
-    sessions with auto-approve on."""
-    from companion import risk_judge
-
-    async def judge_always_says_safe(*, prompt, options):
-        from claude_agent_sdk import AssistantMessage, TextBlock
-
-        yield AssistantMessage(content=[TextBlock(text="SAFE: just a question")], model="claude")
-
-    monkeypatch.setattr(risk_judge, "query", judge_always_says_safe)
-
+async def test_auto_approve_never_resolves_a_structured_question(tmp_path):
+    """AskUserQuestion must always fall through to the blocking
+    human-prompt path, even with auto_approve on - "is this safe" is the
+    wrong question for it (the real answer is the phone's chosen option,
+    which only respond_to_permission can carry back). Auto-approving it
+    would resolve the question with a bare allow before the phone ever
+    chose."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -731,7 +660,6 @@ async def test_auto_approve_never_resolves_a_structured_question_even_with_llm_j
         watch_poll_interval=FAST_POLL,
         tail_poll_interval=FAST_POLL,
         auto_approve=True,
-        llm_judge=True,
     )
     await a.start()
     try:
@@ -1027,11 +955,9 @@ async def test_set_session_auto_approve_overrides_a_specific_sessions_snapshotte
 
     session = adapter._sessions["session-a"]
     assert session.auto_approve is False  # snapshotted from the adapter default (False)
-    assert session.llm_judge is False
 
     assert adapter.set_session_auto_approve("session-a", auto_approve=True) is True
     assert session.auto_approve is True
-    assert session.llm_judge is False  # untouched - only auto_approve was passed
 
 
 @pytest.mark.asyncio
@@ -1042,16 +968,12 @@ async def test_set_session_auto_approve_none_leaves_that_field_untouched(adapter
     await _wait_until(lambda: "session-b" in adapter.discover_sessions())
 
     session = adapter._sessions["session-b"]
-    adapter.set_session_auto_approve("session-b", auto_approve=True, llm_judge=True)
+    adapter.set_session_auto_approve("session-b", auto_approve=True)
     assert session.auto_approve is True
-    assert session.llm_judge is True
 
-    # Passing None for auto_approve leaves it at its current value while
-    # still changing llm_judge - same convention as daemon.py's
-    # set_auto_approve_settings.
-    adapter.set_session_auto_approve("session-b", auto_approve=None, llm_judge=False)
+    # None leaves it at its current value - same convention as daemon.py's set_auto_approve_settings.
+    adapter.set_session_auto_approve("session-b", auto_approve=None)
     assert session.auto_approve is True
-    assert session.llm_judge is False
 
 
 @pytest.mark.asyncio
@@ -1088,11 +1010,10 @@ async def test_set_session_auto_approve_emits_a_confirmation_event_once_opened(a
     assert started.type == "session_started"
     adapter.open_session("session-e")
 
-    adapter.set_session_auto_approve("session-e", auto_approve=True, llm_judge=True)
+    adapter.set_session_auto_approve("session-e", auto_approve=True)
     confirm = await events.__anext__()
     assert confirm.type == "session_auto_approve"
-    assert confirm.data["auto_approve"] is True
-    assert confirm.data["llm_judge"] is True
+    assert confirm.data == {"auto_approve": True}
 
 
 # --- U6 (Codex agent integration plan): observe-only Codex discovery -------

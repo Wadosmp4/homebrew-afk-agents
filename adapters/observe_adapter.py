@@ -43,12 +43,11 @@ import time
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 from .. import auto_approve as approval_policy
 from .. import permission_rules
-from .. import risk_judge
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
 from .events import TRANSIENT_EVENT_TYPES, Event, EventSequencer, truncate_tool_result_content
@@ -120,10 +119,8 @@ class ObserveAdapter:
         stale_after_seconds: float = DEFAULT_STALE_AFTER_SECONDS,
         required_entrypoints: Optional[frozenset[str]] = None,
         auto_approve: bool = False,
-        llm_judge: bool = False,
         codex_sessions_dir: Optional[str] = None,
         permission_rules_path: Optional[str] = None,
-        judge_allowed: Optional[Callable[[], bool]] = None,
     ):
         self.projects_dir = Path(projects_dir or DEFAULT_PROJECTS_DIR)
         # Where "always allow in this project" rules are kept; None turns rule matching off.
@@ -138,13 +135,9 @@ class ObserveAdapter:
         self._max_watched_sessions = max_watched_sessions
         self._stale_after_seconds = stale_after_seconds
         self._required_entrypoints = required_entrypoints or frozenset()
-        # The defaults each newly discovered session copies (see _ObserveSession). Global rather than chosen per
+        # The default each newly discovered session copies (see _ObserveSession). Global rather than chosen per
         # session at start, because an observed session is started in a terminal, not by the phone.
         self._auto_approve = auto_approve
-        self._llm_judge = llm_judge
-        # Whether the account's plan lets the AI judge run (companion/plan_state.py). Asked on every call rather
-        # than folded into the stored switches, so the user's choice survives a lapse and applies again on Pro.
-        self._judge_allowed: Callable[[], bool] = judge_allowed or (lambda: True)
         self._sessions: dict[str, "_ObserveSession"] = {}
         self._known_transcripts: set[Path] = set()
         self._server: Optional[asyncio.AbstractServer] = None
@@ -176,24 +169,6 @@ class ObserveAdapter:
 
     def set_auto_approve(self, value: bool) -> None:
         self._auto_approve = value
-
-    def get_llm_judge(self) -> bool:
-        return self._llm_judge
-
-    def set_llm_judge(self, value: bool) -> None:
-        self._llm_judge = value
-
-    def set_judge_gate(self, judge_allowed: Callable[[], bool]) -> None:
-        self._judge_allowed = judge_allowed
-
-    def judge_allowed(self) -> bool:
-        return self._judge_allowed()
-
-    def judge_fields(self, chosen: bool) -> dict[str, bool]:
-        """How a judge switch is reported to the phone: `llm_judge` is whether the judge actually runs, and
-        `llm_judge_choice` what the user chose, kept while the plan doesn't allow the judge."""
-        allowed = self.judge_allowed()
-        return {"llm_judge": chosen and allowed, "llm_judge_choice": chosen, "llm_judge_allowed": allowed}
 
     async def start(self) -> None:
         self.projects_dir.mkdir(parents=True, exist_ok=True)
@@ -260,14 +235,12 @@ class ObserveAdapter:
         if session is not None:
             session.mark_opened()
 
-    def set_session_auto_approve(
-        self, session_id: str, auto_approve: Optional[bool] = None, llm_judge: Optional[bool] = None
-    ) -> bool:
+    def set_session_auto_approve(self, session_id: str, auto_approve: Optional[bool] = None) -> bool:
         """Override this one session's own (already-snapshotted, see
-        _get_or_create) auto_approve/llm_judge directly - lets the phone
+        _get_or_create) auto_approve directly - lets the phone
         turn auto-approval off (or on) for a session already in progress,
         independent of the global default and of any other session.
-        `None` for either argument leaves that one field untouched, same
+        `None` leaves it untouched, same
         convention as daemon.py's set_auto_approve_settings. Returns False
         (no-op) for an unknown session_id, matching open_session's own
         "a phone request racing ahead of discovery isn't an error"
@@ -277,9 +250,7 @@ class ObserveAdapter:
             return False
         if auto_approve is not None:
             session.auto_approve = auto_approve
-        if llm_judge is not None:
-            session.llm_judge = llm_judge
-        session.emit("session_auto_approve", auto_approve=session.auto_approve, **self.judge_fields(session.llm_judge))
+        session.emit("session_auto_approve", auto_approve=session.auto_approve)
         return True
 
     async def send_message(self, session_id: str, text: str, attachments: Sequence[Any] = ()) -> UnsupportedOperation:
@@ -370,9 +341,7 @@ class ObserveAdapter:
             session = _ObserveSession(
                 session_id,
                 auto_approve=self._auto_approve,
-                llm_judge=self._llm_judge,
                 agent=agent,
-                judge_fields=self.judge_fields,
             )
             self._sessions[session_id] = session
         return session
@@ -786,7 +755,7 @@ class ObserveAdapter:
             cwd = session.cwd or (payload.get("cwd") if isinstance(payload.get("cwd"), str) else None)
             structured = approval_policy.is_structured_question(tool_input)
             # The never-allow check runs whatever the session's auto-approve setting: rule eligibility includes it,
-            # and the policy and judge below consult it too.
+            # and the policy below consults it too.
             denylisted = approval_policy.is_denylisted(tool_name, tool_input, session.cwd)
             eligible = permission_rules.is_rule_eligible(tool_name, tool_input, cwd)
             if eligible and self.permission_rules_path is not None:
@@ -804,12 +773,10 @@ class ObserveAdapter:
                     )
                     return {"permissionDecision": "allow", "permissionDecisionReason": ""}
 
-            # Layered: the denylist always wins and never reaches the LLM
-            # judge; a policy-approved or judge-approved call still emits
-            # this event (tagged auto_approved) for transparency, just
-            # without blocking on a phone response. The switches are the
-            # session's own (see _ObserveSession), while whether the plan
-            # allows the judge at all is asked per call.
+            # Layered: the denylist always wins; a policy-approved call
+            # still emits this event (tagged auto_approved) for
+            # transparency, just without blocking on a phone response. The
+            # switch is the session's own (see _ObserveSession).
             #
             # A structured question (AskUserQuestion) is excluded entirely,
             # same as SDKAdapter - "is this safe to run" is the wrong
@@ -832,23 +799,6 @@ class ObserveAdapter:
                         judged_by="policy",
                     )
                     return {"permissionDecision": "allow", "permissionDecisionReason": ""}
-                # The plan is asked here, per call, so a lapse mid-session sends the very next undecided call to
-                # the phone.
-                if not denylisted and session.llm_judge and self.judge_allowed():
-                    judge_reason: dict[str, Optional[str]] = {}
-                    if await risk_judge.judge_is_safe(
-                        tool_name, tool_input, session.cwd, cache=session.judgment_cache, reason_out=judge_reason
-                    ):
-                        session.emit(
-                            "permission_request",
-                            request_id=request_id,
-                            tool=tool_name,
-                            input=tool_input,
-                            auto_approved=True,
-                            judged_by="llm",
-                            judge_reason=judge_reason.get("reason"),
-                        )
-                        return {"permissionDecision": "allow", "permissionDecisionReason": ""}
 
             future: asyncio.Future = asyncio.get_event_loop().create_future()
             session.pending[request_id] = future
@@ -914,9 +864,7 @@ class _ObserveSession:
         session_id: str,
         *,
         auto_approve: bool = False,
-        llm_judge: bool = False,
         agent: Optional[str] = None,
-        judge_fields: Optional[Callable[[bool], dict[str, bool]]] = None,
     ):
         self.session_id = session_id
         # U6: "claude" (the transcript-discovery path's own default,
@@ -944,15 +892,8 @@ class _ObserveSession:
         # afterward, so toggling the global setting changes what *new*
         # sessions get, not what an already-running one is doing. A
         # specific session can still be overridden individually - see
-        # ObserveAdapter.set_session_auto_approve. These hold the user's
-        # choice; whether the plan lets the judge run is not folded in.
+        # ObserveAdapter.set_session_auto_approve.
         self.auto_approve = auto_approve
-        self.llm_judge = llm_judge
-        self._judge_fields = judge_fields or (lambda chosen: {"llm_judge": chosen})
-        # An identical (tool_name, tool_input) pair judged once for this
-        # observed session is never re-judged: each judgment costs a full
-        # CLI-subprocess round trip.
-        self.judgment_cache: dict[tuple[str, str], bool] = {}
 
     def emit(self, type_: str, **data: Any) -> Event:
         event = self.sequencer.emit(type_, **data)
@@ -977,7 +918,6 @@ class _ObserveSession:
             mode="observe_only",
             cwd=self.cwd,
             auto_approve=self.auto_approve,
-            **self._judge_fields(self.llm_judge),
             **self._agent_tag(),
         )
 
@@ -994,7 +934,6 @@ class _ObserveSession:
             "session_started",
             mode="observe_only",
             auto_approve=self.auto_approve,
-            **self._judge_fields(self.llm_judge),
             **self._agent_tag(),
         )
 

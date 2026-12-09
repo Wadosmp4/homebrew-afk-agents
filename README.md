@@ -122,38 +122,29 @@ the formula's `service` block handles `launchd` registration for you.
 Either way, the daemon should appear connected in the relay's device
 registry within one heartbeat interval.
 
-## AI-judgment fast path (optional)
+## Catch-up digest fast path (optional)
 
-When AI-judgment is on (per-session, from the mobile app), an undecided
-tool call is classified by spawning a real `claude` CLI subprocess -
-correct for every install (works the same for a subscription or an API-key
-`claude` login), but real per-call latency, since a fresh subprocess cold
-start dominates the cost of a one-line SAFE/REVIEW classification.
+A catch-up digest ("Catch me up", and the summary in a handoff) is written by
+a one-shot `claude` CLI subprocess. That works for every install, a
+subscription login included, but each digest pays the subprocess cold start.
 
 If you separately have Anthropic API access (`ANTHROPIC_API_KEY`, distinct
-from a Pro/Max subscription's own usage), you can opt this companion into
-skipping the subprocess for a direct API call to a fast/cheap model
-instead:
+from a Pro/Max subscription's own usage), the companion can make a direct
+API call to a fast model instead:
 
 ```bash
-pip install anthropic   # not a default companion dependency - see below
+pip install anthropic   # not a default companion dependency
+sqlite3 ~/.config/remote-claude-companion/session_registry.db "UPDATE config SET digest_use_api = 1"
 ```
 
-Then set `"risk_judge_use_api": true` in
-`~/.config/remote-claude-companion/config.json` (no phone-side toggle for
-this yet) and make sure `ANTHROPIC_API_KEY` is set wherever the daemon
-itself runs (`launchd`'s plist, or your shell before `afk-claude-companion
-run`).
+and set `ANTHROPIC_API_KEY` wherever the daemon itself runs (`launchd`'s
+plist, or your shell before `afk-claude-companion run`), then restart it.
 
-This is deliberately two explicit steps, not automatic just from having
-the env var present: the CLI-subprocess path stays every existing
-install's unchanged default and safe fallback (any API-layer failure
-falls back to it), so a subscription-only user's behavior and cost never
-change unless they opt in on purpose. `anthropic` also isn't a default
-companion dependency for the same reason `psycopg`/Postgres access never
-became one either - it's real weight in the Homebrew formula's resource
-list that the large majority of installs, which never turn this on,
-shouldn't have to carry.
+Both steps are deliberate: having the variable in the environment alone
+never turns this on, so a subscription-only user's behavior and cost never
+change by accident, and any API failure falls back to the subprocess.
+`anthropic` stays out of the default install, since most installs never
+use it.
 
 ## Tests
 

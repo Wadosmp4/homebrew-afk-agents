@@ -1,18 +1,15 @@
-"""The account's plan as the relay last sent it, and the two limits this computer applies from it.
+"""The account's plan as the relay last sent it, and the limit this computer applies from it.
 
-The relay enforces every limit that costs it something. The AI risk judge and past-session history never pass
-through the relay, so they are applied here, from the relay's `{"type": "plan", ...}` message (relay/gateway.py,
-relay/plans.py `plan_to_wire`):
-
-- the judge runs only on Pro; on free, a call the rules can't decide goes to the phone, as with the judge off;
-- on free, sessions whose last activity is older than the plan's `free_limits.history_days` are withheld.
+The relay enforces every limit that costs it something. Past-session history never passes through the relay, so
+its window is applied here, from the relay's `{"type": "plan", ...}` message (relay/gateway.py, relay/plans.py
+`plan_to_wire`): on free, sessions whose last activity is older than the plan's `free_limits.history_days` are
+withheld.
 
 Only that message changes the plan here. Phone actions also arrive stamped with the plan, but a relay too old to
 stamp it would forward whatever the phone put there, so the stamp is not trusted.
 
-Until a plan arrives (an older relay sends none, and nothing is kept across restarts) the companion behaves as it
-did before plans existed: the judge follows local config and all history shows. A plan received once is kept across
-reconnects, so a dropped connection never turns the judge back on for a free account.
+Until a plan arrives (nothing is kept across restarts) all history shows. A plan received once is kept across
+reconnects, so a dropped connection never shows a free account its whole history again.
 """
 from __future__ import annotations
 
@@ -83,9 +80,6 @@ class PlanState:
     def paused(self) -> bool:
         """The relay refuses new work for a paused computer; nothing here changes because of it."""
         return self._plan is not None and self._plan.paused
-
-    def judge_allowed(self) -> bool:
-        return self._plan is None or self._plan.tier == PRO
 
     def history_days(self) -> Optional[int]:
         """The visible history window in days, or None when nothing is withheld."""

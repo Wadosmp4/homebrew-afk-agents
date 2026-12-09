@@ -1,34 +1,35 @@
 """AFK catch-up digest: a one-shot LLM call that summarizes a session's
 recent transcript events into a few sentences for someone who was away.
-Same companion-side, ANTHROPIC_API_KEY-gated, fail-closed shape as
-risk_judge.py's judge_is_safe - this module reuses risk_judge.get_api_client
-directly rather than redefining it, since both share the same "spawn a
-one-shot claude_agent_sdk.query() with tools=[]" plumbing. Kept as a
-separate module rather than folded into risk_judge.py: summarizing a
-transcript and judging a tool call's safety are different questions that
-only happen to share their LLM-call mechanics, not their logic.
+
+Two paths: a one-shot claude_agent_sdk.query() with tools=[] (works with
+any `claude` login, subscription included), and an opt-in direct Anthropic
+API call to a fast model (`get_api_client`, used only when
+CompanionConfig.digest_use_api is on and ANTHROPIC_API_KEY is set), which
+skips the subprocess cold start. An API-layer failure falls back to the
+subprocess path.
 
 Failure mode is always `None` (never raise), consumed by
-daemon.py's _handle_session_digest as "no digest available" - the same
-"ask the human instead" philosophy risk_judge.py's own docstring names,
-adapted here to "just show the raw feed instead" since there's no human
-question this module could otherwise force.
+daemon.py's _handle_session_digest as "no digest available": the phone
+just shows the raw feed instead.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from typing import Any, Callable, Optional
 
 from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, TextBlock, query
 
-from .risk_judge import DEFAULT_API_TIMEOUT_SECONDS, get_api_client
-
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 15.0
-# A fast, cheap model for this narrow summarization task - same reasoning
-# and same model choice as risk_judge.py's own DEFAULT_API_MODEL.
+# The direct-API path's own timeout - much lower than the CLI-subprocess
+# path's, since a plain HTTPS call to a fast model has none of the
+# subprocess-startup latency that default exists to tolerate.
+DEFAULT_API_TIMEOUT_SECONDS = 8.0
+# A fast, cheap model for this narrow summarization task, not whatever
+# model the user's own session runs, which is better spent on the agent.
 DEFAULT_API_MODEL = "claude-haiku-4-5-20251001"
 # Bounds prompt size for a very long session - only the most recent events
 # are summarized, matching what someone catching up actually cares about.
@@ -48,7 +49,7 @@ _SYSTEM_PROMPT = (
     "error. Keep it scannable at a glance, not a wall of text."
 )
 
-# Cross-Session Digest plan (010), U1: composes multiple already-generated
+# Composes multiple already-generated
 # per-session digests (from generate_digest above, one per active session
 # across every online paired Mac) into one overview - a short, different
 # system prompt from _SYSTEM_PROMPT since the input here is pre-summarized
@@ -76,10 +77,39 @@ def _format_events(transcript_events: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+_api_client: Optional[Any] = None
+
+
+def get_api_client() -> Optional[Any]:
+    """Lazily constructs and caches one AsyncAnthropic client, reused across
+    digests. Returns None if `anthropic` isn't installed (an optional
+    dependency) or ANTHROPIC_API_KEY isn't set.
+
+    Callers ask for it only when CompanionConfig.digest_use_api is on, never
+    just because the process has ANTHROPIC_API_KEY in its environment: that
+    keeps a bare `pytest` run, which inherits the shell's environment, from
+    ever making a real, billed call."""
+    global _api_client
+    if _api_client is not None:
+        return _api_client
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return None
+    try:
+        import anthropic
+    except ImportError:
+        logger.warning(
+            "digest_use_api is on but the `anthropic` package isn't installed - "
+            "run `pip install anthropic` to use the fast path. Falling back to the CLI subprocess path."
+        )
+        return None
+    _api_client = anthropic.AsyncAnthropic()
+    return _api_client
+
+
 async def _via_api(
     prompt: str, *, api_client: Any, timeout_seconds: float, system_prompt: str = _SYSTEM_PROMPT
 ) -> Optional[str]:
-    """Mirrors risk_judge.py's own _judge_via_api: returns None on any
+    """Returns None on any
     failure so the caller falls back to the CLI-subprocess path rather
     than treating an API-layer failure as "no summary exists". Shared by
     generate_digest and compose_cross_session_digest - system_prompt is
@@ -114,42 +144,32 @@ async def generate_digest(
     None on any failure/timeout/empty response (fail closed - the caller
     shows the raw feed with no digest, never an error). `query_fn` is
     injectable for tests, resolved as `query_fn or query` (not a bound
-    default) for the same reason risk_judge.judge_is_safe does - a caller
-    that never passes query_fn still picks up a monkeypatched
-    `digest.query` in tests."""
+    default) so a caller that never passes query_fn still picks up a
+    monkeypatched `digest.query` in tests."""
     prompt = f"Recent session events, oldest first:\n{_format_events(transcript_events)}"
 
     if api_client is not None:
         api_result = await _via_api(prompt, api_client=api_client, timeout_seconds=DEFAULT_API_TIMEOUT_SECONDS)
         if api_result is not None:
             return api_result
-        # Falls through to the CLI-subprocess path below, same reasoning as
-        # risk_judge.py's own fallback - an API-layer failure isn't
-        # evidence there's nothing to summarize.
+        # Falls through to the CLI-subprocess path below: an API-layer
+        # failure isn't evidence there's nothing to summarize.
 
     query_fn = query_fn or query
-    # fix(review): discovered via real-device testing - a query that
-    # completes normally but never yields an AssistantMessage/TextBlock
-    # (as opposed to timing out or raising) fell through to `return None`
-    # completely silently, indistinguishable from every other
-    # fail-closed reason. Tracking what actually came back makes that
-    # case diagnosable without reverting to throwaway debug prints.
+    # A query that completes normally but never yields an
+    # AssistantMessage/TextBlock would otherwise return None silently,
+    # indistinguishable from every other fail-closed reason; recording
+    # what came back makes that case diagnosable from the log.
     message_types_seen: list[str] = []
     try:
         async with asyncio.timeout(timeout_seconds):
             async for message in query_fn(
                 prompt=prompt,
-                # fix(review): discovered via real-device testing - this
-                # one-shot query previously carried no env at all, so its
-                # CLI subprocess never got _effective_cli_env()'s
-                # personal-account CLAUDE_CODE_OAUTH_TOKEN override and
-                # fell back to the CLI's own default (keychain) session
-                # instead - "Catch me up" failed with an auth error even
-                # though a real session's own connect() (which does pass
-                # cli_env) worked fine with the same account. `env or {}`,
-                # never None - ClaudeAgentOptions.env is dict-typed
-                # (default_factory=dict) on the SDK side and the real
-                # subprocess transport unconditionally dict-unpacks it.
+                # The session's env carries _effective_cli_env()'s account
+                # token override; without it the CLI subprocess falls back
+                # to its own keychain login, which may be another account.
+                # `env or {}`, never None: ClaudeAgentOptions.env is
+                # dict-typed and the subprocess transport dict-unpacks it.
                 options=ClaudeAgentOptions(system_prompt=_SYSTEM_PROMPT, tools=[], env=env or {}),
             ):
                 message_types_seen.append(type(message).__name__)
@@ -183,7 +203,7 @@ async def compose_cross_session_digest(
     query_fn: Optional[QueryFn] = None,
     api_client: Optional[Any] = None,
 ) -> Optional[str]:
-    """Cross-Session Digest plan (010), U1: merges multiple pre-generated
+    """Merges multiple pre-generated
     per-session digest texts (already summarized by generate_digest, one
     per active session across every online paired Mac - see this
     function's own module docstring) into one short cross-session

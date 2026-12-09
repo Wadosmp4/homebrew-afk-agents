@@ -1,8 +1,8 @@
 """Tests for companion/digest.py - the real claude_agent_sdk.query() is
 never invoked here (that would spawn a real `claude` CLI subprocess);
 `generate_digest`'s `query_fn` parameter is injected with a fake async
-generator that yields the same message shapes the real SDK does, mirroring
-test_risk_judge.py's own convention. The direct-API fast path is exercised
+generator that yields the same message shapes the real SDK does. The
+direct-API fast path is exercised
 the same way, via an injected fake `api_client`.
 """
 from __future__ import annotations
@@ -12,18 +12,17 @@ import asyncio
 import pytest
 from claude_agent_sdk import AssistantMessage, TextBlock
 
-from companion import digest, risk_judge
+from companion import digest
 
 
 @pytest.fixture(autouse=True)
 def _reset_api_client_cache():
-    """get_api_client() (imported from risk_judge) caches its resolved
-    client at module scope - reset it before and after every test here so
-    one test's state never leaks into the next, same reasoning as
-    test_risk_judge.py's own fixture of the same name."""
-    risk_judge._api_client = None
+    """get_api_client() caches its resolved client at module scope - reset
+    it before and after every test here so one test's state never leaks
+    into the next."""
+    digest._api_client = None
     yield
-    risk_judge._api_client = None
+    digest._api_client = None
 
 
 def _fake_query(response_text: str, *, delay: float = 0.0):
@@ -102,8 +101,7 @@ async def test_an_empty_response_fails_closed_to_none():
 
 @pytest.mark.asyncio
 async def test_no_tools_are_offered_to_the_digest_session():
-    """Same reasoning as risk_judge's own judge session - this summarizes,
-    it never acts."""
+    """This summarizes, it never acts."""
     captured = {}
 
     async def query_fn(*, prompt, options):
@@ -210,10 +208,26 @@ async def test_with_no_env_argument_the_cli_subprocess_gets_an_empty_dict_never_
     assert captured_env["value"] == {}
 
 
-def test_generate_digest_reuses_risk_judges_get_api_client():
-    """digest.py must not redefine get_api_client - it imports risk_judge's
-    (KTD1's own reasoning: no duplicated ANTHROPIC_API_KEY-gating logic)."""
-    assert digest.get_api_client is risk_judge.get_api_client
+def test_get_api_client_returns_none_without_an_api_key(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert digest.get_api_client() is None
+
+
+def test_get_api_client_returns_none_when_anthropic_is_not_installed(monkeypatch):
+    # `anthropic` is an optional dependency, not installed in this project's
+    # own test environment: a key is set, but the package isn't there.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-fake-key")
+    assert digest.get_api_client() is None
+
+
+def test_get_api_client_returns_the_cached_client_without_re_checking_the_environment(monkeypatch):
+    """Only a successful resolution is cached; seeding the cache exercises
+    the hit without constructing a real client (`anthropic` isn't installed
+    here)."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    sentinel = object()
+    digest._api_client = sentinel
+    assert digest.get_api_client() is sentinel
 
 
 # --- Cross-Session Digest plan (010), U1: compose_cross_session_digest --

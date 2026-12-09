@@ -93,14 +93,12 @@ class CompanionConfig:
     # too. Defaults to just the Desktop app; the phone can change this via
     # set_observe_entrypoints (daemon.py), which persists back here.
     observe_entrypoints: list[str] = field(default_factory=lambda: ["claude-desktop"])
-    # Same policy used for phone-started sessions (companion/auto_approve.py,
-    # companion/risk_judge.py), applied to observed/hook-based sessions too -
-    # a terminal-started `claude` session's PermissionRequest hook checks
-    # these live (ObserveAdapter._dispatch_hook), not just sessions the phone
-    # itself spawned via start_session. Defaults off; the phone toggles both
-    # via set_auto_approve_settings (daemon.py), which persists back here.
+    # The rule-based auto-approve policy (companion/auto_approve.py), applied
+    # to observed/hook-based sessions: a terminal-started `claude` session's
+    # PermissionRequest hook checks it live (ObserveAdapter._dispatch_hook).
+    # Defaults off; the phone toggles it via set_auto_approve_settings
+    # (daemon.py), which persists back here.
     observe_auto_approve: bool = False
-    observe_llm_judge: bool = False
     # R7/KD5/KTD5: which Claude Code CLI binary/profile this Mac's companion
     # invokes for new SDK-owned sessions (companion/adapters/sdk_adapter.py's
     # connect(), threaded into ClaudeAgentOptions' own cli_path/env). A
@@ -112,24 +110,15 @@ class CompanionConfig:
     # dict-typed, not Optional, on the SDK side.
     cli_path: Optional[str] = None
     cli_env: dict[str, str] = field(default_factory=dict)
-    # Mobile UX follow-up #3b: opt-in fast path for AI-judgment
-    # (companion/risk_judge.py) - when true AND this daemon process's own
-    # ANTHROPIC_API_KEY environment variable is set, judge_is_safe skips
-    # the CLI-subprocess path entirely for a direct Anthropic API call to
-    # a fast/cheap model instead (no subprocess cold-start per judged
-    # call, the dominant cost the CLI-subprocess path pays every time).
-    # Defaults off, and deliberately a persisted config field rather than
-    # risk_judge.py reading the environment variable on its own - the
-    # CLI-subprocess fallback (works for subscription-only `claude` auth,
-    # no separate API key needed) stays every existing installation's
-    # unchanged behavior unless this is turned on explicitly; it must
-    # never flip on as a side effect of the daemon process merely
-    # inheriting an ANTHROPIC_API_KEY some other tool set in the same
-    # shell. Enabling this also requires `pip install anthropic`
-    # separately (see companion/README.md) - deliberately not a listed
-    # companion dependency, so the default install stays exactly as lean
-    # for the vast majority of users who never turn this on.
-    risk_judge_use_api: bool = False
+    # Opt-in fast path for catch-up digests (companion/digest.py): when true
+    # AND this daemon's own ANTHROPIC_API_KEY is set, a digest is a direct
+    # Anthropic API call to a fast model instead of a CLI subprocess. A
+    # persisted switch rather than the environment variable alone, so it
+    # never turns on because the daemon inherited a key some other tool set
+    # in the same shell; the subprocess path works with a subscription-only
+    # `claude` login and stays the default. Also needs `pip install
+    # anthropic` (companion/README.md), kept out of the default install.
+    digest_use_api: bool = False
     # Which Claude identity new SDK-owned sessions launch under (U1 of the
     # session-account-switch plan). "vscode" reuses the CLI's existing
     # default login (the same one the VS Code extension shares) with no
@@ -159,7 +148,7 @@ class CompanionConfig:
 # annotations` makes those types plain strings at runtime (postponed
 # evaluation), which would need fragile parsing to use reliably here.
 _JSON_FIELDS = frozenset({"observe_entrypoints", "cli_env"})
-_BOOL_FIELDS = frozenset({"observe_auto_approve", "observe_llm_judge", "risk_judge_use_api"})
+_BOOL_FIELDS = frozenset({"observe_auto_approve", "digest_use_api"})
 _FLOAT_FIELDS = frozenset({"heartbeat_interval", "reconnect_initial_delay", "reconnect_max_delay", "observe_scan_interval"})
 
 # Shared across CREATE TABLE, INSERT, and SELECT below so adding/renaming a
@@ -196,7 +185,9 @@ def _from_column_value(name: str, value: Any) -> Any:
         # row rather than a confusing json.loads(None) crash.
         return json.loads(value) if value is not None else None
     if name in _BOOL_FIELDS:
-        return bool(value) if value is not None else None
+        # A column added since the row was written reads NULL; every switch defaults off, and None would fail
+        # the next save's int().
+        return bool(value) if value is not None else False
     return value
 
 
@@ -340,7 +331,8 @@ def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH) -> CompanionConfig:
 
         with open(DEFAULT_CONFIG_PATH) as f:
             legacy_data = json.load(f)
-        config = CompanionConfig(**legacy_data)
+        # A key from a setting that no longer exists is dropped rather than failing the whole import.
+        config = CompanionConfig(**{k: v for k, v in legacy_data.items() if k in _CONFIG_FIELDS})
         data = asdict(config)
         values = tuple(_to_column_value(name, data[name]) for name in _CONFIG_FIELDS)
         conn.execute(

@@ -127,7 +127,7 @@ COMPANION_VERSION = _companion_version()
 
 # What this companion supports beyond the base protocol, told to the relay in every hello and passed on to phones
 # in `companion_status`, so a phone shows a feature only for computers that have it.
-# "plan": this companion applies the relay's plan to the AI judge and to past-session history (plan_state.py).
+# "plan": this companion applies the relay's plan to past-session history (plan_state.py).
 COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "plan")
 
 # Close codes meaning "the relay is restarting": 1012 now, 1001 from a relay that predates it.
@@ -259,13 +259,8 @@ class CompanionDaemon:
         self.observe_adapter = observe_adapter or ObserveAdapter(
             required_entrypoints=frozenset(config.observe_entrypoints),
             auto_approve=config.observe_auto_approve,
-            llm_judge=config.observe_llm_judge,
             permission_rules_path=self.permission_rules_path,
         )
-        # An injected adapter is gated by this daemon's plan too, unless it is a stand-in without the gate.
-        set_judge_gate = getattr(self.observe_adapter, "set_judge_gate", None)
-        if callable(set_judge_gate):
-            set_judge_gate(self.plan_state.judge_allowed)
         # Multi-Agent Adapter plan (009), U1: the third adapter this
         # registry was always meant to grow into (see U2's comment below) -
         # CodexAdapter finally goes live here, wired into start_session's
@@ -937,8 +932,7 @@ class CompanionDaemon:
         self, session_id: str, *, model: Optional[str] = None, permission_mode: Optional[str] = None
     ) -> None:
         """None (the default) for either argument leaves that one field as
-        it was already saved, same convention set_session_auto_approve's
-        own auto_approve/llm_judge args used to follow - a mode-only change
+        it was already saved: a mode-only change
         must not clobber a model already on file (and vice versa), since
         session_registry.upsert_session takes a full row, not a partial
         update.
@@ -1201,7 +1195,7 @@ class CompanionDaemon:
         other way around - so removing a precedence-key from cli_env only
         helps when that key was never ambient in the daemon's own
         environment to begin with. When it IS ambient (e.g. this
-        companion's own ANTHROPIC_API_KEY, set for risk_judge_use_api -
+        companion's own ANTHROPIC_API_KEY, set for digest_use_api -
         see CompanionConfig's docstring), only an explicit override in the
         returned dict can take precedence over it; an empty string is the
         best currently-verifiable neutralization available. Whether the

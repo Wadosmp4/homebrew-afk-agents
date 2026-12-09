@@ -57,15 +57,12 @@ EVENT_TYPES = frozenset(
         # ObserveAdapter.required_entrypoints) - also a sentinel session_id
         # ("_observe_settings").
         "observe_settings",
-        # Per-session auto_approve/llm_judge override confirmation
+        # Per-session auto_approve override confirmation
         # (ObserveAdapter.set_session_auto_approve) - a real, scoped
         # session_id, emitted whenever a phone-issued override changes a
         # running session's own state independent of the adapter-wide
-        # default. Observed sessions only as of the permission-mode-picker
-        # plan's U3 - SDKAdapter's own set_session_auto_approve was
-        # replaced there by set_session_permission_mode/set_session_model
-        # below, since permission_mode/model are native-SDK concepts with
-        # no auto_approve/llm_judge equivalent left to override.
+        # default. Observed sessions only: an SDK-owned session uses
+        # set_session_permission_mode/set_session_model below instead.
         "session_auto_approve",
         # SDK-owned only (permission-mode-picker plan U3,
         # SDKAdapter.set_session_permission_mode/set_session_model): a

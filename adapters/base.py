@@ -18,14 +18,13 @@ already-established "this adapter can't do that, and says so" precedent
 extends naturally to any future adapter with its own partial support
 (this plan's own `CodexAdapter` uses it too, for `respond_to_permission`).
 
-`set_session_auto_approve` deliberately is NOT part of this protocol
-(permission-mode-picker plan, later than this one): `SDKAdapter` no
-longer implements it at all, since permission behavior for an SDK-owned
-session is now `set_session_permission_mode`/`set_session_model` instead
+`set_session_auto_approve` deliberately is NOT part of this protocol:
+`SDKAdapter` doesn't implement it, since permission behavior for an
+SDK-owned session is `set_session_permission_mode`/`set_session_model`
 (see daemon.py's own explicit `if adapter is self.observe_adapter:`
 guard around it, rather than dispatching through this protocol) - it's
-`ObserveAdapter`'s own separate, untouched auto-approve/AI-judge
-mechanism now, not a shared adapter capability. `ObserveAdapter` and
+`ObserveAdapter`'s own rule-based auto-approve, not a shared adapter
+capability. `ObserveAdapter` and
 `CodexAdapter` may still implement it themselves; the protocol just
 doesn't require it."""
 from __future__ import annotations

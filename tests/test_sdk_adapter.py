@@ -1081,30 +1081,13 @@ async def test_structured_question_answer_carries_through_onto_the_resolution_ev
 
 
 def test_sdk_adapter_no_longer_uses_the_removed_approval_stack():
-    """Regression test (permission-mode-picker plan U1): can_use_tool no
-    longer calls into the rule-based denylist/allowlist
-    (auto_approve.is_denylisted/is_auto_approvable), the AI judge
-    (risk_judge.judge_is_safe), or Risk Explanation (risk_judge.explain_risk).
-    Checked against the module's actual namespace rather than a raw source
-    substring search - a docstring here is allowed to keep *mentioning*
-    risk_judge.judge_is_safe/explain_risk by name to explain what was
-    removed and why (harmless prose), so the real regression signal is
-    that the module itself no longer *binds* either name: no more
-    `from .. import risk_judge` (only observe_adapter.py imports it now)
-    and no more `from .. import auto_approve as approval_policy` (only a
-    direct, still-needed `is_structured_question` import survives, for the
-    untouched structured-question handling below in can_use_tool).
-    `set_session_auto_approve` itself (unused for tool-call behavior since
-    this unit) is gone as of U3, replaced by set_session_permission_mode/
-    set_session_model - connect()'s own former auto_approve/llm_judge
-    kwargs and session_started's echo of them were already gone as of the
-    permission-mode-picker plan's U2. observe_adapter.py's own, separate
-    use of auto_approve.py/judge_is_safe
-    (R11) is untouched - see test_observe_adapter.py's own unmodified suite
-    for that coverage."""
+    """can_use_tool calls into no app-side policy: the rule-based
+    denylist/allowlist (auto_approve.py) belongs to observed sessions only,
+    and the session's native permission mode alone decides what reaches
+    the phone. Checked against the module's namespace: only the
+    structured-question helper is imported."""
     from companion.adapters import sdk_adapter
 
-    assert not hasattr(sdk_adapter, "risk_judge")
     assert not hasattr(sdk_adapter, "approval_policy")
     assert sdk_adapter._is_structured_question is not None
 

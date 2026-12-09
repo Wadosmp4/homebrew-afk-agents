@@ -22,8 +22,7 @@ that reshaped scope versus the plan's original assumption:
    system, which this plan explicitly scoped out of this round (that's
    `ObserveAdapter`'s model, not `SDKAdapter`'s). Per product decision:
    this adapter ships without interactive approval - Codex sessions run
-   under `ApprovalMode.auto_review` (Codex's own built-in judgment,
-   conceptually parallel to this app's `llm_judge`), and
+   under `ApprovalMode.auto_review` (Codex's own built-in judgment), and
    `respond_to_permission`/`set_session_auto_approve` are
    `UnsupportedOperation`, the same precedent `ObserveAdapter` already
    sets for a capability one adapter genuinely lacks.
@@ -460,17 +459,12 @@ class CodexAdapter:
             operation="respond_to_permission", reason="not supported for Codex sessions"
         )
 
-    def set_session_auto_approve(
-        self, session_id: str, auto_approve: Optional[bool] = None, llm_judge: Optional[bool] = None
-    ) -> bool:
-        # Not part of AdapterProtocol (see base.py's own comment - permission-
-        # mode-picker plan removed it from the shared interface once
-        # SDKAdapter stopped implementing it), kept here anyway for parity
-        # with ObserveAdapter's own method of this name. False is the same
-        # "no-op, nothing to apply" signal ObserveAdapter's own
-        # set_session_auto_approve already uses for an unknown session_id;
-        # there's no per-session auto_approve/llm_judge concept for Codex
-        # to actually set (only the coarse, thread-level ApprovalMode).
+    def set_session_auto_approve(self, session_id: str, auto_approve: Optional[bool] = None) -> bool:
+        # Not part of AdapterProtocol (see base.py), kept for parity with
+        # ObserveAdapter's method of this name. False is the same "no-op,
+        # nothing to apply" signal ObserveAdapter uses for an unknown
+        # session_id; Codex has no per-session auto-approve to set, only the
+        # coarse, thread-level ApprovalMode.
         return False
 
     def set_session_model(self, session_id: str, model: Optional[str]) -> bool:

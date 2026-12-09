@@ -1030,10 +1030,9 @@ async def test_start_session_action_passes_the_requested_model_through(running_d
 
 @pytest.mark.asyncio
 async def test_start_session_action_passes_the_requested_permission_mode_through(running_daemon, phone_token):
-    """R2/R3: the phone's chosen permission mode reaches
-    ClaudeAgentOptions directly, mirroring how `model` already threads
-    through - native SDK behavior alone now governs tool-call approval,
-    replacing the removed auto_approve/llm_judge start_session fields."""
+    """The phone's chosen permission mode reaches ClaudeAgentOptions
+    directly, mirroring how `model` threads through: native SDK behavior
+    alone governs tool-call approval."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3324,8 +3323,7 @@ async def test_get_auto_approve_settings_action_reports_the_current_global_polic
 
         event = await phone.next_event()
         assert event["type"] == "auto_approve_settings"
-        assert event["data"]["auto_approve"] is False
-        assert event["data"]["llm_judge"] is False
+        assert event["data"] == {"auto_approve": False}
     finally:
         await phone.close()
 
@@ -3340,36 +3338,15 @@ async def test_set_auto_approve_settings_action_applies_globally_and_persists_to
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "set_auto_approve_settings", "auto_approve": True, "llm_judge": True})
+        await phone.send_action({"kind": "set_auto_approve_settings", "auto_approve": True})
 
         event = await phone.next_event()
         assert event["type"] == "auto_approve_settings"
         assert event["data"]["auto_approve"] is True
-        # The stored choice; whether the judge runs also depends on the plan the relay sent this account.
-        assert event["data"]["llm_judge_choice"] is True
-        assert event["data"]["llm_judge"] is daemon.plan_state.judge_allowed()
         assert daemon.observe_adapter.get_auto_approve() is True
-        assert daemon.observe_adapter.get_llm_judge() is True
 
         persisted = load_config(daemon.config_path)
         assert persisted.observe_auto_approve is True
-        assert persisted.observe_llm_judge is True
-    finally:
-        await phone.close()
-
-
-@pytest.mark.asyncio
-async def test_set_auto_approve_settings_action_can_toggle_auto_approve_without_touching_llm_judge(
-    running_daemon, phone_token
-):
-    daemon, port, _fake_clients = running_daemon
-    phone = await _FakePhone.connect(port, phone_token)
-    try:
-        await phone.send_action({"kind": "set_auto_approve_settings", "auto_approve": True})
-
-        event = await phone.next_event()
-        assert event["data"]["auto_approve"] is True
-        assert event["data"]["llm_judge"] is False
     finally:
         await phone.close()
 
@@ -4306,7 +4283,7 @@ async def _send_hook_async(socket_path: str, event: str, payload: dict) -> dict:
 async def test_set_auto_approve_settings_does_not_retroactively_affect_an_already_discovered_session(
     running_daemon, phone_token
 ):
-    """End-to-end: an observed session's auto_approve/llm_judge are
+    """End-to-end: an observed session's auto_approve is
     snapshotted once, at discovery time (ObserveAdapter._get_or_create) -
     not read live from the global setting on every hook call anymore.
     Turning the global switch on from the phone, via

@@ -1,4 +1,4 @@
-"""The relay's plan, held by the companion: the AI judge and the history window it applies on this computer."""
+"""The relay's plan, held by the companion, and the history window it applies on this computer."""
 from __future__ import annotations
 
 import asyncio
@@ -11,9 +11,8 @@ import pytest
 
 from companion import history
 from companion.actions import projects as project_actions
-from companion.actions import settings as settings_actions
 from companion.adapters.observe_adapter import ObserveAdapter
-from companion.config import CompanionConfig, load_config
+from companion.config import CompanionConfig
 from companion.daemon import COMPANION_CAPABILITIES, CompanionDaemon
 from companion.plan_state import PlanState
 
@@ -54,27 +53,24 @@ def _plan(tier="free", *, history_days=5, paused=False, **overrides) -> dict:
 # --- the plan itself --------------------------------------------------------------------------------------------
 
 
-def test_with_no_plan_yet_the_judge_follows_local_config_and_all_history_shows():
+def test_with_no_plan_yet_all_history_shows():
     state = PlanState()
     assert state.known is False
-    assert state.judge_allowed() is True
     assert state.history_cutoff() is None
     assert state.paused is False
 
 
-def test_a_free_plan_turns_the_judge_off_and_takes_its_history_window_from_the_plan():
+def test_a_free_plan_takes_its_history_window_from_the_plan():
     now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
     state = PlanState(clock=lambda: now)
     assert state.update(_plan("free", history_days=5)) is True
-    assert state.judge_allowed() is False
     assert state.history_days() == 5
     assert state.history_cutoff() == now - timedelta(days=5)
 
 
-def test_a_pro_plan_allows_the_judge_and_every_session():
+def test_a_pro_plan_shows_every_session():
     state = PlanState()
     state.update(_plan("pro"))
-    assert state.judge_allowed() is True
     assert state.history_days() is None
     assert state.history_cutoff() is None
 
@@ -83,9 +79,9 @@ def test_the_latest_plan_wins_in_both_directions():
     state = PlanState()
     state.update(_plan("pro"))
     state.update(_plan("free"))
-    assert state.judge_allowed() is False
+    assert state.history_days() is not None
     state.update(_plan("pro"))
-    assert state.judge_allowed() is True
+    assert state.history_days() is None
 
 
 def test_an_unchanged_plan_is_not_reported_as_a_change():
@@ -114,7 +110,7 @@ def test_a_malformed_plan_is_ignored_and_the_previous_one_kept(message):
     state = PlanState()
     state.update(_plan("pro"))
     assert state.update(message) is False
-    assert state.judge_allowed() is True
+    assert state.history_days() is None
     assert state.known is True
 
 
@@ -122,13 +118,13 @@ def test_a_malformed_first_plan_leaves_the_companion_behaving_as_before():
     state = PlanState()
     state.update(_plan(tier="gold"))
     assert state.known is False
-    assert state.judge_allowed() is True
+    assert state.history_cutoff() is None
 
 
 def test_a_pro_plan_needs_no_usable_free_limits():
     state = PlanState()
     assert state.update(_plan("pro", free_limits=None)) is True
-    assert state.judge_allowed() is True
+    assert state.history_days() is None
 
 
 def test_whether_this_computer_is_paused_is_kept():
@@ -169,14 +165,13 @@ def _short_socket_path() -> str:
     return f"/tmp/rc-plan-{uuid.uuid4().hex[:8]}.sock"
 
 
-def _daemon(tmp_path, *, llm_judge=False, auto_approve=False) -> CompanionDaemon:
+def _daemon(tmp_path, *, auto_approve=False) -> CompanionDaemon:
     projects_dir = tmp_path / "observed"
     projects_dir.mkdir(exist_ok=True)
     observe = ObserveAdapter(
         projects_dir=str(projects_dir),
         socket_path=_short_socket_path(),
         auto_approve=auto_approve,
-        llm_judge=llm_judge,
     )
     return CompanionDaemon(
         CompanionConfig(relay_url="ws://127.0.0.1:1/ws/companion", device_token="dev-token"),
@@ -203,7 +198,7 @@ async def test_a_plan_message_from_the_relay_is_held_by_the_daemon(tmp_path, cap
     ws.inbound.put_nowait(None)
     await asyncio.wait_for(loop_task, timeout=5)
 
-    assert daemon.plan_state.judge_allowed() is False
+    assert daemon.plan_state.known is True
     assert daemon.plan_state.paused is True
     assert "free" in caplog.text and "paused" in caplog.text
     assert "dev-token" not in caplog.text
@@ -218,7 +213,7 @@ async def test_the_plan_survives_a_reconnect_until_the_relay_sends_another(tmp_p
             ws.inbound.put_nowait(json.dumps(message))
         ws.inbound.put_nowait(None)
         await asyncio.wait_for(task, timeout=5)
-    assert daemon.plan_state.judge_allowed() is False
+    assert daemon.plan_state.history_days() is not None
 
 
 async def test_a_plan_stamped_on_a_phone_action_does_not_change_the_held_plan(tmp_path, monkeypatch):
@@ -237,58 +232,7 @@ async def test_a_plan_stamped_on_a_phone_action_does_not_change_the_held_plan(tm
     await asyncio.wait_for(handled.wait(), timeout=5)
     ws.inbound.put_nowait(None)
     await asyncio.wait_for(task, timeout=5)
-    assert daemon.plan_state.judge_allowed() is False
-
-
-async def test_the_observed_sessions_judge_follows_the_daemons_plan(tmp_path):
-    daemon = _daemon(tmp_path, llm_judge=True, auto_approve=True)
-    assert daemon.observe_adapter.judge_allowed() is True
-    daemon.plan_state.update(_plan("free"))
-    assert daemon.observe_adapter.judge_allowed() is False
-    daemon.plan_state.update(_plan("pro"))
-    assert daemon.observe_adapter.judge_allowed() is True
-
-
-# --- the judge switch in settings -----------------------------------------------------------------------------
-
-
-async def test_on_free_the_settings_snapshot_shows_the_judge_off_and_keeps_the_stored_choice(tmp_path):
-    daemon = _daemon(tmp_path, llm_judge=True, auto_approve=True)
-    daemon.plan_state.update(_plan("free"))
-    ws = _RecordingWs()
-
-    await settings_actions.handle_get_auto_approve_settings(daemon, ws)
-
-    data = ws.events()[-1]["data"]
-    assert data["llm_judge"] is False
-    assert data["llm_judge_choice"] is True
-    assert data["llm_judge_allowed"] is False
-    assert data["auto_approve"] is True
-
-
-async def test_on_free_turning_the_judge_on_stores_the_choice_and_reports_it_off_until_pro(tmp_path):
-    daemon = _daemon(tmp_path)
-    daemon.plan_state.update(_plan("free"))
-    ws = _RecordingWs()
-
-    await settings_actions.handle_set_auto_approve_settings(daemon, ws, True, True)
-
-    data = ws.events()[-1]["data"]
-    assert (data["llm_judge"], data["llm_judge_choice"], data["llm_judge_allowed"]) == (False, True, False)
-    assert load_config(daemon.config_path).observe_llm_judge is True
-
-    daemon.plan_state.update(_plan("pro"))
-    await settings_actions.handle_get_auto_approve_settings(daemon, ws)
-    data = ws.events()[-1]["data"]
-    assert (data["llm_judge"], data["llm_judge_choice"], data["llm_judge_allowed"]) == (True, True, True)
-
-
-async def test_with_no_plan_the_settings_snapshot_reports_the_judge_as_configured(tmp_path):
-    daemon = _daemon(tmp_path, llm_judge=True)
-    ws = _RecordingWs()
-    await settings_actions.handle_get_auto_approve_settings(daemon, ws)
-    data = ws.events()[-1]["data"]
-    assert (data["llm_judge"], data["llm_judge_choice"], data["llm_judge_allowed"]) == (True, True, True)
+    assert daemon.plan_state.history_days() is not None
 
 
 # --- history ----------------------------------------------------------------------------------------------------

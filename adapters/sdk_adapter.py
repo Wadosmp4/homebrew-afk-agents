@@ -186,14 +186,9 @@ class SDKAdapter:
         # `model=None`/`permission_mode=None` both leave ClaudeAgentOptions'
         # own default (whatever the bundled CLI resolves on its own)
         # untouched - the phone's model/permission-mode pickers only
-        # override either when the user actually picked one. Permission-
-        # mode-picker plan (R2/R3): this used to also be where
-        # auto_approve/llm_judge/risk_judge_use_api were snapshotted onto
-        # the session (a rule-based denylist plus an opt-in LLM judge,
-        # both consulted from can_use_tool) - can_use_tool no longer
-        # checks any app-side policy at all (U1), so a session's chosen
+        # override either when the user actually picked one. The session's
         # native permission_mode is the sole governor of tool-call
-        # approval now, with nothing left here to snapshot.
+        # approval: can_use_tool checks no app-side policy.
         # `resume` (a session_id, not a bool) reconnects to that session's
         # own existing transcript instead of starting a fresh one - used by
         # daemon.py's _try_resume_sdk_session after a companion restart
@@ -350,15 +345,11 @@ class SDKAdapter:
         await session.outbound.put("/compact")
 
     async def set_session_permission_mode(self, session_id: str, mode: str) -> bool:
-        """R8/R9 (permission-mode-picker plan, U3): change this one
-        session's native permission mode live, mid-session, via the SDK's
-        own control-request mechanism - no reconnect, no fresh
-        ClaudeAgentOptions. Replaces the old set_session_auto_approve,
-        which this plan's U1/U2 had already made inert for tool-call
-        behavior (can_use_tool stopped reading auto_approve/llm_judge
-        entirely, and connect() stopped snapshotting either onto the
-        session). Returns False (no-op) for an unknown session_id, same
-        convention as every other method here.
+        """Change this one session's native permission mode live,
+        mid-session, via the SDK's own control-request mechanism - no
+        reconnect, no fresh ClaudeAgentOptions. Returns False (no-op) for
+        an unknown session_id, same convention as every other method
+        here.
 
         A concurrently-dispatched end_session (daemon.py dispatches every
         phone action as its own unordered asyncio.create_task) can

@@ -1,17 +1,12 @@
-"""Policy-based auto-approval for tool calls - opt-in per session, gated
-on the phone at start_session time (R: "autoapprove ... if they are not
-critical", "limit it very strictly", extended to cover "running tests or
-similar" Bash and low-blast-radius edits).
+"""Policy-based auto-approval for tool calls in observed sessions, opt-in
+from the phone: calls that are not critical, kept very strict - read-only
+tools, "running tests or similar" Bash and low-blast-radius edits.
 
-Deliberately rule-based, not LLM-judged - see sdk_adapter.py's can_use_tool
-for the reasoning: a hard-coded rule is auditable and has zero latency; an
-LLM judge per tool call means spawning a subprocess on the hot path and
-trusting an opaque classifier for a security-relevant decision. That's a
-sharper tradeoff for Edit/Write specifically, where "is this a good code
-change" is a real content-judgment question no static rule can answer - this
-module answers a narrower, honestly-scoped question instead ("is this an
-ordinary edit inside the project, not a sensitive file"), not "is the diff
-itself good." An LLM judge for that remains a deliberate, not-yet-built v2.
+Deliberately rule-based: a hard-coded rule is auditable and has zero
+latency, where a model per tool call would put a subprocess on the hot path
+and an opaque classifier on a security-relevant decision. For Edit/Write it
+answers a narrow question ("is this an ordinary edit inside the project,
+not a sensitive file"), not "is the diff itself good."
 
 Bash stays allowlist-based, never denylist-based: a command must match a
 known-safe pattern to skip the prompt, not merely fail to match a forbidden
@@ -36,8 +31,8 @@ def is_structured_question(tool_input: Optional[dict]) -> bool:
     `parseStructuredQuestion` (EventFeed.tsx) - both sides need to agree on
     what counts as one. Shared by every caller of this policy (SDKAdapter's
     can_use_tool, ObserveAdapter's PermissionRequest hook handling): a
-    structured question can never be auto-approved by the policy or the LLM
-    judge, no matter which adapter owns the session - "is this tool call
+    structured question can never be auto-approved by the policy, no matter
+    which adapter owns the session - "is this tool call
     safe to run" is the wrong question for it, since the real answer isn't
     "run it" or "don't", it's the phone's chosen option text, which only
     the human-prompt path knows how to carry back (see each adapter's
@@ -136,8 +131,8 @@ _MUTATION_FLAGS = re.compile(r"--fix\b|--write\b|(?<!\S)-w\b")
 # primitive - redirection is included via the single `>` character, which
 # matches both the truncating and appending forms. Any of these operators
 # means the string is no longer a single allowlisted invocation - refuse
-# auto-approval and let it fall through to the normal human/LLM-judge
-# prompt, same as any other unmatched command.
+# auto-approval and let it fall through to the phone's prompt, same as any
+# other unmatched command.
 _SHELL_CHAIN_OPERATORS = re.compile(r"[;&|`\n>]|\$\(")
 
 # File path patterns Edit/Write/MultiEdit must never auto-approve or match a
@@ -174,19 +169,15 @@ def is_denylisted(
     tool_name: str, tool_input: Optional[dict[str, Any]], cwd: Optional[str] = None
 ) -> bool:
     """True if this call must always prompt, no matter what - wins over
-    is_auto_approvable *and* the LLM judge unconditionally (can_use_tool
-    only ever consults the judge when `not is_denylisted(...)`).
+    is_auto_approvable and any "always allow" project rule unconditionally.
 
     For Edit/Write/MultiEdit this deliberately mirrors
     `_edit_is_auto_approvable`'s sensitive-path/inside-project check rather
-    than leaving it Bash-only: unlike Bash (where "not on the allowlist"
-    is a real gray area an LLM judge can usefully evaluate), an edit's
-    auto-approvability is already a binary safe/unsafe call with no gray
-    area in between - so "not auto-approvable" and "must always prompt"
-    are the same condition for these tools, and folding it in here is what
-    makes the "denylisted never reaches the judge" guarantee actually cover
-    a sensitive-file or outside-project edit instead of silently letting it
-    through to a probabilistic judge."""
+    than leaving it Bash-only: an edit's auto-approvability is a binary
+    safe/unsafe call with no gray area in between, so "not auto-approvable"
+    and "must always prompt" are the same condition for these tools, and
+    folding it in here keeps a sensitive-file or outside-project edit out of
+    every automatic path."""
     if tool_name == "Bash":
         if not isinstance(tool_input, dict):
             return False

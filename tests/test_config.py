@@ -453,10 +453,9 @@ def test_an_existing_config_db_with_the_old_schema_gains_codex_personal_api_key_
         "observe_scan_interval": 2.5,
         "observe_entrypoints": ["claude-desktop", "claude-vscode"],
         "observe_auto_approve": True,
-        "observe_llm_judge": False,
         "cli_path": "/usr/local/bin/claude-custom",
         "cli_env": {"ANTHROPIC_API_KEY": "sk-test"},
-        "risk_judge_use_api": False,
+        "digest_use_api": False,
         "active_account": "personal",
         "personal_oauth_token": "sk-ant-oat-pre-existing",
         "codex_active_account": "personal",
@@ -484,6 +483,37 @@ def test_an_existing_config_db_with_the_old_schema_gains_codex_personal_api_key_
     loaded = load_config(path)
     expected = CompanionConfig(**old_data)  # codex_personal_api_key defaults to None
     assert loaded == expected
+
+
+def test_a_table_with_the_removed_judge_columns_loads_and_saves_with_the_digest_switch_off(tmp_path):
+    """A database written while the AI judge existed has its two columns and no digest_use_api: it must load,
+    read the new switch as off, and save again."""
+    path = str(tmp_path / "session_registry.db")
+    old_fields = [f for f in config_module._CONFIG_FIELDS if f != "digest_use_api"]
+    columns = [*old_fields, "observe_llm_judge", "risk_judge_use_api"]
+    removed = ("observe_llm_judge", "risk_judge_use_api")
+    ddl = ", ".join(
+        f"{name} {'INTEGER' if name in removed else config_module._column_type(name)}" for name in columns
+    )
+    base = CompanionConfig(relay_url="ws://127.0.0.1:9000/ws/companion", device_token="pre-existing-token")
+    values = [config_module._to_column_value(name, getattr(base, name)) for name in old_fields] + [1, 1]
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(f"CREATE TABLE config (id INTEGER PRIMARY KEY CHECK (id = 1), {ddl})")
+        conn.execute(
+            f"INSERT INTO config (id, {', '.join(columns)}) VALUES (1, {', '.join('?' for _ in columns)})", values
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    loaded = load_config(path)
+    assert loaded.digest_use_api is False
+    assert loaded.device_token == "pre-existing-token"
+
+    loaded.observe_auto_approve = True
+    save_config(path, loaded)
+    assert load_config(path).observe_auto_approve is True
 
 
 def test_load_configs_own_default_parameter_points_at_the_shared_session_registry_path():

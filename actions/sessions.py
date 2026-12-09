@@ -79,7 +79,7 @@ async def on_set_session_auto_approve(ctx, adapter: Any, session_id: str, action
     # Only the observed-session adapter still has its own auto-approve; sessions this companion starts use
     # permission mode and model instead. Guarded explicitly rather than relying on adapters sharing a name.
     if adapter is ctx.observe_adapter:
-        adapter.set_session_auto_approve(session_id, action.get("auto_approve"), action.get("llm_judge"))
+        adapter.set_session_auto_approve(session_id, action.get("auto_approve"))
 
 
 async def on_set_session_permission_mode(ctx, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
@@ -130,8 +130,8 @@ async def handle_session_digest(ctx, adapter, session_id: str) -> None:
     if not events:
         adapter.emit_custom(session_id, "session_digest", available=False, text=None)
         return
-    # The same gating as sdk_adapter.py's risk_judge.get_api_client(), so digest.py's direct-API path is used.
-    api_client = digest.get_api_client() if ctx.config.risk_judge_use_api else None
+    # The direct-API path only when the user turned it on (CompanionConfig.digest_use_api).
+    api_client = digest.get_api_client() if ctx.config.digest_use_api else None
     # The one-shot CLI subprocess needs the same personal-account override a real session gets from
     # _effective_cli_env().
     text = await digest.generate_digest(events, api_client=api_client, env=ctx._effective_cli_env())
@@ -152,7 +152,7 @@ async def handle_compose_digest(
     "_observe_settings" convention - rather than through an adapter's
     emit_custom, which requires an already-connected real session."""
     summaries = session_summaries or []
-    api_client = digest.get_api_client() if ctx.config.risk_judge_use_api else None
+    api_client = digest.get_api_client() if ctx.config.digest_use_api else None
     text = await digest.compose_cross_session_digest(summaries, api_client=api_client)
     event = {
         "session_id": "_cross_session_digest",

@@ -68,7 +68,7 @@ def test_configure_written_config_round_trips_through_load_config(tmp_path):
     assert loaded.device_token == "tok-abc123"
 
 
-def test_configure_defaults_observe_auto_approve_and_llm_judge_off(tmp_path):
+def test_configure_defaults_observe_auto_approve_and_the_digest_api_off(tmp_path):
     config_path = tmp_path / "config.json"
     main(
         [
@@ -84,7 +84,7 @@ def test_configure_defaults_observe_auto_approve_and_llm_judge_off(tmp_path):
 
     loaded = load_config(str(config_path))
     assert loaded.observe_auto_approve is False
-    assert loaded.observe_llm_judge is False
+    assert loaded.digest_use_api is False
 
 
 def test_run_delegates_to_the_daemon_main_with_the_given_config_path(monkeypatch, tmp_path):
