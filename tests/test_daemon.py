@@ -1071,6 +1071,28 @@ async def test_start_session_action_echoes_client_request_id_through(running_dae
 
 
 @pytest.mark.asyncio
+async def test_a_repeated_start_session_request_starts_nothing_more(running_daemon, phone_token):
+    """The relay counts a start once per request id and forwards a repeat free, so a repeat must not start a
+    second session, whether it is a retry after a lost ack or a reused id once the day's starts are spent."""
+    daemon, port, fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        start = {"kind": "start_session", "cwd": "/tmp/some-repo", "client_request_id": "req-once"}
+        await phone.send_action(start)
+        assert (await phone.next_event())["type"] == "session_started"
+
+        await phone.send_action(start)
+        await phone.send_action({**start, "client_request_id": "req-twice"})
+        event = await phone.next_event()
+        assert event["type"] == "session_started"
+        assert event["data"]["client_request_id"] == "req-twice"
+        assert len(daemon.sdk_adapter.discover_sessions()) == 2
+        assert len(fake_clients) == 2
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
 async def test_start_session_action_with_agent_codex_echoes_client_request_id_through(
     running_daemon_with_codex, phone_token
 ):

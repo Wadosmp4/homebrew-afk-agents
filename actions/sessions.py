@@ -13,6 +13,9 @@ from .. import digest, history, permission_rules, session_registry
 
 logger = logging.getLogger(__name__)
 
+# More than a day's starts from any phone: a repeat only matters within the relay's daily allowance window.
+STARTED_REQUESTS_KEPT = 512
+
 
 async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
     # "claude_code" is the default so a caller that sends no `agent` behaves as it always did. An unknown
@@ -24,6 +27,17 @@ async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action
             "rejected start_session agent %r: must be one of %r", agent, sorted(ctx._session_starters)
         )
         return
+    request_id = action.get("client_request_id")
+    if isinstance(request_id, str) and request_id:
+        if request_id in ctx._started_requests:
+            # The first start's session_started is stored by the relay and replayed, so the phone still learns of it.
+            logger.info("start_session repeated for a request already started; starting nothing")
+            return
+        ctx._started_requests[request_id] = None
+        while len(ctx._started_requests) > STARTED_REQUESTS_KEPT:
+            ctx._started_requests.popitem(last=False)
+    else:
+        request_id = None
     try:
         await ctx._start_session_for_agent(
             ws,
@@ -37,6 +51,9 @@ async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action
             client_request_id=action.get("client_request_id"),
         )
     except Exception:
+        # A start that failed may be tried again under the same id.
+        if request_id is not None:
+            ctx._started_requests.pop(request_id, None)
         logger.exception("start_session failed for action %r", action)
 
 

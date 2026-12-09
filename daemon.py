@@ -286,6 +286,10 @@ class CompanionDaemon:
             "claude_code": self._connect_claude_session,
             "codex": self._connect_codex_session,
         }
+        # The phone's client_request_id of each recent start_session, so a repeat starts nothing: the relay counts a
+        # start once per id and forwards a repeat free, which is a retry after a lost ack, or an attempt at a free
+        # start once the day's allowance is spent.
+        self._started_requests: OrderedDict[str, None] = OrderedDict()
         self._branch_switch_lock = asyncio.Lock()
         self._action_handlers = self._build_action_handlers()
         self._session_handlers = self._build_session_handlers()
