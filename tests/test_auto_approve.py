@@ -373,13 +373,28 @@ def test_an_ordinary_in_project_edit_is_not_denylisted(tmp_path):
         "git status && env",
         "sqlite3 ~/.config/afk-agents/session_registry.db .dump",
         "cat /Users/someone/.config/afk-agents/config.json",
+        "cd ~/.config/afk-agents && cat config.json",
+        'cd "$HOME/.config/afk-agents/"; ls',
+        "cat ~/.config/afk-agents/conf*",
+        "cat ~/.config/afk-agents/*",
+        "head ~/.config/afk-agents/?ession_registry.db",
     ],
 )
 def test_commands_that_would_show_credentials_always_prompt(command):
     assert is_denylisted("Bash", {"command": command}) is True
 
 
-@pytest.mark.parametrize("command", ["env FOO=1 npm test", "ls env/", "cat .config/afk-agents/attachments/s/a.png"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env FOO=1 npm test",
+        "ls env/",
+        "cat .config/afk-agents/attachments/s/a.png",
+        "ls ~/.config/afk-agents/attachments/s/*.png",
+        "cd ~/.config/afk-agents/attachments/s && ls",
+        "cd ~/Projects/afk-agents && cat companion/config.py",
+    ],
+)
 def test_ordinary_commands_are_not_mistaken_for_reading_credentials(command):
     assert is_denylisted("Bash", {"command": command}) is False
 

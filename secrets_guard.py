@@ -20,6 +20,9 @@ _COMMAND_PATTERNS = [
     # `env` on its own lists the environment; `env NAME=value command` only runs a command.
     re.compile(r"(^|[;&|(]\s*)env\s*($|[;&|>)])"),
     re.compile(r"\.config/afk-agents/(" + "|".join(re.escape(p) for p in _SECRET_FILE_PREFIXES) + ")"),
+    # Entering the folder, or naming its files by wildcard, reaches them without spelling a name.
+    re.compile(r"\bcd\s+\S*\.config/afk-agents/?[\"']?\s*($|[;&|)])"),
+    re.compile(r"\.config/afk-agents/[^\s/]*[*?\[{]"),
 ]
 
 
@@ -34,6 +37,10 @@ def deny_rules(config_path: str = DEFAULT_SESSION_REGISTRY_PATH) -> list[str]:
     rules += [f"Bash(security {sub}:*)" for sub in _KEYCHAIN_SUBCOMMANDS]
     rules += ["Bash(printenv:*)", "Bash(env)"]
     rules += [f"Bash(*{os.path.basename(config_dir)}/{name}*)" for name in names]
+    # The folder with its parent, so that a checkout that happens to share the folder's name is left alone.
+    folder = "/".join(config_dir.split(os.sep)[-2:])
+    rules += [f"Bash(cd *{folder})", f"Bash(cd *{folder}/)"]
+    rules += [f"Bash(*{folder}/{first}*)" for first in sorted({name[0] for name in names})]
     return rules
 
 

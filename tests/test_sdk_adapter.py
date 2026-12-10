@@ -1806,4 +1806,7 @@ async def test_a_started_session_is_told_not_to_read_the_companions_credentials(
     assert "Edit(//Users/someone/.config/afk-agents/config.json*)" in rules
     assert "Bash(security find-generic-password:*)" in rules
     assert {"Bash(printenv:*)", "Bash(env)"} <= set(rules)
+    # Entering the folder, or naming its files by wildcard, would get past the rules above.
+    assert {"Bash(cd *.config/afk-agents)", "Bash(cd *.config/afk-agents/)"} <= set(rules)
+    assert {"Bash(*.config/afk-agents/c*)", "Bash(*.config/afk-agents/s*)"} <= set(rules)
     assert not any("attachments" in rule for rule in rules)
