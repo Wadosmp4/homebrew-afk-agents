@@ -52,6 +52,7 @@ import os
 import pathlib
 import random
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 from uuid import uuid4
@@ -1243,10 +1244,37 @@ class CompanionDaemon:
             pass
 
 
+SETUP_POLL_SECONDS = 5.0
+
+
+def wait_for_config(
+    config_path: str,
+    poll_seconds: float = SETUP_POLL_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> CompanionConfig:
+    """The config, waiting for `afk-agents setup` to write it if there is none yet.
+
+    Homebrew installs the background service before the computer is paired. Exiting here would make launchd and
+    systemd restart the daemon in a tight loop until setup runs; waiting keeps the service running and lets it start
+    working as soon as setup finishes, without a restart."""
+    announced = False
+    while True:
+        try:
+            return load_config(config_path)
+        except FileNotFoundError:
+            if not announced:
+                logger.info("Not set up yet - waiting for `afk-agents setup` to pair this computer")
+                announced = True
+            sleep(poll_seconds)
+
+
 def main(config_path: Optional[str] = None, status_socket_path: Optional[str] = None) -> None:
     logging.basicConfig(level=logging.INFO)
     resolved_config_path = config_path or DEFAULT_SESSION_REGISTRY_PATH
-    config = load_config(resolved_config_path)
+    try:
+        config = wait_for_config(resolved_config_path)
+    except KeyboardInterrupt:
+        return
     daemon = CompanionDaemon(config, config_path=resolved_config_path, status_socket_path=status_socket_path)
     try:
         asyncio.run(daemon.run())
