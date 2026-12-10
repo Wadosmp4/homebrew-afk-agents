@@ -3,8 +3,7 @@
 # hence the relay dependency here, not in requirements.txt.
 -r requirements.txt
 -r ../relay/requirements.txt
-pytest>=8.0,<9.0
-pytest-asyncio>=0.23,<1.0
+-r ../relay/requirements-dev.txt
 # Multi-Agent Adapter plan (009), U3: test_codex_adapter.py imports
 # openai_codex.generated/openai_codex.models at module level to construct
 # realistic notification/item dataclasses (not lazily, unlike
