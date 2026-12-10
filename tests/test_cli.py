@@ -20,7 +20,8 @@ import uuid
 import pytest
 
 import companion.cli as cli
-from companion.cli import main
+from companion.cli import _derive_ws_url, main
+from companion.invite import check_ws_url
 from companion.config import load_config
 
 
@@ -837,3 +838,23 @@ def test_precheck_reports_unreachable_on_a_malformed_response(capsys):
     out = capsys.readouterr().out.lower()
     assert "unreachable" in out
 
+
+
+# A token sent over plain HTTP or ws:// can be read on the way, so only this machine's own addresses may use them.
+@pytest.mark.parametrize("url", ["http://example.com", "http://192.168.1.20:8000", "http://localhost.evil.example"])
+def test_a_plain_http_address_is_refused_unless_it_is_this_machine(url):
+    with pytest.raises(ValueError, match="https"):
+        _derive_ws_url(url)
+
+
+@pytest.mark.parametrize("url", ["ws://example.com/ws/companion", "ws://10.0.0.5:8000/ws/companion"])
+def test_a_plain_websocket_address_is_refused_unless_it_is_this_machine(url):
+    with pytest.raises(ValueError, match="wss"):
+        check_ws_url(url)
+
+
+@pytest.mark.parametrize(
+    "url", ["wss://relay.example.com/ws/companion", "ws://127.0.0.1:8000/ws/companion", "ws://localhost:8765/ws/companion"]
+)
+def test_a_secure_or_local_websocket_address_is_accepted(url):
+    assert check_ws_url(url) == url

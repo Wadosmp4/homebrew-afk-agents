@@ -68,9 +68,10 @@ import time
 import urllib.error
 import urllib.request
 from typing import Optional, Sequence
+from urllib.parse import urlsplit
 
 from . import hook_bridge, updater
-from .invite import looks_like_invite, parse_invite
+from .invite import check_ws_url, is_local_host, looks_like_invite, parse_invite
 from .config import (
     CompanionConfig,
     DEFAULT_RELAY_URL,
@@ -83,9 +84,26 @@ from .daemon import DEFAULT_STATUS_SOCKET_PATH, main as run_daemon
 
 DEFAULT_PAIR_TIMEOUT_SECONDS = 300.0  # matches the relay's own PAIRING_CODE_TTL_SECONDS
 DEFAULT_PAIR_POLL_INTERVAL_SECONDS = 2.0
+# The relay refuses a longer computer name, and a hostname can be longer.
+MAX_LABEL_CHARS = 100
+
+
+def _usable_address(relay_url: str) -> bool:
+    """Checked before anything is sent: a code or token must not leave this computer unencrypted."""
+    try:
+        _derive_ws_url(relay_url)
+    except ValueError as exc:
+        print(f"Cannot use that address: {exc}")
+        return False
+    return True
 
 
 def _configure(args: argparse.Namespace) -> None:
+    try:
+        check_ws_url(args.relay_url)
+    except ValueError as exc:
+        print(f"Cannot use that address: {exc}")
+        raise SystemExit(1) from None
     save_config(
         args.config_path,
         CompanionConfig(relay_url=args.relay_url, device_token=args.device_token),
@@ -105,8 +123,10 @@ def _derive_ws_url(relay_http_url: str) -> str:
     base = relay_http_url.rstrip("/")
     if base.startswith("https://"):
         ws_base = "wss://" + base[len("https://"):]
-    elif base.startswith("http://"):
+    elif base.startswith("http://") and is_local_host(urlsplit(base).hostname):
         ws_base = "ws://" + base[len("http://"):]
+    elif base.startswith("http://"):
+        raise ValueError(f"the relay address must use https:// (http:// only for this computer), got: {relay_http_url!r}")
     else:
         raise ValueError(f"--relay-url must start with http:// or https://, got: {relay_http_url!r}")
     return f"{ws_base}/ws/companion"
@@ -230,7 +250,9 @@ def _request_and_await_companion_approval(
 
 def _pair(args: argparse.Namespace) -> None:
     relay_url = args.relay_url.rstrip("/")
-    label = args.label or socket.gethostname()
+    if not _usable_address(relay_url):
+        return
+    label = args.label or socket.gethostname()[:MAX_LABEL_CHARS]
 
     approved = _request_and_await_companion_approval(
         relay_url, label, args.timeout, args.poll_interval, args.config_path
@@ -465,10 +487,12 @@ def _setup(args: argparse.Namespace) -> None:
         print("No address known for this code - ask for the full invitation code.")
         return
     relay_url = relay_url.rstrip("/")
+    if not _usable_address(relay_url):
+        return
 
     if code is None:
         # No one-time code: an already-paired phone vouches for this computer, same as `pair`.
-        label = args.label or socket.gethostname()
+        label = args.label or socket.gethostname()[:MAX_LABEL_CHARS]
         approved = _request_and_await_companion_approval(
             relay_url, label, DEFAULT_PAIR_TIMEOUT_SECONDS, DEFAULT_PAIR_POLL_INTERVAL_SECONDS, args.config_path
         )

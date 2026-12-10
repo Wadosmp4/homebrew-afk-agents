@@ -24,9 +24,27 @@ class Invite:
     code: Optional[str] = None
 
 
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def is_local_host(host: Optional[str]) -> bool:
+    """Whether traffic to `host` stays on this machine, the one case where it may travel unencrypted."""
+    return host in _LOCAL_HOSTS
+
+
+def check_ws_url(url: str) -> str:
+    """The daemon's own address: wss://, or ws:// to this machine. The device token travels on this connection."""
+    parts = urlsplit(url)
+    if parts.scheme == "wss" and parts.hostname:
+        return url
+    if parts.scheme == "ws" and is_local_host(parts.hostname):
+        return url
+    raise ValueError(f"the relay address must start with wss:// (ws:// only for this computer), got: {url!r}")
+
+
 def _check_url(url: str) -> str:
     parts = urlsplit(url)
-    local = parts.hostname in ("localhost", "127.0.0.1", "::1")
+    local = is_local_host(parts.hostname)
     if parts.scheme not in ("https", "http") or not parts.hostname or parts.username or parts.password:
         raise ValueError("the invitation does not contain a valid address")
     if parts.scheme == "http" and not local:

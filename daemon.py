@@ -59,6 +59,7 @@ from uuid import uuid4
 import websockets
 
 from . import attachments, history, projects, session_registry
+from .invite import check_ws_url
 from .actions import attachments as attachment_actions
 from .actions import files_git, merge_handlers
 from .actions import projects as project_actions
@@ -1247,6 +1248,11 @@ def main(config_path: Optional[str] = None, status_socket_path: Optional[str] = 
     logging.basicConfig(level=logging.INFO)
     resolved_config_path = config_path or DEFAULT_SESSION_REGISTRY_PATH
     config = load_config(resolved_config_path)
+    try:
+        check_ws_url(config.relay_url)
+    except ValueError as exc:
+        logger.error("Not connecting: %s", exc)
+        raise SystemExit(1) from None
     daemon = CompanionDaemon(config, config_path=resolved_config_path, status_socket_path=status_socket_path)
     try:
         asyncio.run(daemon.run())
