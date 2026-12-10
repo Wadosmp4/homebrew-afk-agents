@@ -444,3 +444,31 @@ def test_a_pasted_image_without_a_note_is_one_user_message_with_an_image(tmp_pat
             },
         }
     ]
+
+
+# A session id arrives from a phone and becomes part of a path.
+def _canary(tmp_path):
+    projects_dir = tmp_path / "claude-projects"
+    (projects_dir / "-a").mkdir(parents=True)
+    outside = tmp_path / "elsewhere" / "file.jsonl"
+    _write_transcript(outside, [{"type": "user", "cwd": "/x", "message": {"role": "user", "content": "CANARY"}}])
+    return projects_dir, outside
+
+
+@pytest.mark.parametrize(
+    "session_id",
+    ["../../elsewhere/file", "{absolute}", "..", "a/b", "a\\b", "a\x00b", "", "x" * 65],
+)
+def test_a_malformed_session_id_selects_no_file(tmp_path, session_id):
+    projects_dir, outside = _canary(tmp_path)
+    session_id = session_id.format(absolute=str(outside.with_suffix("")))
+
+    assert read_session_history(session_id, str(projects_dir)) is None
+    assert find_transcript_cwd(session_id, str(projects_dir)) is None
+
+
+def test_a_transcript_that_links_outside_the_projects_directory_is_not_read(tmp_path):
+    projects_dir, outside = _canary(tmp_path)
+    (projects_dir / "-a" / "linked.jsonl").symlink_to(outside)
+
+    assert read_session_history("linked", str(projects_dir)) is None

@@ -11,6 +11,7 @@ from typing import Optional
 import websockets
 
 from .. import folder_search, history, projects
+from ..attachments import is_valid_id
 from .common import _redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,11 @@ async def handle_read_session_history(
     computer is never refused, since its dashboard reads its history too."""
     if not session_id:
         logger.warning("read_session_history action missing session_id")
+        return
+    if not is_valid_id(session_id):
+        # Still answered, with nothing in it, so the phone is not left waiting.
+        logger.warning("read_session_history action with a malformed session_id")
+        await _send_history(ctx, ws, str(session_id)[:64], [], withheld=False)
         return
     if await _withheld(ctx, session_id):
         await _send_history(ctx, ws, session_id, [], withheld=True)

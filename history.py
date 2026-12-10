@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .adapters.events import truncate_tool_result_content
-from .attachments import ATTACHMENT_NOTE_HEADER, attachment_kind, parse_attachment_note
+from .attachments import ATTACHMENT_NOTE_HEADER, attachment_kind, is_valid_id, parse_attachment_note
 from .projects import DEFAULT_PROJECTS_DIR
 
 _CWD_SCAN_MAX_LINES = 50  # see companion/projects.py's identical constant for why line count, not bytes
@@ -77,9 +77,22 @@ def list_project_sessions(project_path: str, projects_dir: Optional[str] = None)
 def _find_transcript(session_id: str, root: Path) -> Optional[Path]:
     """Session ids are unique UUIDs, so which project subdirectory holds
     this one doesn't need to be known ahead of time - shared by
-    read_session_history and find_transcript_cwd."""
+    read_session_history and find_transcript_cwd.
+
+    The id comes from the phone and becomes a path, so it is held to a plain
+    id and the file it names must really be under `root`: a symlink can
+    point anywhere whatever the id looks like."""
+    if not is_valid_id(session_id):
+        return None
+    resolved_root = root.resolve()
     return next(
-        (p / f"{session_id}.jsonl" for p in root.iterdir() if p.is_dir() and (p / f"{session_id}.jsonl").is_file()),
+        (
+            candidate
+            for p in root.iterdir()
+            if p.is_dir()
+            and (candidate := p / f"{session_id}.jsonl").is_file()
+            and candidate.resolve().is_relative_to(resolved_root)
+        ),
         None,
     )
 
