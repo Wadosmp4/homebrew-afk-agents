@@ -122,7 +122,7 @@ def _parse_porcelain_z(output: str, prefix: str) -> list[tuple[str, str]]:
 
 
 def _is_tracked(cwd: str, path: str) -> bool:
-    return _run_git(cwd, "ls-files", "--error-unmatch", "--", path).returncode == 0
+    return _run_git(cwd, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", path).returncode == 0
 
 
 def _listed_files(cwd: str) -> list[str]:
@@ -290,31 +290,39 @@ class GitDiff:
     is_binary: bool = False
     diff: Optional[str] = None
     truncated: bool = False  # the diff was cut at MAX_DIFF_CHARS
+    # Set when the path was refused; one of PathValidation's reasons.
+    reason: Optional[str] = None
 
     def to_dict(self) -> dict:
-        return {"is_git_repo": self.is_git_repo, "is_binary": self.is_binary, "diff": self.diff, "truncated": self.truncated}
+        return {
+            "is_git_repo": self.is_git_repo,
+            "is_binary": self.is_binary,
+            "diff": self.diff,
+            "truncated": self.truncated,
+            "reason": self.reason,
+        }
 
 
 def get_diff(cwd: str, path: str) -> GitDiff:
-    """R16: the unified diff for one changed file, including an untracked file (diffed against `/dev/null` via
-    `--no-index`). A file with no changes has no diff (`diff=None`).
+    """The unified diff for one changed file, including an untracked file (diffed against `/dev/null` via
+    `--no-index`) and a deleted one. A file with no changes has no diff (`diff=None`). A diff carries file content,
+    so the path passes the same containment and membership rules as reading the file; a refusal sets `reason`.
 
     A binary file is reported as changed (is_binary=True) without attempting to render a text diff - git's own
     `Binary files differ` line is the signal, not a heuristic on the path or content."""
-    # `diff HEAD` against a path outside any repository just fails harmlessly, so it can start at the same time
-    # as the is-a-repo check and be used only once that passes.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        is_repo_future = executor.submit(_is_git_repo, cwd)
-        tracked_future = executor.submit(_run_git, cwd, "diff", "HEAD", "--", path)
-        if not is_repo_future.result():
-            return GitDiff(is_git_repo=False)
-        tracked = tracked_future.result()
+    if not _is_git_repo(cwd):
+        return GitDiff(is_git_repo=False)
+    validation = _validate_session_path(cwd, path, allow_deleted=True)
+    if not validation.ok:
+        return GitDiff(is_git_repo=True, reason=validation.reason)
+    relative = os.path.relpath(validation.resolved_path, os.path.realpath(cwd))
 
-    output = tracked.stdout
-    if not output.strip() and not _is_tracked(cwd, path):
+    # --literal-pathspecs: the phone names one file, never a glob or a `:(top)` pattern that reaches elsewhere.
+    output = _run_git(cwd, "--literal-pathspecs", "diff", "HEAD", "--", relative).stdout
+    if not output.strip() and not _is_tracked(cwd, relative):
         # Not tracked, so a brand-new file: diff against nothing so it still gets a real unified diff. A TRACKED
         # file with an empty diff is simply unchanged and must not be shown as entirely new.
-        output = _run_git(cwd, "diff", "--no-index", "--", "/dev/null", path).stdout
+        output = _run_git(cwd, "diff", "--no-index", "--", "/dev/null", relative).stdout
 
     if "Binary files" in output or "\x00" in output:
         return GitDiff(is_git_repo=True, is_binary=True)
@@ -344,7 +352,7 @@ def _status_kind_for_path(cwd: str, relative_path: str) -> Optional[str]:
     changed at all (not a git repo, untracked-but-ignored, or unchanged) -
     the same "not changed" shape get_status's own empty lists give a
     caller when cwd isn't a repo."""
-    result = _run_git(cwd, "status", "--porcelain", "--", relative_path)
+    result = _run_git(cwd, "--literal-pathspecs", "status", "--porcelain", "--", relative_path)
     for line in result.stdout.splitlines():
         classified = _classify_porcelain_line(line)
         if classified is not None:
@@ -352,16 +360,17 @@ def _status_kind_for_path(cwd: str, relative_path: str) -> Optional[str]:
     return None
 
 
-def _validate_session_path(cwd: str, path: str) -> PathValidation:
-    """Shared by get_file_content and write_session_file: a path must stay inside the session's own working
-    directory (containment) and be part of the project (membership) before either read or write touches it.
+def _validate_session_path(cwd: str, path: str, *, allow_deleted: bool = False) -> PathValidation:
+    """Shared by get_file_content, write_session_file and get_diff: a path must stay inside the session's own working
+    directory (containment) and be part of the project (membership) before any of them touches it.
 
     Containment resolves the path (a relative one is joined with `cwd` first, an absolute one is taken as is)
     and requires the result to be `cwd` or below it, so `..` and a symlink that leaves the folder are refused.
 
     Membership: never inside `.git`; and in a git repository a file git tracks or would track (so ignored files
     such as `.env` are out), outside one a file not under a skipped folder (node_modules and the like). A tracked
-    file that is gone from disk is reported as "deleted", not as missing from the project."""
+    file that is gone from disk is reported as "deleted", not as missing from the project - except with
+    `allow_deleted`, which a diff uses because the removed lines are exactly what it is asked to show."""
     try:
         resolved_cwd = os.path.realpath(cwd)
         resolved_path = os.path.realpath(path if os.path.isabs(path) else os.path.join(cwd, path))
@@ -376,7 +385,11 @@ def _validate_session_path(cwd: str, path: str) -> PathValidation:
 
     if _is_git_repo(cwd):
         if _status_kind_for_path(cwd, relative) == "deleted":
-            return PathValidation(ok=False, reason="deleted")
+            if not allow_deleted:
+                return PathValidation(ok=False, reason="deleted")
+            # Gone from disk, so there is nothing left to resolve; git reporting it deleted shows it was tracked.
+            if not os.path.lexists(resolved_path):
+                return PathValidation(ok=True, resolved_path=resolved_path)
         if relative not in _listed_files(cwd):
             return PathValidation(ok=False, reason="not_in_project")
     elif _in_skipped_folder(relative):

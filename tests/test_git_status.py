@@ -1013,3 +1013,60 @@ def test_status_in_a_repository_without_commits_counts_new_files(tmp_path):
     status = get_status(str(repo_dir))
 
     assert status.line_counts == {"a.txt": {"additions": 2, "deletions": 0}}
+
+
+# The diff action answers a phone, so it has to hold the same line as reading a file: nothing outside the session's
+# folder and nothing git ignores.
+@pytest.mark.parametrize("via", ["relative", "absolute", "symlink"])
+def test_diff_never_returns_a_file_outside_the_session_folder(repo, tmp_path, via):
+    canary = tmp_path / "canary.txt"
+    canary.write_text("CANARY-SECRET\n")
+    if via == "symlink":
+        (repo / "link.txt").symlink_to(canary)
+    path = {"relative": "../canary.txt", "absolute": str(canary), "symlink": "link.txt"}[via]
+
+    diff = get_diff(str(repo), path)
+
+    assert "CANARY-SECRET" not in (diff.diff or "")
+    assert diff.diff is None
+    assert diff.reason == "path_escape"
+
+
+def test_diff_never_returns_an_ignored_file(repo):
+    (repo / ".gitignore").write_text(".env\n")
+    (repo / ".env").write_text("CANARY-SECRET\n")
+
+    diff = get_diff(str(repo), ".env")
+
+    assert diff.diff is None
+    assert diff.reason == "not_in_project"
+
+
+def test_diff_does_not_treat_the_path_as_a_git_pattern(repo, tmp_path):
+    sub = repo / "sub"
+    sub.mkdir()
+    (repo / "outside_the_session.txt").write_text("CANARY-SECRET\n")
+    _git(repo, "add", "outside_the_session.txt")
+    _git(repo, "commit", "-q", "-m", "add")
+    (repo / "outside_the_session.txt").unlink()
+
+    diff = get_diff(str(sub), ":(top)outside_the_session.txt")
+
+    assert diff.diff is None
+    assert diff.reason is not None
+
+
+def test_diff_of_a_deleted_tracked_file_still_works_while_reading_it_is_still_refused(repo):
+    (repo / "committed.txt").unlink()
+
+    diff = get_diff(str(repo), "committed.txt")
+
+    assert "-original" in diff.diff
+    assert diff.reason is None
+    assert get_file_content(str(repo), "committed.txt").reason == "deleted"
+
+
+def test_diff_of_a_file_removed_with_git_rm_still_works(repo):
+    _git(repo, "rm", "-q", "committed.txt")
+
+    assert "-original" in get_diff(str(repo), "committed.txt").diff
