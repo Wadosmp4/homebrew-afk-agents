@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -11,7 +12,6 @@ import os
 import time
 import uuid
 
-import mcp.types as mcp_types
 import pytest
 
 from companion.adapters.events import Event
@@ -94,21 +94,35 @@ def test_the_session_gets_the_afk_server_and_only_its_tool_is_pre_allowed(adapte
     assert options.mcp_servers["afk"]["name"] == "afk"
 
 
+@contextlib.asynccontextmanager
+async def _mcp_client(server):
+    """A real MCP client connected to the server in memory, so the test goes through the protocol rather than the
+    server's handler table, whose shape differs between mcp 1.x and 2.x. The companion's pins allow both: 2.x has
+    `mcp.client.Client`, 1.x only the in-memory session helper."""
+    try:
+        from mcp.client import Client
+    except ImportError:
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        async with create_connected_server_and_client_session(server) as session:
+            yield session
+    else:
+        async with Client(server) as client:
+            yield client
+
+
 async def test_the_tool_is_reachable_through_the_mcp_server(adapter, project):
     (project / "notes.txt").write_text("hello")
     server = adapter.clients[0].options.mcp_servers["afk"]["instance"]
-    listed = await server.request_handlers[mcp_types.ListToolsRequest](mcp_types.ListToolsRequest(method="tools/list"))
-    (send_tool,) = listed.root.tools
-    assert send_tool.name == "send_to_phone"
-    assert set(send_tool.inputSchema["properties"]) == {"path", "caption"}
-    assert send_tool.inputSchema["required"] == ["path"]
-    assert "send" in send_tool.description.lower() and "phone" in send_tool.description.lower()
-    result = await server.request_handlers[mcp_types.CallToolRequest](
-        mcp_types.CallToolRequest(
-            method="tools/call", params=mcp_types.CallToolRequestParams(name="send_to_phone", arguments={"path": "notes.txt"})
-        )
-    )
-    assert result.root.isError is False
+    async with _mcp_client(server) as client:
+        # Dumped in the protocol's own field names: mcp 2.x renamed the Python attributes (inputSchema -> input_schema).
+        (send_tool,) = [tool.model_dump(by_alias=True) for tool in (await client.list_tools()).tools]
+        result = (await client.call_tool("send_to_phone", {"path": "notes.txt"})).model_dump(by_alias=True)
+    assert send_tool["name"] == "send_to_phone"
+    assert set(send_tool["inputSchema"]["properties"]) == {"path", "caption"}
+    assert send_tool["inputSchema"]["required"] == ["path"]
+    assert "send" in send_tool["description"].lower() and "phone" in send_tool["description"].lower()
+    assert result["isError"] is False
     assert _types(_events(adapter)) == ["file_offer"]
 
 
