@@ -341,6 +341,20 @@ def test_pairing_code_prints_only_the_code_by_default(monkeypatch, tmp_path, cap
     assert "Relay address" not in out
 
 
+@pytest.mark.parametrize("command", ["pairing-code", "setup"])
+def test_a_saved_unencrypted_address_is_never_sent_the_token(monkeypatch, tmp_path, capsys, command):
+    sent = []
+    monkeypatch.setattr(cli, "_request_phone_pairing_code", lambda url, token: sent.append(url))
+    config_path = tmp_path / "config.json"
+    _write_config(config_path, relay_url="ws://192.168.1.10:8000/ws/companion")
+
+    with pytest.raises(SystemExit):
+        main([command, "--config-path", str(config_path)])
+
+    assert sent == []
+    assert "wss://" in capsys.readouterr().out
+
+
 def test_pairing_code_prints_the_address_too_when_asked(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli, "_request_phone_pairing_code", lambda url, token: {"code": "482913", "expires_at": "later"})
     config_path = tmp_path / "config.json"

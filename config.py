@@ -194,7 +194,7 @@ def _from_column_value(name: str, value: Any) -> Any:
 def _row_to_config(row: tuple) -> CompanionConfig:
     data = {name: _from_column_value(name, value) for name, value in zip(_CONFIG_FIELDS, row)}
     # Nothing may set environment variables for the Claude process, so entries stored by an earlier version are
-    # left where they are and never applied.
+    # never applied, and the next save clears them.
     data["cli_env"] = {}
     return CompanionConfig(**data)
 

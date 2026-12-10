@@ -99,6 +99,17 @@ def _usable_address(relay_url: str) -> bool:
     return True
 
 
+def _saved_http_url(config: CompanionConfig) -> str:
+    """The configured address for a request that carries the device token. A computer set up before unencrypted
+    addresses were refused can still hold one."""
+    try:
+        check_ws_url(config.relay_url)
+    except ValueError as exc:
+        print(f"Cannot use the saved address: {exc}")
+        raise SystemExit(1) from None
+    return _derive_http_url(config.relay_url)
+
+
 def _configure(args: argparse.Namespace) -> None:
     try:
         check_ws_url(args.relay_url)
@@ -275,7 +286,7 @@ def _pair(args: argparse.Namespace) -> None:
     relay_url = args.relay_url.rstrip("/")
     if not _usable_address(relay_url):
         return
-    label = args.label or socket.gethostname()[:MAX_LABEL_CHARS]
+    label = (args.label or socket.gethostname())[:MAX_LABEL_CHARS]
 
     approved = _request_and_await_companion_approval(
         relay_url, label, args.timeout, args.poll_interval, args.config_path
@@ -323,7 +334,7 @@ def _pairing_code(args: argparse.Namespace) -> None:
         print("Run `afk-agents setup` first.")
         return
 
-    relay_url = _derive_http_url(config.relay_url)
+    relay_url = _saved_http_url(config)
     _print_phone_pairing_code(relay_url, config.device_token, getattr(args, "show_relay", False))
 
 
@@ -472,7 +483,7 @@ def _setup(args: argparse.Namespace) -> None:
         config = None
 
     if config is not None:
-        relay_url = _derive_http_url(config.relay_url)
+        relay_url = _saved_http_url(config)
         _print_phone_pairing_code(relay_url, config.device_token, getattr(args, "show_relay", False))
         return
 
@@ -515,7 +526,7 @@ def _setup(args: argparse.Namespace) -> None:
 
     if code is None:
         # No one-time code: an already-paired phone vouches for this computer, same as `pair`.
-        label = args.label or socket.gethostname()[:MAX_LABEL_CHARS]
+        label = (args.label or socket.gethostname())[:MAX_LABEL_CHARS]
         approved = _request_and_await_companion_approval(
             relay_url, label, DEFAULT_PAIR_TIMEOUT_SECONDS, DEFAULT_PAIR_POLL_INTERVAL_SECONDS, args.config_path
         )

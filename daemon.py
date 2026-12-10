@@ -605,6 +605,9 @@ class CompanionDaemon:
                     router.on_transfer_error(
                         message.get("transfer_id"), message.get("detail"), limit=message.get("limit")
                     )
+                elif kind == "error":
+                    # What this computer sent was refused (an event over the rate limit is dropped for good).
+                    logger.warning("the relay refused a message: %s", str(message.get("detail"))[:64])
                 elif kind == "plan":
                     # Applied here, in arrival order, so an action read after it already sees the new plan.
                     if self.plan_state.update(message):
