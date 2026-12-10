@@ -359,3 +359,45 @@ def test_an_ordinary_in_project_edit_is_not_denylisted(tmp_path):
     (tmp_path / "src").mkdir()
     target = tmp_path / "src" / "app.py"
     assert is_denylisted("Edit", {"file_path": str(target)}, str(tmp_path)) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "security find-generic-password -s afk-agents -w",
+        "security dump-keychain",
+        "printenv",
+        "printenv ANTHROPIC_API_KEY",
+        "env",
+        "env | grep TOKEN",
+        "git status && env",
+        "sqlite3 ~/.config/afk-agents/session_registry.db .dump",
+        "cat /Users/someone/.config/afk-agents/config.json",
+    ],
+)
+def test_commands_that_would_show_credentials_always_prompt(command):
+    assert is_denylisted("Bash", {"command": command}) is True
+
+
+@pytest.mark.parametrize("command", ["env FOO=1 npm test", "ls env/", "cat .config/afk-agents/attachments/s/a.png"])
+def test_ordinary_commands_are_not_mistaken_for_reading_credentials(command):
+    assert is_denylisted("Bash", {"command": command}) is False
+
+
+@pytest.mark.parametrize(
+    "tool, tool_input",
+    [
+        ("Read", {"file_path": "~/.config/afk-agents/session_registry.db"}),
+        ("Read", {"file_path": "~/.config/afk-agents/config.json.migrated"}),
+        ("Grep", {"pattern": "token", "path": "~/.config/afk-agents"}),
+        ("Glob", {"pattern": "*", "path": "~/.config/afk-agents"}),
+    ],
+)
+def test_reading_the_credential_files_is_never_auto_approved(tool, tool_input):
+    assert is_auto_approvable(tool, tool_input, cwd="/tmp") is False
+
+
+def test_files_sent_from_the_phone_stay_readable():
+    path = "~/.config/afk-agents/attachments/session/photo.png"
+
+    assert is_auto_approvable("Read", {"file_path": path}, cwd="/tmp") is True

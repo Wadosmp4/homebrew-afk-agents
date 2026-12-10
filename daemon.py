@@ -255,6 +255,8 @@ class CompanionDaemon:
             self.sdk_adapter.session_attachments_dir = self.attachments.ensure_session_dirs
         if hasattr(self.sdk_adapter, "attachments") and self.sdk_adapter.attachments is None:
             self.sdk_adapter.attachments = self.attachments
+        if hasattr(self.sdk_adapter, "config_path"):
+            self.sdk_adapter.config_path = self.config_path
         # The account's plan as the relay last sent it; until one arrives nothing is limited.
         self.plan_state = PlanState()
         self.observe_adapter = observe_adapter or ObserveAdapter(

@@ -47,7 +47,7 @@ from claude_agent_sdk import (
     tool,
 )
 
-from .. import permission_rules
+from .. import permission_rules, secrets_guard
 from ..attachments import (
     MAX_FILE_BYTES,
     AttachmentStore,
@@ -59,6 +59,7 @@ from ..attachments import (
 )
 from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
+from ..session_registry import DEFAULT_SESSION_REGISTRY_PATH
 from .base import cancel_and_wait, drain_session_events
 from .events import Event, EventSequencer, truncate_tool_result_content
 
@@ -118,6 +119,8 @@ class SDKAdapter:
         # Creates a session's folder for files from the phone and returns it (blocking I/O). The folder goes in
         # the session's `add_dirs`, so Claude reads those files without a permission prompt. None leaves
         # `add_dirs` empty.
+        # The daemon's config database, whose credentials sessions are told not to read.
+        self.config_path = DEFAULT_SESSION_REGISTRY_PATH
         self.session_attachments_dir = session_attachments_dir
         # Where `send_to_phone` keeps the copies it offers. None leaves the tool off: there would be nowhere to
         # keep them.
@@ -221,6 +224,7 @@ class SDKAdapter:
             add_dirs=add_dirs,
             mcp_servers=mcp_servers,
             allowed_tools=allowed_tools,
+            disallowed_tools=secrets_guard.deny_rules(self.config_path),
             model=model,
             permission_mode=permission_mode,
             can_use_tool=session.can_use_tool,

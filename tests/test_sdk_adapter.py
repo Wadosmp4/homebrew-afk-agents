@@ -1793,3 +1793,17 @@ async def test_connect_creates_the_attachment_folders_and_adds_them_to_add_dirs(
     session_dir = store.session_dir("s1")
     assert (session_dir / "incoming").is_dir() and (session_dir / "outgoing").is_dir()
     assert [list(c.options.add_dirs) for c in clients] == [[session_dir], [session_dir]]
+
+
+async def test_a_started_session_is_told_not_to_read_the_companions_credentials(adapter):
+    adapter.config_path = "/Users/someone/.config/afk-agents/session_registry.db"
+
+    await adapter.connect("s1")
+
+    client = adapter._test_clients["latest"]
+    rules = client.options.disallowed_tools
+    assert "Read(//Users/someone/.config/afk-agents/session_registry.db*)" in rules
+    assert "Edit(//Users/someone/.config/afk-agents/config.json*)" in rules
+    assert "Bash(security find-generic-password:*)" in rules
+    assert {"Bash(printenv:*)", "Bash(env)"} <= set(rules)
+    assert not any("attachments" in rule for rule in rules)

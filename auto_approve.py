@@ -20,6 +20,8 @@ import os
 import re
 from typing import Any, Optional
 
+from .secrets_guard import touches_secrets
+
 # Read-only tools: no state change is possible, so these are always safe to
 # auto-approve regardless of arguments.
 _ALWAYS_SAFE_TOOLS = frozenset({"Read", "Grep", "Glob", "WebSearch"})
@@ -178,6 +180,8 @@ def is_denylisted(
     and "must always prompt" are the same condition for these tools, and
     folding it in here keeps a sensitive-file or outside-project edit out of
     every automatic path."""
+    if touches_secrets(tool_name, tool_input, cwd):
+        return True
     if tool_name == "Bash":
         if not isinstance(tool_input, dict):
             return False
