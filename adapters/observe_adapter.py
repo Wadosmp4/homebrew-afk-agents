@@ -55,9 +55,8 @@ from .events import TRANSIENT_EVENT_TYPES, Event, EventSequencer, truncate_tool_
 logger = logging.getLogger(__name__)
 
 DEFAULT_PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
-# U6 (Codex agent integration plan, PKTD5): a second watched root, run
-# alongside DEFAULT_PROJECTS_DIR above, not replacing it - see the module
-# docstring.
+# A second watched root, run alongside DEFAULT_PROJECTS_DIR above, not
+# replacing it - see the module docstring.
 DEFAULT_CODEX_SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
 DEFAULT_SOCKET_PATH = os.path.expanduser("~/.config/afk-agents/hooks.sock")
 DEFAULT_WATCH_POLL_INTERVAL = 1.0
