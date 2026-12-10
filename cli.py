@@ -61,6 +61,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import secrets
 import socket
 import sqlite3
 import sys
@@ -165,14 +166,33 @@ def _http_get_json(url: str) -> dict:
         return json.loads(resp.read())
 
 
-def _request_companion_pairing(relay_url: str, label: Optional[str]) -> dict:
+def _request_companion_pairing(relay_url: str, label: Optional[str], claim_secret: str) -> dict:
     """Kept as its own small function (rather than inlined in _pair) so
-    tests can monkeypatch it directly instead of faking urllib."""
-    return _http_post_json(f"{relay_url}/pairing/companion-request", {"label": label})
+    tests can monkeypatch it directly instead of faking urllib. The secret is what this computer must show to
+    collect its token, so a code seen by someone else is not enough to take it."""
+    return _http_post_json(
+        f"{relay_url}/pairing/companion-request", {"label": label, "claim_secret": claim_secret}
+    )
 
 
-def _poll_claim(relay_url: str, code: str) -> dict:
-    return _http_get_json(f"{relay_url}/pairing/companion-claim/{code}")
+def _poll_claim(relay_url: str, code: str, claim_secret: str) -> dict:
+    return _http_post_json(
+        f"{relay_url}/pairing/companion-claim", {"code": code, "claim_secret": claim_secret}
+    )
+
+
+def _describe_approver(body: dict) -> str:
+    """Whose account this computer joined, in the words the app uses: the short id Settings shows, and the name of
+    the phone that approved it when it has one."""
+    short_id = _printable(str(body.get("account_short_id") or "unknown"), 16)
+    phone = _printable(str(body.get("phone_label") or ""))
+    return f"account {short_id}" + (f" (phone {phone!r})" if phone else "")
+
+
+def _printable(text: str, limit: int = 100) -> str:
+    """Text that came from the relay, safe to print: control characters (a terminal escape sequence among them) are
+    dropped."""
+    return "".join(ch for ch in text if ch.isprintable())[:limit]
 
 
 def _request_phone_pairing_code(relay_url: str, device_token: str) -> dict:
@@ -212,8 +232,9 @@ def _request_and_await_companion_approval(
     real error - already printed here), or None (timed out, nothing
     wrong, just nobody approved it in time) - callers add their own
     finishing message for True/None either way."""
+    claim_secret = secrets.token_urlsafe(32)
     try:
-        result = _request_companion_pairing(relay_url, label)
+        result = _request_companion_pairing(relay_url, label, claim_secret)
     except urllib.error.HTTPError as exc:
         print(f"Could not request a pairing code: {_error_detail(exc)}")
         return False
@@ -229,7 +250,7 @@ def _request_and_await_companion_approval(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            body = _poll_claim(relay_url, code)
+            body = _poll_claim(relay_url, code, claim_secret)
         except urllib.error.HTTPError as exc:
             print(f"Pairing failed: {_error_detail(exc)}")
             return False
@@ -239,8 +260,10 @@ def _request_and_await_companion_approval(
 
         if body.get("status") == "approved":
             ws_url = _derive_ws_url(relay_url)
+            paired_with = _describe_approver(body)
+            print(f"Paired with {paired_with}. Settings in the app shows your account id: if it differs, this is not you.")
             save_config(config_path, CompanionConfig(relay_url=ws_url, device_token=body["token"]))
-            print(f"Paired. Config written to {config_path}")
+            print(f"Config written to {config_path}")
             return True
 
         time.sleep(poll_interval)

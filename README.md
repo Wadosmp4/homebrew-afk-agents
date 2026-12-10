@@ -94,7 +94,7 @@ without re-running `setup`:
 afk-agents pairing-code
 ```
 
-Prints a relay address and a 6-digit code - enter both in the mobile
+Prints a relay address and an 8-digit code - enter both in the mobile
 app's Pair screen. See `relay/README.md`'s "First-time setup" for the
 full walkthrough from a fresh deploy through a paired phone.
 

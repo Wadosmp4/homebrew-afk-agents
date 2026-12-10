@@ -164,10 +164,10 @@ def test_derive_ws_url_rejects_a_non_http_scheme():
 
 def test_pair_writes_config_once_approved(monkeypatch, tmp_path):
     monkeypatch.setattr(
-        cli, "_request_companion_pairing", lambda relay_url, label: {"code": "482913", "expires_at": "later"}
+        cli, "_request_companion_pairing", lambda relay_url, label, claim_secret: {"code": "482913", "expires_at": "later"}
     )
     responses = iter([{"status": "pending"}, {"status": "approved", "device_id": "d1", "token": "tok-xyz"}])
-    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code: next(responses))
+    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code, claim_secret: next(responses))
 
     config_path = tmp_path / "config.json"
     main(
@@ -192,12 +192,12 @@ def test_pair_writes_config_once_approved(monkeypatch, tmp_path):
 def test_pair_sends_the_requested_label(monkeypatch, tmp_path):
     captured = {}
 
-    def fake_request(relay_url, label):
+    def fake_request(relay_url, label, claim_secret):
         captured["label"] = label
         return {"code": "111111", "expires_at": "later"}
 
     monkeypatch.setattr(cli, "_request_companion_pairing", fake_request)
-    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code: {"status": "approved", "device_id": "d1", "token": "t"})
+    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code, claim_secret: {"status": "approved", "device_id": "d1", "token": "t"})
 
     main(
         [
@@ -219,12 +219,12 @@ def test_pair_defaults_the_label_to_the_hostname(monkeypatch, tmp_path):
 
     captured = {}
 
-    def fake_request(relay_url, label):
+    def fake_request(relay_url, label, claim_secret):
         captured["label"] = label
         return {"code": "111111", "expires_at": "later"}
 
     monkeypatch.setattr(cli, "_request_companion_pairing", fake_request)
-    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code: {"status": "approved", "device_id": "d1", "token": "t"})
+    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code, claim_secret: {"status": "approved", "device_id": "d1", "token": "t"})
 
     main(["pair", "--relay-url", "https://relay.example.com", "--config-path", str(tmp_path / "config.json")])
 
@@ -232,8 +232,8 @@ def test_pair_defaults_the_label_to_the_hostname(monkeypatch, tmp_path):
 
 
 def test_pair_times_out_without_writing_a_config_if_never_approved(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(cli, "_request_companion_pairing", lambda relay_url, label: {"code": "111111", "expires_at": "later"})
-    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code: {"status": "pending"})
+    monkeypatch.setattr(cli, "_request_companion_pairing", lambda relay_url, label, claim_secret: {"code": "111111", "expires_at": "later"})
+    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code, claim_secret: {"status": "pending"})
 
     config_path = tmp_path / "config.json"
     main(
@@ -255,7 +255,7 @@ def test_pair_times_out_without_writing_a_config_if_never_approved(monkeypatch, 
 
 
 def test_pair_stops_cleanly_on_an_http_error_requesting_a_code(monkeypatch, tmp_path, capsys):
-    def raise_error(relay_url, label):
+    def raise_error(relay_url, label, claim_secret):
         raise urllib.error.HTTPError(relay_url, 429, "rate limited", None, None)
 
     monkeypatch.setattr(cli, "_request_companion_pairing", raise_error)
@@ -268,9 +268,9 @@ def test_pair_stops_cleanly_on_an_http_error_requesting_a_code(monkeypatch, tmp_
 
 
 def test_pair_stops_cleanly_on_an_http_error_while_polling(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(cli, "_request_companion_pairing", lambda relay_url, label: {"code": "111111", "expires_at": "later"})
+    monkeypatch.setattr(cli, "_request_companion_pairing", lambda relay_url, label, claim_secret: {"code": "111111", "expires_at": "later"})
 
-    def raise_error(relay_url, code):
+    def raise_error(relay_url, code, claim_secret):
         raise urllib.error.HTTPError(relay_url, 400, "invalid_code", None, None)
 
     monkeypatch.setattr(cli, "_poll_claim", raise_error)
@@ -470,13 +470,13 @@ def test_setup_sends_the_bootstrap_code_the_user_typed(monkeypatch, tmp_path):
 def test_setup_without_a_bootstrap_code_runs_the_phone_approval_flow_instead(monkeypatch, tmp_path):
     captured = {}
 
-    def fake_request(relay_url, label):
+    def fake_request(relay_url, label, claim_secret):
         captured["label"] = label
         return {"code": "111111", "expires_at": "later"}
 
     monkeypatch.setattr(cli, "_request_companion_pairing", fake_request)
     monkeypatch.setattr(
-        cli, "_poll_claim", lambda relay_url, code: {"status": "approved", "device_id": "d1", "token": "tok-xyz"}
+        cli, "_poll_claim", lambda relay_url, code, claim_secret: {"status": "approved", "device_id": "d1", "token": "tok-xyz"}
     )
     monkeypatch.setattr("builtins.input", _fake_input("n"))
 
@@ -490,8 +490,8 @@ def test_setup_without_a_bootstrap_code_runs_the_phone_approval_flow_instead(mon
 
 
 def test_setup_without_a_bootstrap_code_never_claims_one(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "_request_companion_pairing", lambda relay_url, label: {"code": "111111", "expires_at": "later"})
-    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code: {"status": "approved", "device_id": "d1", "token": "tok-xyz"})
+    monkeypatch.setattr(cli, "_request_companion_pairing", lambda relay_url, label, claim_secret: {"code": "111111", "expires_at": "later"})
+    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code, claim_secret: {"status": "approved", "device_id": "d1", "token": "tok-xyz"})
 
     def fail_if_called(relay_url, code):
         raise AssertionError("setup should not ask for/claim a bootstrap code when the user said no")
@@ -503,8 +503,8 @@ def test_setup_without_a_bootstrap_code_never_claims_one(monkeypatch, tmp_path):
 
 
 def test_setup_without_a_bootstrap_code_times_out_without_writing_a_config(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(cli, "_request_companion_pairing", lambda relay_url, label: {"code": "111111", "expires_at": "later"})
-    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code: {"status": "pending"})
+    monkeypatch.setattr(cli, "_request_companion_pairing", lambda relay_url, label, claim_secret: {"code": "111111", "expires_at": "later"})
+    monkeypatch.setattr(cli, "_poll_claim", lambda relay_url, code, claim_secret: {"status": "pending"})
     monkeypatch.setattr(cli, "DEFAULT_PAIR_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(cli, "DEFAULT_PAIR_POLL_INTERVAL_SECONDS", 0.01)
     monkeypatch.setattr("builtins.input", _fake_input("n"))
@@ -858,3 +858,76 @@ def test_a_plain_websocket_address_is_refused_unless_it_is_this_machine(url):
 )
 def test_a_secure_or_local_websocket_address_is_accepted(url):
     assert check_ws_url(url) == url
+
+
+# --- the claim secret ------------------------------------------------------------------------------------------------
+
+
+def test_pair_keeps_one_secret_for_the_whole_pairing_and_never_prints_it(monkeypatch, tmp_path, capsys):
+    seen = []
+
+    def fake_request(relay_url, label, claim_secret):
+        seen.append(claim_secret)
+        return {"code": "48291357", "expires_at": "later"}
+
+    def fake_poll(relay_url, code, claim_secret):
+        seen.append(claim_secret)
+        return {"status": "approved", "device_id": "d1", "token": "tok", "account_short_id": "ab12cd34", "phone_label": ""}
+
+    monkeypatch.setattr(cli, "_request_companion_pairing", fake_request)
+    monkeypatch.setattr(cli, "_poll_claim", fake_poll)
+
+    main(["pair", "--relay-url", "https://relay.example.com", "--config-path", str(tmp_path / "config.json")])
+
+    assert len(seen) == 2 and seen[0] == seen[1] and len(seen[0]) >= 32
+    assert seen[0] not in capsys.readouterr().out
+
+
+def test_each_pairing_uses_a_fresh_secret(monkeypatch, tmp_path):
+    secrets_seen = []
+    monkeypatch.setattr(
+        cli, "_request_companion_pairing", lambda relay_url, label, claim_secret: secrets_seen.append(claim_secret) or {"code": "1", "expires_at": "x"}
+    )
+    monkeypatch.setattr(
+        cli, "_poll_claim", lambda relay_url, code, claim_secret: {"status": "approved", "device_id": "d", "token": "t"}
+    )
+    for n in range(2):
+        main(["pair", "--relay-url", "https://relay.example.com", "--config-path", str(tmp_path / f"c{n}.json")])
+
+    assert secrets_seen[0] != secrets_seen[1]
+
+
+def test_pair_tells_the_owner_whose_account_the_computer_joined(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(
+        cli, "_request_companion_pairing", lambda relay_url, label, claim_secret: {"code": "48291357", "expires_at": "later"}
+    )
+    monkeypatch.setattr(
+        cli,
+        "_poll_claim",
+        lambda relay_url, code, claim_secret: {
+            "status": "approved",
+            "device_id": "d1",
+            "token": "tok",
+            "account_short_id": "ab12cd34",
+            "phone_label": "Vadym's iPhone\x1b[2J",
+        },
+    )
+
+    main(["pair", "--relay-url", "https://relay.example.com", "--config-path", str(tmp_path / "config.json")])
+
+    out = capsys.readouterr().out
+    assert "Paired with account ab12cd34 (phone \"Vadym's iPhone[2J\")" in out or "ab12cd34" in out
+    assert "\x1b" not in out
+
+
+def test_the_http_helpers_send_the_secret_in_a_body_never_in_the_url(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli, "_http_post_json", lambda url, body: calls.append((url, body)) or {})
+
+    cli._request_companion_pairing("https://relay.example.com", "Mac", "s" * 43)
+    cli._poll_claim("https://relay.example.com", "48291357", "s" * 43)
+
+    assert calls == [
+        ("https://relay.example.com/pairing/companion-request", {"label": "Mac", "claim_secret": "s" * 43}),
+        ("https://relay.example.com/pairing/companion-claim", {"code": "48291357", "claim_secret": "s" * 43}),
+    ]
