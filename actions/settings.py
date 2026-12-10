@@ -12,7 +12,7 @@ import websockets
 from .. import permission_rules
 from ..adapters.observe_adapter import KNOWN_ENTRYPOINTS
 from ..config import save_config
-from .common import _DANGEROUS_CLI_ENV_KEYS, _VALID_ACCOUNTS, _VALID_CODEX_ACCOUNTS, _is_valid_remote_cli_path
+from .common import _PHONE_SETTABLE_CLI_ENV_KEYS, _VALID_ACCOUNTS, _VALID_CODEX_ACCOUNTS, _is_valid_remote_cli_path
 
 logger = logging.getLogger(__name__)
 
@@ -155,25 +155,17 @@ async def handle_set_cli_settings(
             )
             rejected.append("cli_path")
     if cli_env is not None:
-        # cli_env must be dict-shaped (with str
-        # keys/values, matching ClaudeAgentOptions.env's own typing)
-        # before `dict(cli_env)` ever runs - a list or other non-dict
-        # payload can raise ValueError/TypeError there uncaught,
-        # dropping this whole action with no confirm-back event at all
-        # (unlike every other rejection path in this method, which logs
-        # and still falls through to the confirm-back below).
         if not isinstance(cli_env, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in cli_env.items()
         ):
-            logger.warning("rejected set_cli_settings cli_env %r: expected a dict of str to str", cli_env)
+            # Values are never logged: a variable is a likely place for a secret.
+            logger.warning("rejected set_cli_settings cli_env: expected a dict of str to str")
+            rejected.append("cli_env")
+        elif refused := sorted(set(cli_env) - _PHONE_SETTABLE_CLI_ENV_KEYS):
+            logger.warning("rejected set_cli_settings cli_env: not settable from a phone: %r", refused)
             rejected.append("cli_env")
         else:
-            dangerous = _DANGEROUS_CLI_ENV_KEYS.intersection(cli_env)
-            if not dangerous:
-                ctx.config.cli_env = dict(cli_env)
-            else:
-                logger.warning("rejected set_cli_settings cli_env: disallowed key(s) %r", sorted(dangerous))
-                rejected.append("cli_env")
+            ctx.config.cli_env = dict(cli_env)
     await asyncio.to_thread(save_config, ctx.config_path, ctx.config)
     # confirm back with the (possibly-unchanged) state, naming anything that was refused
     await handle_get_cli_settings(ctx, ws, tuple(rejected))

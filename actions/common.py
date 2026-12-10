@@ -4,20 +4,10 @@ from __future__ import annotations
 import os
 from typing import Any
 
-# Dynamic-linker/interpreter injection vectors - a phone-supplied cli_env
-# containing any of these could hijack the spawned CLI subprocess (e.g.
-# loading an attacker-controlled shared library into it) regardless of
-# what cli_path itself points to. Rejected outright rather than stripped,
-# so a rejected change is visible (the confirm-back below still reports
-# the last-accepted cli_env) instead of silently landing minus one key.
-_DANGEROUS_CLI_ENV_KEYS = frozenset({
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-})
+# Environment variables a phone may set for the Claude process: none. A variable can redirect the API, swap the
+# program's libraries or change what it loads, and a list of names to refuse is only as good as what its author
+# thought of.
+_PHONE_SETTABLE_CLI_ENV_KEYS: frozenset[str] = frozenset()
 
 
 def _redact_secrets(value: Any, secrets: tuple[str, ...]) -> Any:

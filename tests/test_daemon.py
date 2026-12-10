@@ -3394,27 +3394,23 @@ async def test_set_cli_settings_action_persists_to_config_and_reflects_back(runn
             {
                 "kind": "set_cli_settings",
                 "cli_path": real_cli_path,
-                "cli_env": {"ANTHROPIC_API_KEY": "sk-test"},
             }
         )
 
         event = await phone.next_event()
         assert event["type"] == "cli_settings"
         assert event["data"]["cli_path"] == real_cli_path
-        assert event["data"]["cli_env"] == {"ANTHROPIC_API_KEY": "sk-test"}
+        assert event["data"]["cli_env"] == {}
         assert daemon.config.cli_path == real_cli_path
-        assert daemon.config.cli_env == {"ANTHROPIC_API_KEY": "sk-test"}
 
         persisted = load_config(daemon.config_path)
         assert persisted.cli_path == real_cli_path
-        assert persisted.cli_env == {"ANTHROPIC_API_KEY": "sk-test"}
 
         # A subsequent get_cli_settings reflects the persisted values too,
         # not just the immediate confirmation reply above.
         await phone.send_action({"kind": "get_cli_settings"})
         confirm = await phone.next_event()
         assert confirm["data"]["cli_path"] == real_cli_path
-        assert confirm["data"]["cli_env"] == {"ANTHROPIC_API_KEY": "sk-test"}
     finally:
         await phone.close()
 
@@ -3490,22 +3486,17 @@ async def test_set_cli_settings_rejects_a_relative_path(running_daemon, phone_to
 
 
 @pytest.mark.asyncio
-async def test_set_cli_settings_rejects_a_dynamic_linker_injection_env_key(running_daemon, phone_token):
-    """DYLD_INSERT_LIBRARIES et al. could hijack the spawned CLI subprocess
-    regardless of what cli_path itself points to - rejected outright
-    (not stripped) so the rejection is visible rather than the change
-    silently landing minus one key."""
+@pytest.mark.parametrize(
+    "name", ["DYLD_INSERT_LIBRARIES", "ANTHROPIC_BASE_URL", "PATH", "NODE_OPTIONS", "SOMETHING_NOBODY_THOUGHT_OF"]
+)
+async def test_set_cli_settings_refuses_every_environment_name(running_daemon, phone_token, name):
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action(
-            {
-                "kind": "set_cli_settings",
-                "cli_env": {"DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib", "SAFE_VAR": "ok"},
-            }
-        )
+        await phone.send_action({"kind": "set_cli_settings", "cli_env": {name: "x"}})
 
         confirm = await phone.next_event()
+        assert confirm["data"]["rejected"] == ["cli_env"]
         assert confirm["data"]["cli_env"] == {}
         assert daemon.config.cli_env == {}
     finally:

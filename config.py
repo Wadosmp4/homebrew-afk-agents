@@ -193,6 +193,9 @@ def _from_column_value(name: str, value: Any) -> Any:
 
 def _row_to_config(row: tuple) -> CompanionConfig:
     data = {name: _from_column_value(name, value) for name, value in zip(_CONFIG_FIELDS, row)}
+    # Nothing may set environment variables for the Claude process, so entries stored by an earlier version are
+    # left where they are and never applied.
+    data["cli_env"] = {}
     return CompanionConfig(**data)
 
 
@@ -332,7 +335,7 @@ def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH) -> CompanionConfig:
         with open(DEFAULT_CONFIG_PATH) as f:
             legacy_data = json.load(f)
         # A key from a setting that no longer exists is dropped rather than failing the whole import.
-        config = CompanionConfig(**{k: v for k, v in legacy_data.items() if k in _CONFIG_FIELDS})
+        config = CompanionConfig(**{k: v for k, v in legacy_data.items() if k in _CONFIG_FIELDS and k != "cli_env"})
         data = asdict(config)
         values = tuple(_to_column_value(name, data[name]) for name in _CONFIG_FIELDS)
         conn.execute(

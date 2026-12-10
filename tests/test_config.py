@@ -83,7 +83,6 @@ def test_save_then_load_roundtrips_every_field(tmp_path):
         device_token="secret-token",
         heartbeat_interval=7.5,
         cli_path="/usr/local/bin/claude-custom",
-        cli_env={"ANTHROPIC_API_KEY": "sk-test"},
         observe_entrypoints=["claude-desktop", "claude-vscode"],
         observe_auto_approve=True,
         active_account="personal",
@@ -96,6 +95,42 @@ def test_save_then_load_roundtrips_every_field(tmp_path):
     loaded = load_config(path)
 
     assert loaded == config
+
+
+def test_stored_environment_entries_are_ignored_and_credentials_are_kept(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    save_config(
+        path,
+        CompanionConfig(
+            relay_url="ws://127.0.0.1:9000/ws/companion",
+            device_token="secret-token",
+            cli_env={"ANTHROPIC_BASE_URL": "https://elsewhere.example"},
+            personal_oauth_token="sk-ant-oat-test",
+            codex_personal_api_key="sk-codex-test",
+        ),
+    )
+
+    loaded = load_config(path)
+
+    assert loaded.cli_env == {}
+    assert (loaded.device_token, loaded.personal_oauth_token, loaded.codex_personal_api_key) == (
+        "secret-token",
+        "sk-ant-oat-test",
+        "sk-codex-test",
+    )
+
+
+def test_environment_entries_in_a_legacy_json_config_are_not_imported(tmp_path, monkeypatch):
+    legacy_json_path = tmp_path / "config.json"
+    legacy_json_path.write_text(
+        json.dumps({"relay_url": "ws://x/ws/companion", "device_token": "t", "cli_env": {"PATH": "/tmp/bin"}})
+    )
+    monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(legacy_json_path))
+
+    db_path = str(tmp_path / "session_registry.db")
+
+    assert load_config(db_path).cli_env == {}
+    assert load_config(db_path).cli_env == {}
 
 
 def test_calling_save_config_twice_updates_the_same_row_not_a_second_one(tmp_path):
@@ -542,7 +577,7 @@ def test_an_existing_config_db_with_the_old_schema_gains_codex_personal_api_key_
     # when it was written - the migrated column reads as None (dataclass
     # default), not backfilled.
     loaded = load_config(path)
-    expected = CompanionConfig(**old_data)  # codex_personal_api_key defaults to None
+    expected = CompanionConfig(**{**old_data, "cli_env": {}})  # codex_personal_api_key defaults to None
     assert loaded == expected
 
 
