@@ -52,6 +52,7 @@ import os
 import pathlib
 import random
 import re
+import sqlite3
 import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
@@ -73,8 +74,10 @@ from .adapters.codex_adapter import CodexAdapter
 from .adapters.events import Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
-from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config
+from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
 from .secret_store import SecretStoreError
+from .token_rotation import CHECK_SECONDS as TOKEN_CHECK_SECONDS
+from .token_rotation import request_next_token
 from .updater import PACKAGE_NAME
 from .plan_state import PlanState
 from .status_socket import StatusSocketServer
@@ -519,6 +522,7 @@ class CompanionDaemon:
         self._active_ws = ws
         tasks = [
             asyncio.create_task(self._heartbeat_loop(ws)),
+            asyncio.create_task(self._rotate_token_loop()),
             asyncio.create_task(self._receive_loop(ws)),
             asyncio.create_task(self._watch_active_sessions(ws)),
             asyncio.create_task(self._stop_event.wait()),
@@ -551,6 +555,31 @@ class CompanionDaemon:
             await asyncio.gather(*forwarder_tasks, return_exceptions=True)
             self._forwarding.clear()
             self._forwarding_adapter.clear()
+
+    async def _rotate_token_loop(self) -> None:
+        while not self._stop_event.is_set():
+            await self._rotate_token_once()
+            await self._sleep_or_stop(TOKEN_CHECK_SECONDS)
+
+    async def _rotate_token_once(self) -> None:
+        """Adopts the relay's replacement token if one is due. It is used only after it reads back from storage:
+        using it retires the old one, so an unsaved one would lock this computer out at the next start. Every
+        message carries the token, so the open connection moves over with the next heartbeat."""
+        try:
+            new = await asyncio.to_thread(request_next_token, self.config.relay_url, self.config.device_token)
+        except (OSError, ValueError) as exc:
+            logger.debug("no new relay token: %s", type(exc).__name__)
+            return
+        if new is None:
+            return
+        try:
+            await asyncio.to_thread(update_config_field, self.config_path, device_token=new)
+            saved = (await asyncio.to_thread(load_config, self.config_path)).device_token
+        except (SecretStoreError, sqlite3.Error, OSError) as exc:
+            logger.warning("keeping the current relay token, the new one could not be saved: %s", type(exc).__name__)
+            return
+        if saved == new:
+            self.config.device_token = new
 
     async def _heartbeat_loop(self, ws: "websockets.WebSocketClientProtocol") -> None:
         while True:
