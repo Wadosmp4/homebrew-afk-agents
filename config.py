@@ -18,7 +18,8 @@ names the JSON file `load_config` imports from when the table has no row
 yet (see load_config's docstring); the config is never stored there.
 
 The stored data holds secrets (`device_token`, `personal_oauth_token`,
-`codex_personal_api_key`), so every file this module creates is
+`codex_personal_api_key`). On macOS they move to the Keychain (secret_store.py); elsewhere they stay in
+the database. Either way every file this module creates is
 owner-only readable: a process-wide
 `os.umask(0o077)` set once at import time (before this module's own first
 connection, so the db file and its `-journal` sidecar are both born at
@@ -31,14 +32,20 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import glob
 import json
+import logging
 import os
 import sqlite3
 import stat
+import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
+from . import secret_store
 from .session_registry import DEFAULT_SESSION_REGISTRY_PATH, ensure_table_columns
+
+logger = logging.getLogger(__name__)
 
 # Legacy JSON location (pre-migration) - see this module's own docstring
 # and load_config's migration branch. Not read or written by save_config
@@ -132,6 +139,12 @@ class CompanionConfig:
     # so switching one agent's identity can never bleed into the other's.
     codex_active_account: str = "vscode"
     codex_personal_api_key: Optional[str] = None
+    # End-to-end encryption (keyring.py): this computer's private key and the keys it publishes under, both
+    # secrets; the public keys of the phones it trusts; and the id the relay knows it by.
+    e2ee_private_key: Optional[str] = None
+    e2ee_epochs: Optional[str] = None
+    e2ee_phones: dict[str, str] = field(default_factory=dict)
+    computer_id: Optional[str] = None
 
 
 # --- SQLite-backed storage (Companion-Local Token Entry & SQLite Config plan) ---
@@ -142,7 +155,7 @@ class CompanionConfig:
 # CompanionConfig's own dataclass field types - `from __future__ import
 # annotations` makes those types plain strings at runtime (postponed
 # evaluation), which would need fragile parsing to use reliably here.
-_JSON_FIELDS = frozenset({"observe_entrypoints", "cli_env"})
+_JSON_FIELDS = frozenset({"observe_entrypoints", "cli_env", "e2ee_phones"})
 _BOOL_FIELDS = frozenset({"observe_auto_approve", "digest_use_api"})
 _FLOAT_FIELDS = frozenset({"heartbeat_interval", "reconnect_initial_delay", "reconnect_max_delay", "observe_scan_interval"})
 
@@ -191,6 +204,7 @@ def _row_to_config(row: tuple) -> CompanionConfig:
     # Nothing may set environment variables for the Claude process, so entries stored by an earlier version are
     # never applied, and the next save clears them.
     data["cli_env"] = {}
+    data["e2ee_phones"] = data["e2ee_phones"] or {}
     return CompanionConfig(**data)
 
 
@@ -215,12 +229,114 @@ def _connect(path: str) -> sqlite3.Connection:
     columns_ddl = ", ".join(f"{name} {_column_type(name)}" for name in _CONFIG_FIELDS)
     conn.execute(f"CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY CHECK (id = 1), {columns_ddl})")
     ensure_table_columns(conn, "config", {name: _column_type(name) for name in _CONFIG_FIELDS})
+    conn.execute("CREATE TABLE IF NOT EXISTS secret_state (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT, marker TEXT)")
     return conn
 
 
 def _chmod_if_exists(path: str) -> None:
     if os.path.exists(path):
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+
+
+# --- Secrets in the Keychain ---
+#
+# The move is made in two starts, so a Keychain that cannot be read later never strands the computer. The first
+# write copies the secrets and keeps the database copy. A later start of the daemon, which is the process that has
+# to read them for good, confirms the copy and only then removes it. `secret_state` records where this config is.
+
+SECRET_FIELDS = ("device_token", "personal_oauth_token", "codex_personal_api_key", "e2ee_private_key", "e2ee_epochs")
+_COPIED = "copied"
+_IN_KEYCHAIN = "keychain"
+PROCESS_MARKER = uuid.uuid4().hex
+# What this process last read or wrote, per config path. A save writes only the secrets that differ from it, so a
+# daemon saving an unrelated setting does not put back a token that another command has since replaced.
+_loaded_secrets: dict[str, dict[str, Optional[str]]] = {}
+
+
+def _secret_state(path: str) -> tuple[Optional[str], Optional[str]]:
+    with contextlib.closing(_connect(path)) as conn:
+        row = conn.execute("SELECT state, marker FROM secret_state WHERE id = 1").fetchone()
+    return (row[0], row[1]) if row else (None, None)
+
+
+def _set_secret_state(path: str, state: Optional[str]) -> None:
+    with contextlib.closing(_connect(path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO secret_state (id, state, marker) VALUES (1, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET state = excluded.state, marker = excluded.marker",
+            (state, PROCESS_MARKER),
+        )
+
+
+def _remember(path: str, config: CompanionConfig) -> None:
+    _loaded_secrets[os.path.abspath(path)] = {name: getattr(config, name) for name in SECRET_FIELDS}
+
+
+def _write_secret(store: Any, name: str, value: Optional[str]) -> None:
+    if value:
+        store.set(name, value)
+    else:
+        store.delete(name)
+
+
+def _copy_to_store(path: str, store: Any, values: dict[str, Optional[str]]) -> None:
+    """Best effort while the database still holds the secrets."""
+    try:
+        for name, value in values.items():
+            _write_secret(store, name, value)
+    except secret_store.SecretStoreError as exc:
+        logger.warning("secrets stay in the config file for now: %s", exc)
+        _set_secret_state(path, None)
+        return
+    _set_secret_state(path, _COPIED)
+
+
+def _remove_file_copies(path: str) -> None:
+    """Blanks the secret columns, rewrites the database so no freed page keeps them, and deletes older copies of
+    the config that held them."""
+    with contextlib.closing(_connect(path)) as conn:
+        with conn:
+            conn.execute(
+                "UPDATE config SET device_token = '', personal_oauth_token = NULL, "
+                "codex_personal_api_key = NULL, e2ee_private_key = NULL, e2ee_epochs = NULL WHERE id = 1"
+            )
+        conn.execute("VACUUM")
+    directory = os.path.dirname(os.path.abspath(path))
+    copies = glob.glob(os.path.join(directory, "config.json*"))
+    copies += glob.glob(os.path.join(directory, glob.escape(os.path.basename(path)) + ".bak*"))
+    copies += [DEFAULT_CONFIG_PATH, DEFAULT_CONFIG_PATH + ".migrated"]
+    for copy in set(copies):
+        with contextlib.suppress(OSError):
+            os.remove(copy)
+
+
+def _with_secrets(path: str, config: CompanionConfig, confirm: bool) -> CompanionConfig:
+    store = secret_store.default_store(path)
+    if store is None:
+        return config
+    state, marker = _secret_state(path)
+    if state == _IN_KEYCHAIN:
+        for name in SECRET_FIELDS:
+            setattr(config, name, store.get(name))
+        if not config.device_token:
+            raise secret_store.SecretStoreError("the relay token is not in the Keychain; run `afk-agents setup`")
+    else:
+        values = {name: getattr(config, name) for name in SECRET_FIELDS}
+        if state != _COPIED:
+            _copy_to_store(path, store, values)
+        elif confirm and marker != PROCESS_MARKER:
+            try:
+                matches = all(store.get(name) == (value or None) for name, value in values.items())
+            except secret_store.SecretStoreError as exc:
+                logger.warning("secrets stay in the config file for now: %s", exc)
+            else:
+                if matches:
+                    _set_secret_state(path, _IN_KEYCHAIN)
+                    _remove_file_copies(path)
+                else:
+                    _copy_to_store(path, store, values)
+    _remember(path, config)
+    return config
 
 
 def save_config(path: str, config: CompanionConfig) -> None:
@@ -235,6 +351,14 @@ def save_config(path: str, config: CompanionConfig) -> None:
     account's own living copy of the data from here on, so the JSON
     recovery copy's job is done."""
     data = asdict(config)
+    store = secret_store.default_store(path)
+    in_keychain = store is not None and _secret_state(path)[0] == _IN_KEYCHAIN
+    if in_keychain:
+        loaded = _loaded_secrets.get(os.path.abspath(path), {})
+        for name in SECRET_FIELDS:
+            if name not in loaded or loaded[name] != data[name]:
+                _write_secret(store, name, data[name])
+        data.update({name: None for name in SECRET_FIELDS}, device_token="")
     values = tuple(_to_column_value(name, data[name]) for name in _CONFIG_FIELDS)
     with contextlib.closing(_connect(path)) as conn, conn:
         conn.execute(
@@ -244,6 +368,10 @@ def save_config(path: str, config: CompanionConfig) -> None:
         )
     _chmod_if_exists(path)
     _chmod_if_exists(path + "-journal")
+    if store is not None:
+        if not in_keychain:
+            _copy_to_store(path, store, {name: data[name] for name in SECRET_FIELDS})
+        _remember(path, config)
     migrated_path = DEFAULT_CONFIG_PATH + ".migrated"
     if os.path.exists(migrated_path):
         os.remove(migrated_path)
@@ -267,15 +395,26 @@ def update_config_field(path: str, **fields: Any) -> None:
     unknown = [name for name in fields if name not in _CONFIG_FIELDS]
     if unknown:
         raise ValueError(f"not a config field: {', '.join(unknown)}")
-    set_clause = ", ".join(f"{name} = ?" for name in fields)
-    values = tuple(_to_column_value(name, value) for name, value in fields.items())
-    with contextlib.closing(_connect(path)) as conn, conn:
-        conn.execute(f"UPDATE config SET {set_clause} WHERE id = 1", values)
+    store = secret_store.default_store(path)
+    secrets = {name: value for name, value in fields.items() if name in SECRET_FIELDS}
+    columns = dict(fields)
+    in_keychain = store is not None and _secret_state(path)[0] == _IN_KEYCHAIN
+    if in_keychain:
+        for name, value in secrets.items():
+            _write_secret(store, name, value)
+            del columns[name]
+    if columns:
+        set_clause = ", ".join(f"{name} = ?" for name in columns)
+        values = tuple(_to_column_value(name, value) for name, value in columns.items())
+        with contextlib.closing(_connect(path)) as conn, conn:
+            conn.execute(f"UPDATE config SET {set_clause} WHERE id = 1", values)
     _chmod_if_exists(path)
     _chmod_if_exists(path + "-journal")
+    if secrets and store is not None and not in_keychain:
+        _copy_to_store(path, store, secrets)
 
 
-def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH) -> CompanionConfig:
+def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH, confirm_secrets: bool = False) -> CompanionConfig:
     """KTD3: the existing-row check, the legacy-JSON read, and the
     migration INSERT all happen inside one BEGIN IMMEDIATE transaction, so
     two processes racing this same first-post-upgrade call can't both
@@ -301,7 +440,10 @@ def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH) -> CompanionConfig:
     file); there is no meaningful "fresh default" CompanionConfig to
     return instead, since relay_url/device_token have no default value at
     all (every real caller already treats a missing config as "not set up
-    yet," not as a construction the loader can synthesize itself)."""
+    yet," not as a construction the loader can synthesize itself).
+
+    Raises secret_store.SecretStoreError when the secrets live only in the Keychain and it cannot be read.
+    `confirm_secrets` is for the daemon's start, which completes the move to the Keychain."""
     conn = _connect(path)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -318,7 +460,7 @@ def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH) -> CompanionConfig:
             # load_config call would just keep reading from it as-is.
             _chmod_if_exists(path)
             _chmod_if_exists(path + "-journal")
-            return _row_to_config(row)
+            return _with_secrets(path, _row_to_config(row), confirm_secrets)
 
         if not os.path.exists(DEFAULT_CONFIG_PATH):
             conn.commit()
@@ -348,4 +490,4 @@ def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH) -> CompanionConfig:
         os.rename(DEFAULT_CONFIG_PATH, DEFAULT_CONFIG_PATH + ".migrated")
     except OSError:
         pass
-    return config
+    return _with_secrets(path, config, confirm_secrets)

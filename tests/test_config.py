@@ -536,8 +536,9 @@ def test_an_existing_config_db_with_the_old_schema_gains_codex_personal_api_key_
     path = str(tmp_path / "session_registry.db")
 
     # The immediately-prior schema: every current column except the newest
-    # one (codex_personal_api_key).
-    old_fields = [f for f in config_module._CONFIG_FIELDS if f != "codex_personal_api_key"]
+    # one (codex_personal_api_key) and the encryption fields added after it.
+    newer = {"codex_personal_api_key", "e2ee_private_key", "e2ee_epochs", "e2ee_phones", "computer_id"}
+    old_fields = [f for f in config_module._CONFIG_FIELDS if f not in newer]
     columns_ddl = ", ".join(f"{name} {config_module._column_type(name)}" for name in old_fields)
 
     old_data = {

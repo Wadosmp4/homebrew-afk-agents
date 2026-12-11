@@ -17,8 +17,52 @@ from __future__ import annotations
 import pytest
 
 import companion.config as config_module
+import companion.daemon as daemon_module
+from companion import secret_store
+from relay.settings import RelaySettings
 
 
 @pytest.fixture(autouse=True)
 def _isolate_default_config_path(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(tmp_path / "unused-legacy-config.json"))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_keychain(monkeypatch):
+    """No test reads or writes the user's Keychain. Tests of the Keychain path install a fake over this."""
+    monkeypatch.setattr(secret_store, "default_store", lambda path: None)
+
+
+class _ReadableLink:
+    """Stands in for SealedLink: the daemon tests exercise what is sent and handled, not how it is sealed.
+    test_sealed_daemon.py runs the real one against a relay that accepts nothing else."""
+
+    def __init__(self, ws):
+        self.ws = ws
+
+    def __aiter__(self):
+        return self.ws.__aiter__()
+
+    async def send(self, text):
+        await self.ws.send(text)
+
+    async def receive(self, message):
+        return message
+
+    async def send_grants(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _readable_link(request, monkeypatch):
+    if "sealed" in request.node.nodeid:
+        return
+    monkeypatch.setattr(daemon_module.CompanionDaemon, "_make_link", lambda self, ws, ack: _ReadableLink(ws))
+    original = RelaySettings.__init__
+
+    def init(self, *args, **kwargs):
+        kwargs.setdefault("require_sealed", False)
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(RelaySettings, "__init__", init)
+

@@ -12,10 +12,14 @@ from .session_registry import DEFAULT_SESSION_REGISTRY_PATH
 # The files in the config folder that hold credentials, with their journals and recovery copies. The attachments
 # folder beside them stays readable: it is how files sent from the phone reach a session.
 _SECRET_FILE_PREFIXES = ("session_registry.db", "config.json")
-_KEYCHAIN_SUBCOMMANDS = ("find-generic-password", "find-internet-password", "dump-keychain", "export")
+_KEYCHAIN_SUBCOMMANDS = (
+    "find-generic-password", "find-internet-password", "delete-generic-password", "dump-keychain", "export"
+)
 
 _COMMAND_PATTERNS = [
     re.compile(r"\bsecurity\s+(" + "|".join(_KEYCHAIN_SUBCOMMANDS) + r")\b"),
+    # Interactive mode takes the subcommand on standard input, where the pattern above cannot see it.
+    re.compile(r"\bsecurity\s+-i\b"),
     re.compile(r"\bprintenv\b"),
     # `env` on its own lists the environment; `env NAME=value command` only runs a command.
     re.compile(r"(^|[;&|(]\s*)env\s*($|[;&|>)])"),
@@ -35,7 +39,7 @@ def deny_rules(config_path: str = DEFAULT_SESSION_REGISTRY_PATH) -> list[str]:
     files = [f"/{config_dir}/{name}*" for name in names]
     rules = [f"{tool}({path})" for tool in ("Read", "Edit") for path in files]
     rules += [f"Bash(security {sub}:*)" for sub in _KEYCHAIN_SUBCOMMANDS]
-    rules += ["Bash(printenv:*)", "Bash(env)"]
+    rules += ["Bash(security -i:*)", "Bash(printenv:*)", "Bash(env)"]
     rules += [f"Bash(*{os.path.basename(config_dir)}/{name}*)" for name in names]
     # The folder with its parent, so that a checkout that happens to share the folder's name is left alone.
     folder = "/".join(config_dir.split(os.sep)[-2:])

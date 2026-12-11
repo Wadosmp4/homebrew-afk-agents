@@ -52,6 +52,7 @@ import os
 import pathlib
 import random
 import re
+import sqlite3
 import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
@@ -61,6 +62,8 @@ import websockets
 
 from . import attachments, history, projects, session_registry
 from .invite import check_ws_url
+from .keyring import Keyring
+from .sealed_link import SealedLink
 from .actions import attachments as attachment_actions
 from .actions import files_git, merge_handlers
 from .actions import projects as project_actions
@@ -73,7 +76,10 @@ from .adapters.codex_adapter import CodexAdapter
 from .adapters.events import Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
-from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config
+from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
+from .secret_store import SecretStoreError
+from .token_rotation import CHECK_SECONDS as TOKEN_CHECK_SECONDS
+from .token_rotation import request_next_token
 from .updater import PACKAGE_NAME
 from .plan_state import PlanState
 from .status_socket import StatusSocketServer
@@ -131,7 +137,9 @@ COMPANION_VERSION = _companion_version()
 # What this companion supports beyond the base protocol, told to the relay in every hello and passed on to phones
 # in `companion_status`, so a phone shows a feature only for computers that have it.
 # "plan": this companion applies the relay's plan to past-session history (plan_state.py).
-COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "plan")
+COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "plan", "e2ee")
+# How often to see whether the event key is due for renewal.
+KEY_ROTATION_CHECK_SECONDS = 60 * 60
 
 # Close codes meaning "the relay is restarting": 1012 now, 1001 from a relay that predates it.
 RESTART_CLOSE_CODES = frozenset({1001, 1012})
@@ -228,6 +236,8 @@ class CompanionDaemon:
         # shared session_registry.db file, not the legacy JSON path -
         # config.py's own load_config/save_config now read/write a table
         # inside it.
+        # Made at the first connection: it creates this computer's keys.
+        self.keyring: Optional[Keyring] = None
         self.config_path = config_path or DEFAULT_SESSION_REGISTRY_PATH
         # Project rules sit beside the session registry and the config, in the same file.
         self.permission_rules_path = session_registry_path or self.config_path
@@ -493,7 +503,23 @@ class CompanionDaemon:
         self._backoff = self.config.reconnect_initial_delay  # reset on success
         self._quick_retry_available = True
         self.state = "connected"
-        await self._serve_connection(ws)
+        await self._serve_connection(self._make_link(ws, reply))
+
+    def _make_link(self, ws: Any, ack: dict[str, Any]) -> Any:
+        """The connection everything after the hello goes through. It seals what is sent and opens what arrives."""
+        if self.keyring is None:
+            self.keyring = Keyring(self.config, self.config_path)
+        if isinstance(ack.get("device_id"), str):
+            self.keyring.set_computer_id(ack["device_id"])
+        return SealedLink(ws, self.keyring)
+
+    async def _rotate_keys_loop(self, link: Any) -> None:
+        # On every connection: a key made while a grant could not be delivered reaches the phones now.
+        await link.send_grants()
+        while not self._stop_event.is_set():
+            if self.keyring is not None and self.keyring.rotate_if_due():
+                await link.send_grants()
+            await self._sleep_or_stop(KEY_ROTATION_CHECK_SECONDS)
 
     def _hello(self) -> dict[str, Any]:
         """The first message on every connection. `pending_request_ids` lets the relay drop inbox rows for requests
@@ -518,6 +544,8 @@ class CompanionDaemon:
         self._active_ws = ws
         tasks = [
             asyncio.create_task(self._heartbeat_loop(ws)),
+            asyncio.create_task(self._rotate_token_loop()),
+            asyncio.create_task(self._rotate_keys_loop(ws)),
             asyncio.create_task(self._receive_loop(ws)),
             asyncio.create_task(self._watch_active_sessions(ws)),
             asyncio.create_task(self._stop_event.wait()),
@@ -550,6 +578,31 @@ class CompanionDaemon:
             await asyncio.gather(*forwarder_tasks, return_exceptions=True)
             self._forwarding.clear()
             self._forwarding_adapter.clear()
+
+    async def _rotate_token_loop(self) -> None:
+        while not self._stop_event.is_set():
+            await self._rotate_token_once()
+            await self._sleep_or_stop(TOKEN_CHECK_SECONDS)
+
+    async def _rotate_token_once(self) -> None:
+        """Adopts the relay's replacement token if one is due. It is used only after it reads back from storage:
+        using it retires the old one, so an unsaved one would lock this computer out at the next start. Every
+        message carries the token, so the open connection moves over with the next heartbeat."""
+        try:
+            new = await asyncio.to_thread(request_next_token, self.config.relay_url, self.config.device_token)
+        except (OSError, ValueError) as exc:
+            logger.debug("no new relay token: %s", type(exc).__name__)
+            return
+        if new is None:
+            return
+        try:
+            await asyncio.to_thread(update_config_field, self.config_path, device_token=new)
+            saved = (await asyncio.to_thread(load_config, self.config_path)).device_token
+        except (SecretStoreError, sqlite3.Error, OSError) as exc:
+            logger.warning("keeping the current relay token, the new one could not be saved: %s", type(exc).__name__)
+            return
+        if saved == new:
+            self.config.device_token = new
 
     async def _heartbeat_loop(self, ws: "websockets.WebSocketClientProtocol") -> None:
         while True:
@@ -592,6 +645,11 @@ class CompanionDaemon:
                     continue
                 if not isinstance(message, dict):
                     continue
+                # In a running daemon this is always the sealed link; unit tests drive the loop with a plain socket.
+                if isinstance(ws, SealedLink):
+                    message = await ws.receive(message)
+                    if message is None:
+                        continue
                 kind = message.get("type")
                 if kind == "action":
                     asyncio.create_task(self._handle_action(ws, message.get("action") or {}))
@@ -1259,13 +1317,20 @@ def wait_for_config(
     systemd restart the daemon in a tight loop until setup runs; waiting keeps the service running and lets it start
     working as soon as setup finishes, without a restart."""
     announced = False
+    unreadable = False
     while True:
         try:
-            return load_config(config_path)
+            return load_config(config_path, confirm_secrets=True)
         except FileNotFoundError:
             if not announced:
                 logger.info("Not set up yet - waiting for `afk-agents setup` to pair this computer")
                 announced = True
+            sleep(poll_seconds)
+        except SecretStoreError as exc:
+            # Retried rather than exiting: a locked Keychain clears on its own, and a restart loop would not help.
+            if not unreadable:
+                logger.error("Cannot read this computer's secrets: %s", exc)
+                unreadable = True
             sleep(poll_seconds)
 
 

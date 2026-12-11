@@ -61,6 +61,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import secrets
 import socket
 import sqlite3
@@ -71,7 +72,9 @@ import urllib.request
 from typing import Optional, Sequence
 from urllib.parse import urlsplit
 
-from . import hook_bridge, updater
+from . import e2ee, hook_bridge, updater
+from .keyring import Keyring, store_pairing_secret
+from .secret_store import SecretStoreError
 from .invite import check_ws_url, is_local_host, looks_like_invite, parse_invite
 from .config import (
     CompanionConfig,
@@ -213,6 +216,10 @@ def _printable(text: str, limit: int = 100) -> str:
     return "".join(ch for ch in text if ch.isprintable())[:limit]
 
 
+# Slightly longer than the relay keeps the code that goes with it.
+PAIRING_SECRET_SECONDS = 6 * 60
+
+
 def _request_phone_pairing_code(relay_url: str, device_token: str) -> dict:
     """Kept as its own small function (rather than inlined in
     _pairing_code) so tests can monkeypatch it directly instead of faking
@@ -251,6 +258,9 @@ def _request_and_await_companion_approval(
     wrong, just nobody approved it in time) - callers add their own
     finishing message for True/None either way."""
     claim_secret = secrets.token_urlsafe(32)
+    # This computer's key pair and the on-screen secret exist before the config does, and are saved once approved.
+    keys = e2ee.generate_keypair()
+    pairing_secret = secrets.token_bytes(e2ee.PAIRING_SECRET_BYTES)
     try:
         result = _request_companion_pairing(relay_url, label, claim_secret)
     except urllib.error.HTTPError as exc:
@@ -261,7 +271,8 @@ def _request_and_await_companion_approval(
         return False
 
     code = result["code"]
-    print(f"Enter this code in the AFK Agents app to connect this Mac: {code}")
+    print("To connect this computer, open the AFK Agents app and choose to pair a computer.")
+    _print_pairing_screen(relay_url, code, keys.public, pairing_secret, approve=True)
     print(f"(expires at {result['expires_at']})")
     print("Waiting for approval...")
 
@@ -280,7 +291,15 @@ def _request_and_await_companion_approval(
             ws_url = _derive_ws_url(relay_url)
             paired_with = _describe_approver(body)
             print(f"Paired with {paired_with}. Settings in the app shows your account id: if it differs, this is not you.")
-            save_config(config_path, CompanionConfig(relay_url=ws_url, device_token=body["token"]))
+            # The secret first: the waiting service connects as soon as the config exists, and the phone answers it.
+            os.makedirs(os.path.dirname(os.path.abspath(config_path)), mode=0o700, exist_ok=True)
+            store_pairing_secret(config_path, pairing_secret, PAIRING_SECRET_SECONDS)
+            save_config(
+                config_path,
+                CompanionConfig(
+                    relay_url=ws_url, device_token=body["token"], e2ee_private_key=e2ee.b64encode(keys.private)
+                ),
+            )
             print(f"Config written to {config_path}")
             return True
 
@@ -304,7 +323,25 @@ def _pair(args: argparse.Namespace) -> None:
         print("Timed out waiting for approval - run `afk-agents pair` again.")
 
 
-def _print_phone_pairing_code(relay_url: str, device_token: str, show_relay: bool = False) -> None:
+def _print_pairing_screen(
+    relay_url: str, code: str, computer_public: bytes, secret: bytes, approve: bool = False
+) -> None:
+    """The QR code and the same thing as text. The code alone is not enough: the secret beside it never goes
+    through the relay, which is what keeps the relay from reading anything."""
+    text = e2ee.pairing_text(code, computer_public, secret, relay_url, approve)
+    try:
+        import segno
+
+        segno.make(text, error="l").terminal(compact=True)
+    except ImportError:
+        pass
+    print("Scan the code above with the app, or copy this line into it:")
+    print(f"  {text}")
+
+
+def _print_phone_pairing_code(
+    relay_url: str, device_token: str, config_path: str, show_relay: bool = False
+) -> None:
     """Shared by `pairing-code` and `setup` (once a companion has, or just
     got, its own device token) - requests and prints a phone pairing
     code. The service address is left out unless asked for (`--show-relay`): the
@@ -318,13 +355,11 @@ def _print_phone_pairing_code(relay_url: str, device_token: str, show_relay: boo
         print(f"Could not reach the relay at {relay_url}: {exc.reason}")
         return
 
+    keyring = Keyring(load_config(config_path), config_path)
+    secret = keyring.new_pairing_secret(PAIRING_SECRET_SECONDS)
     if show_relay:
-        print("Enter these in the AFK Agents app's Pair screen:")
         print(f"  Relay address: {relay_url}")
-        print(f"  Pairing code:  {result['code']}")
-    else:
-        print("Enter this code in the AFK Agents app:")
-        print(f"  Pairing code:  {result['code']}")
+    _print_pairing_screen(relay_url, result["code"], keyring.public_key, secret)
     print(f"(expires at {result['expires_at']})")
 
 
@@ -340,7 +375,7 @@ def _pairing_code(args: argparse.Namespace) -> None:
         return
 
     relay_url = _saved_http_url(config)
-    _print_phone_pairing_code(relay_url, config.device_token, getattr(args, "show_relay", False))
+    _print_phone_pairing_code(relay_url, config.device_token, args.config_path, getattr(args, "show_relay", False))
 
 
 def _token_set(args: argparse.Namespace) -> None:
@@ -484,7 +519,7 @@ def _setup(args: argparse.Namespace) -> None:
 
     if config is not None:
         relay_url = _saved_http_url(config)
-        _print_phone_pairing_code(relay_url, config.device_token, getattr(args, "show_relay", False))
+        _print_phone_pairing_code(relay_url, config.device_token, args.config_path, getattr(args, "show_relay", False))
         return
 
     # An invitation (--invite) carries the address, so nothing has to be typed or looked up.
@@ -546,9 +581,16 @@ def _setup(args: argparse.Namespace) -> None:
         return
 
     ws_url = _derive_ws_url(relay_url)
-    save_config(args.config_path, CompanionConfig(relay_url=ws_url, device_token=result["token"]))
+    # With its key pair from the start: the waiting service connects as soon as the config exists.
+    save_config(
+        args.config_path,
+        CompanionConfig(
+            relay_url=ws_url, device_token=result["token"],
+            e2ee_private_key=e2ee.b64encode(e2ee.generate_keypair().private),
+        ),
+    )
     print(f"This computer is now connected. Config written to {args.config_path}")
-    _print_phone_pairing_code(relay_url, result["token"], getattr(args, "show_relay", False))
+    _print_phone_pairing_code(relay_url, result["token"], args.config_path, getattr(args, "show_relay", False))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -719,7 +761,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.func(args)
+    try:
+        args.func(args)
+    except SecretStoreError as exc:
+        sys.exit(f"Could not use this computer's secrets in the Keychain: {exc}")
 
 
 if __name__ == "__main__":
