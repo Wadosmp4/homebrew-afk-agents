@@ -9,7 +9,7 @@ It has two parts you install:
 | **Companion** (this package) | Your Mac or Linux computer | Starts and watches the sessions |
 | **App** | Your phone | Where you read, approve and reply |
 
-Your code stays on your computer. Only the session messages (what Claude says, the commands it asks to run, your replies) pass through our service on their way between the two.
+Your code stays on your computer. Only the session messages (what Claude says, the commands it asks to run, your replies) pass through our service on their way between the two, encrypted so that only your computer and your phone can read them.
 
 ## What you need
 
@@ -43,12 +43,12 @@ afk-agents setup
 
 It asks whether you have an invitation code: answer `y` and paste the invitation code you were sent. (It is one long string starting with `AFK1.`)
 
-It then prints an **8-digit code**. Keep that window open for the next step. The code works once and expires after a few minutes. If it runs out, run `afk-agents setup` again for a fresh one.
+It then shows a **QR code**, with the same thing as one line of text under it (starting with `AFKP1.`). Keep that window open for the next step. The code works once and expires after a few minutes. If it runs out, run `afk-agents setup` again for a fresh one.
 
 ## 3. Install the app and pair your phone
 
 1. Install the AFK Agents app using the link you were sent (see [Installing the app](#installing-the-app)).
-2. Open it. On the first screen, enter the 8-digit code from step 2.
+2. Open it. On the first screen, tap **Scan the QR code** and point the camera at the computer's screen. If you cannot scan, paste the `AFKP1.` line instead.
 3. You should land on **Your computers**, with your computer listed.
 
 ## 4. Keep the companion running
@@ -95,7 +95,7 @@ On the new computer, install the companion (step 1), then run:
 afk-agents setup
 ```
 
-In the app, open **Home → Add a computer** and copy the connect command it shows, then run it on the new computer. It prints an 8-digit code. Back in the app, tap **Enter the 8-digit code** and type it. You can give the computer a name there.
+In the app, open **Home → Add a computer** and copy the connect command it shows, then run it on the new computer. It shows a QR code. Back in the app, tap **Scan the computer's code** and scan it. You can give the computer a name there.
 
 ## Installing the app
 
@@ -186,7 +186,7 @@ Without Homebrew or systemd (for example on a Mac), use the same `pip` install a
 
 - The companion only starts and watches sessions on your computer. The app can only act through it.
 - Each phone and each computer has its own key. In the app, **Settings → Paired devices → Revoke** cuts one off at once, for example a lost phone.
-- Session messages pass through our service between your computer and your phone, so don't put anything in a session you wouldn't want it to carry.
+- Session messages are encrypted between your computer and your phone. Our service carries them but cannot read them. It can still see that your devices are talking, when, and how much.
 - On a Mac, the computer's login and any Claude or Codex token you added are kept in your Keychain, with nothing to click. On Linux they are kept in a file only your user can read. A program running as you can still ask the Keychain for them, so this guards against stolen files and backups, not against such a program. If you ever go back to an older version of the companion on a Mac, run `afk-agents setup` again.
 - Commands that Claude wants to run wait for your approval in the app, unless you chose a more automatic permission mode for a session.
 - Claude sessions the companion starts are told not to read the companion's own passwords, look them up in the Keychain or list their environment variables. This is a precaution, not a wall: an agent allowed to run any command can still get around it. Codex sessions do not have it yet.

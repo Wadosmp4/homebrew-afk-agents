@@ -83,13 +83,13 @@ def test_the_pairing_proof_depends_on_every_part():
 def test_the_pairing_text_round_trips():
     text = e2ee.pairing_text("12345678", bytes(range(32)), bytes(16), "https://relay.example")
 
-    assert text.startswith("AFK1.")
+    assert text.startswith("AFKP1.")
     assert e2ee.parse_pairing_text(f"  {text}\n") == e2ee.PairingText(
         "12345678", bytes(range(32)), bytes(16), "https://relay.example"
     )
 
 
-@pytest.mark.parametrize("text", ["", "AFK1.", "AFK1.@@@", "AFK2.e30", "AFK1.e30", "12345678"])
+@pytest.mark.parametrize("text", ["", "AFKP1.", "AFKP1.@@@", "AFKP2.e30", "AFKP1.e30", "AFK1.aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbQ", "12345678"])
 def test_text_that_is_not_a_pairing_code_is_refused(text):
     with pytest.raises(ValueError):
         e2ee.parse_pairing_text(text)

@@ -19,7 +19,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 VERSION = 1
 LABEL = "afk-e2ee/1"
-PAIRING_PREFIX = "AFK1."
+# Not the invitation code's prefix (invite.py): the two go in different places.
+PAIRING_PREFIX = "AFKP1."
 KEY_BYTES = 32
 NONCE_BYTES = 12
 PAIRING_SECRET_BYTES = 16
