@@ -1441,8 +1441,11 @@ async def test_start_session_persists_its_settings_for_a_later_resume(running_da
         started = await phone.next_event()
         session_id = started["session_id"]
 
+        # The phone hears the session started before its row is written, so wait for the row.
+        await _wait_until(
+            lambda: session_registry.get_session(session_id, daemon.session_registry_path) is not None, timeout=5.0
+        )
         saved = session_registry.get_session(session_id, daemon.session_registry_path)
-        assert saved is not None
         assert saved.cwd == os.path.realpath("/tmp/some-repo")
         assert saved.model == "claude-opus-5"
         assert saved.permission_mode == "bypassPermissions"
@@ -1474,10 +1477,8 @@ async def test_end_session_marks_the_registry_row_ended(running_daemon, phone_to
 async def test_a_session_that_completes_naturally_also_marks_the_registry_row_ended(
     running_daemon, phone_token
 ):
-    """R5's other trigger: SDKAdapter.end() (reached by read_loop's own
-    end-of-stream, not just an explicit end_session action) is the actual
-    unified funnel for every way a session stops - this proves the registry
-    gets marked even when the phone never taps End Session at all."""
+    """Every way a session stops goes through SDKAdapter.end(), so the registry row is marked 'ended' even when
+    the phone never taps End Session."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1489,22 +1490,19 @@ async def test_a_session_that_completes_naturally_also_marks_the_registry_row_en
         ended = await phone.next_event()
         assert ended["type"] == "session_ended"
 
-        assert session_registry.get_session(session_id, daemon.session_registry_path).status == "ended"
+        # The daemon forwards session_ended to the phone before it writes the registry, so wait for the write.
+        await _wait_until(
+            lambda: session_registry.get_session(session_id, daemon.session_registry_path).status == "ended",
+            timeout=5.0,
+        )
     finally:
         await phone.close()
 
 
 @pytest.mark.asyncio
 async def test_a_crashed_session_marks_the_registry_row_ended(running_daemon, phone_token):
-    """Updated for a concurrent sdk_adapter.py fix (code-review, P1): a
-    crash (read_loop's own except-branch) now calls self.end("crashed")
-    the same way a normal completion already does, so it emits
-    session_ended and this daemon's own _forward_events funnel point marks
-    the registry row 'ended' just like any other way an SDK-owned session
-    stops - previously a crash left the row 'active' forever, permanently
-    blocking any future reconnect attempt for that session_id (connect()'s
-    own "already connected" guard) until a full daemon restart wiped
-    SDKAdapter's in-memory _sessions."""
+    """A crash ends the session like a normal completion does, so the registry row is marked 'ended'. A row left
+    'active' would block every later reconnect for that session id until the daemon restarted."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1519,7 +1517,11 @@ async def test_a_crashed_session_marks_the_registry_row_ended(running_daemon, ph
         session_ended_event = await phone.next_event()
         assert session_ended_event["type"] == "session_ended"
 
-        assert session_registry.get_session(session_id, daemon.session_registry_path).status == "ended"
+        # The daemon forwards session_ended to the phone before it writes the registry, so wait for the write.
+        await _wait_until(
+            lambda: session_registry.get_session(session_id, daemon.session_registry_path).status == "ended",
+            timeout=5.0,
+        )
     finally:
         await phone.close()
 
@@ -1717,11 +1719,8 @@ async def test_a_second_action_dispatched_right_after_end_session_cannot_resurre
 async def test_set_session_permission_mode_action_applies_live_and_persists_for_a_later_resume(
     running_daemon, phone_token
 ):
-    """R8/R9: dispatched live via SDKAdapter.set_session_permission_mode
-    (session.client.set_permission_mode - no reconnect), and, on success,
-    persisted into session_registry purely so a later companion-restart
-    resume picks up the change (_persist_sdk_session_registry) - not what
-    applies it live."""
+    """The mode is applied live through the session's client, with no reconnect. It is also saved to the
+    registry, but only so a resume after a companion restart keeps it; the save is not what applies it."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1741,8 +1740,11 @@ async def test_set_session_permission_mode_action_applies_live_and_persists_for_
         assert fake_clients[0].permission_mode == "plan"
         assert fake_clients[0].disconnected is False  # applied live, no reconnect
 
-        saved = session_registry.get_session(session_id, daemon.session_registry_path)
-        assert saved.permission_mode == "plan"
+        # The change is confirmed to the phone before it is saved, so wait for the save.
+        await _wait_until(
+            lambda: session_registry.get_session(session_id, daemon.session_registry_path).permission_mode == "plan",
+            timeout=5.0,
+        )
     finally:
         await phone.close()
 
@@ -1751,9 +1753,7 @@ async def test_set_session_permission_mode_action_applies_live_and_persists_for_
 async def test_set_session_model_action_applies_live_and_persists_for_a_later_resume(
     running_daemon, phone_token
 ):
-    """R10: model's counterpart to the permission-mode test above - same
-    live control-request path (session.client.set_model), same
-    persist-on-success shape."""
+    """The model counterpart of the permission-mode test above: applied live, saved for a later resume."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1773,8 +1773,11 @@ async def test_set_session_model_action_applies_live_and_persists_for_a_later_re
         assert fake_clients[0].model == "claude-opus-5"
         assert fake_clients[0].disconnected is False  # applied live, no reconnect
 
-        saved = session_registry.get_session(session_id, daemon.session_registry_path)
-        assert saved.model == "claude-opus-5"
+        # The change is confirmed to the phone before it is saved, so wait for the save.
+        await _wait_until(
+            lambda: session_registry.get_session(session_id, daemon.session_registry_path).model == "claude-opus-5",
+            timeout=5.0,
+        )
     finally:
         await phone.close()
 
@@ -2323,6 +2326,10 @@ async def test_a_session_that_never_got_a_message_starts_again_under_its_own_id_
         started = await phone.next_event()
         session_id = started["session_id"]
         real_cwd = daemon.sdk_adapter.get_cwd(session_id)
+        # The phone hears the session started before its row is written, so wait for the row.
+        await _wait_until(
+            lambda: session_registry.get_session(session_id, daemon.session_registry_path) is not None, timeout=5.0
+        )
         assert session_registry.get_session(session_id, daemon.session_registry_path).has_messages is False
         await _simulate_ungraceful_restart(daemon, session_id)
 
