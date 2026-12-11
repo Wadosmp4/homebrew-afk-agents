@@ -272,7 +272,7 @@ def _request_and_await_companion_approval(
 
     code = result["code"]
     print("To connect this computer, open the AFK Agents app and choose to pair a computer.")
-    _print_pairing_screen(relay_url, code, keys.public, pairing_secret)
+    _print_pairing_screen(relay_url, code, keys.public, pairing_secret, approve=True)
     print(f"(expires at {result['expires_at']})")
     print("Waiting for approval...")
 
@@ -323,10 +323,12 @@ def _pair(args: argparse.Namespace) -> None:
         print("Timed out waiting for approval - run `afk-agents pair` again.")
 
 
-def _print_pairing_screen(relay_url: str, code: str, computer_public: bytes, secret: bytes) -> None:
+def _print_pairing_screen(
+    relay_url: str, code: str, computer_public: bytes, secret: bytes, approve: bool = False
+) -> None:
     """The QR code and the same thing as text. The code alone is not enough: the secret beside it never goes
     through the relay, which is what keeps the relay from reading anything."""
-    text = e2ee.pairing_text(code, computer_public, secret, relay_url)
+    text = e2ee.pairing_text(code, computer_public, secret, relay_url, approve)
     try:
         import segno
 

@@ -41,6 +41,8 @@ class PairingText:
     computer_public: bytes
     secret: bytes
     relay_url: Optional[str] = None
+    # The code is a computer asking an already paired phone to let it into the account.
+    approve: bool = False
 
 
 def b64encode(data: bytes) -> str:
@@ -138,8 +140,12 @@ def proof_matches(proof: Any, secret: bytes, computer_public: bytes, phone_publi
     return hmac.compare_digest(proof, pairing_proof(secret, computer_public, phone_public, phone_id))
 
 
-def pairing_text(code: str, computer_public: bytes, secret: bytes, relay_url: Optional[str] = None) -> str:
-    fields = {"c": code, "k": b64encode(computer_public), "s": b64encode(secret)}
+def pairing_text(
+    code: str, computer_public: bytes, secret: bytes, relay_url: Optional[str] = None, approve: bool = False
+) -> str:
+    fields: dict[str, Any] = {"c": code, "k": b64encode(computer_public), "s": b64encode(secret)}
+    if approve:
+        fields["a"] = 1
     if relay_url:
         fields["r"] = relay_url
     return PAIRING_PREFIX + b64encode(json.dumps(fields, separators=(",", ":")).encode("utf-8"))
@@ -162,4 +168,4 @@ def parse_pairing_text(text: str) -> PairingText:
         or len(secret) != PAIRING_SECRET_BYTES
     ):
         raise ValueError("not a pairing code")
-    return PairingText(code, computer_public, secret, relay_url)
+    return PairingText(code, computer_public, secret, relay_url, fields.get("a") == 1)
