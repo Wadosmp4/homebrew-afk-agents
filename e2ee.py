@@ -152,7 +152,7 @@ def pairing_text(
 
 
 def parse_pairing_text(text: str) -> PairingText:
-    text = text.strip()
+    text = "".join(text.split())
     if not text.startswith(PAIRING_PREFIX):
         raise ValueError("not a pairing code")
     try:
