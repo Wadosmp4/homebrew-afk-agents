@@ -139,6 +139,12 @@ class CompanionConfig:
     # so switching one agent's identity can never bleed into the other's.
     codex_active_account: str = "vscode"
     codex_personal_api_key: Optional[str] = None
+    # End-to-end encryption (keyring.py): this computer's private key and the keys it publishes under, both
+    # secrets; the public keys of the phones it trusts; and the id the relay knows it by.
+    e2ee_private_key: Optional[str] = None
+    e2ee_epochs: Optional[str] = None
+    e2ee_phones: dict[str, str] = field(default_factory=dict)
+    computer_id: Optional[str] = None
 
 
 # --- SQLite-backed storage (Companion-Local Token Entry & SQLite Config plan) ---
@@ -149,7 +155,7 @@ class CompanionConfig:
 # CompanionConfig's own dataclass field types - `from __future__ import
 # annotations` makes those types plain strings at runtime (postponed
 # evaluation), which would need fragile parsing to use reliably here.
-_JSON_FIELDS = frozenset({"observe_entrypoints", "cli_env"})
+_JSON_FIELDS = frozenset({"observe_entrypoints", "cli_env", "e2ee_phones"})
 _BOOL_FIELDS = frozenset({"observe_auto_approve", "digest_use_api"})
 _FLOAT_FIELDS = frozenset({"heartbeat_interval", "reconnect_initial_delay", "reconnect_max_delay", "observe_scan_interval"})
 
@@ -198,6 +204,7 @@ def _row_to_config(row: tuple) -> CompanionConfig:
     # Nothing may set environment variables for the Claude process, so entries stored by an earlier version are
     # never applied, and the next save clears them.
     data["cli_env"] = {}
+    data["e2ee_phones"] = data["e2ee_phones"] or {}
     return CompanionConfig(**data)
 
 
@@ -237,7 +244,7 @@ def _chmod_if_exists(path: str) -> None:
 # write copies the secrets and keeps the database copy. A later start of the daemon, which is the process that has
 # to read them for good, confirms the copy and only then removes it. `secret_state` records where this config is.
 
-SECRET_FIELDS = ("device_token", "personal_oauth_token", "codex_personal_api_key")
+SECRET_FIELDS = ("device_token", "personal_oauth_token", "codex_personal_api_key", "e2ee_private_key", "e2ee_epochs")
 _COPIED = "copied"
 _IN_KEYCHAIN = "keychain"
 PROCESS_MARKER = uuid.uuid4().hex
@@ -291,7 +298,7 @@ def _remove_file_copies(path: str) -> None:
         with conn:
             conn.execute(
                 "UPDATE config SET device_token = '', personal_oauth_token = NULL, "
-                "codex_personal_api_key = NULL WHERE id = 1"
+                "codex_personal_api_key = NULL, e2ee_private_key = NULL, e2ee_epochs = NULL WHERE id = 1"
             )
         conn.execute("VACUUM")
     directory = os.path.dirname(os.path.abspath(path))
@@ -351,7 +358,7 @@ def save_config(path: str, config: CompanionConfig) -> None:
         for name in SECRET_FIELDS:
             if name not in loaded or loaded[name] != data[name]:
                 _write_secret(store, name, data[name])
-        data.update(device_token="", personal_oauth_token=None, codex_personal_api_key=None)
+        data.update({name: None for name in SECRET_FIELDS}, device_token="")
     values = tuple(_to_column_value(name, data[name]) for name in _CONFIG_FIELDS)
     with contextlib.closing(_connect(path)) as conn, conn:
         conn.execute(
