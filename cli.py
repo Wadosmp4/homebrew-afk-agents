@@ -109,6 +109,13 @@ def _saved_http_url(config: CompanionConfig) -> str:
         raise SystemExit(1) from None
     return _derive_http_url(config.relay_url)
 
+# The installed background service waits for setup and starts on its own once the config exists, so telling
+# everyone to `afk-agents run` would start a second daemon next to it.
+START_HINT = (
+    "The background service picks this up on its own. If it isn't running, start it with "
+    "`brew services start afk-agents` (or run `afk-agents run` in a terminal)."
+)
+
 
 def _configure(args: argparse.Namespace) -> None:
     try:
@@ -121,7 +128,7 @@ def _configure(args: argparse.Namespace) -> None:
         CompanionConfig(relay_url=args.relay_url, device_token=args.device_token),
     )
     print(f"Config written to {args.config_path}")
-    print("Run `afk-agents run` to start the daemon.")
+    print(START_HINT)
 
 
 def _run(args: argparse.Namespace) -> None:
@@ -292,7 +299,7 @@ def _pair(args: argparse.Namespace) -> None:
         relay_url, label, args.timeout, args.poll_interval, args.config_path
     )
     if approved is True:
-        print("Run `afk-agents run` to start the daemon.")
+        print(START_HINT)
     elif approved is None:
         print("Timed out waiting for approval - run `afk-agents pair` again.")
 
@@ -322,11 +329,9 @@ def _print_phone_pairing_code(relay_url: str, device_token: str, show_relay: boo
 
 
 def _pairing_code(args: argparse.Namespace) -> None:
-    # code-review finding: load_config's SQLite backing store can raise
-    # sqlite3.Error (a corrupted or locked db file) - this and the other two
-    # load_config call sites below all catch it alongside the pre-existing
-    # (OSError, ValueError, TypeError) trio, so a corrupted db produces this
-    # same friendly "run setup first" message instead of a raw traceback.
+    # The SQLite store can also raise sqlite3.Error (a corrupted or locked db
+    # file); catching it here, as at the other load_config call sites, turns
+    # that into the "run setup first" message instead of a traceback.
     try:
         config = load_config(args.config_path)
     except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
@@ -339,12 +344,11 @@ def _pairing_code(args: argparse.Namespace) -> None:
 
 
 def _token_set(args: argparse.Namespace) -> None:
-    """Companion-Local Token Entry & SQLite Config plan (R1, R2, R10; KTD5,
-    KTD8): sets `personal_oauth_token`/`codex_personal_api_key` locally,
-    with masked input and zero network transit. The stdin-isatty check
-    happens before `getpass.getpass()` is ever called (KTD5) - `getpass`'s
-    own fallback silently accepts a piped value instead of refusing, which
-    could land a token in shell history or script output (R2)."""
+    """Sets `personal_oauth_token`/`codex_personal_api_key` locally, with
+    masked input and no network transit. The stdin-isatty check comes before
+    `getpass.getpass()`, because getpass's own fallback silently accepts a
+    piped value instead of refusing, which could land a token in shell
+    history or script output."""
     if not sys.stdin.isatty():
         print("`token set` requires an interactive terminal - refusing to read a piped or redirected value.")
         sys.exit(1)
@@ -358,17 +362,13 @@ def _token_set(args: argparse.Namespace) -> None:
         print(f"No existing config at {args.config_path} - run `afk-agents setup` first.")
         sys.exit(1)
 
-    # code-review finding (P1): the load-mutate-save pattern this used to
-    # follow (load the whole config, set one field on the in-memory
-    # dataclass, save the whole thing back) races a concurrent daemon-
-    # triggered save_config - whichever save lands second would silently
-    # revert every field the other one just changed. A targeted single-
-    # column UPDATE can't clobber a concurrent change to a different
-    # field, because it never touches any column but this one.
+    # A single-column UPDATE, not load-mutate-save of the whole config: a
+    # whole-config save racing a concurrent daemon save_config would revert
+    # whichever fields the other one changed.
     field = "personal_oauth_token" if args.agent == "claude" else "codex_personal_api_key"
     update_config_field(args.config_path, **{field: token})
     print(f"{label} personal token saved locally.")
-    print("A running companion won't pick this up until it's restarted (`afk-agents run`).")
+    print("A running companion picks this up after a restart: `brew services restart afk-agents`.")
 
 
 def _rules_list(args: argparse.Namespace) -> None:
@@ -531,7 +531,7 @@ def _setup(args: argparse.Namespace) -> None:
             relay_url, label, DEFAULT_PAIR_TIMEOUT_SECONDS, DEFAULT_PAIR_POLL_INTERVAL_SECONDS, args.config_path
         )
         if approved is True:
-            print("Run `afk-agents run` to start the daemon.")
+            print(START_HINT)
         elif approved is None:
             print("Timed out waiting for approval - run `afk-agents setup` again.")
         return

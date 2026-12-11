@@ -1,30 +1,25 @@
 """Companion configuration: relay URL and device identity.
 
-Contract for U1 (relay): `device_token` is a companion-kind bearer token.
-The normal path to getting one is `afk-agents setup` (cli.py) -
-claiming a one-time bootstrap code a relay operator generated locally
-via `relay/bootstrap_companion.py` (an operator action against the
-database, not an HTTP call - see relay/auth.py's module docstring for
-why minting stays off the network).
+`device_token` is a companion-kind bearer token for the relay. The normal
+way to get one is `afk-agents setup` (cli.py), which claims a one-time
+bootstrap code a relay operator generated locally with
+`relay/bootstrap_companion.py` (an action against the database, not an
+HTTP call - see relay/auth.py's module docstring for why minting stays
+off the network).
 
-Companion-Local Token Entry & SQLite Config plan: storage moved from a
-standalone JSON file to a `config` table inside the companion's existing
-`session_registry.db` (KD2/KTD1-KTD4) - one more local SQLite table,
-following the exact `PRAGMA table_info` + `ALTER TABLE ... ADD COLUMN`
-migration shape and `INSERT ... ON CONFLICT DO UPDATE` upsert shape
-session_registry.py's own `sessions` table already uses, rather than a
-second, differently-shaped local storage mechanism. `load_config`/
-`save_config` keep their exact existing signatures and call shape (R5) -
-`path` now means the SQLite db path (defaulting to
-session_registry.DEFAULT_SESSION_REGISTRY_PATH), not a JSON file path.
-`DEFAULT_CONFIG_PATH` is kept as a named constant purely as the legacy
-JSON migration-source path `load_config` checks on its very first call
-after an upgrade (see load_config's own docstring) - it is no longer what
-`load_config`/`save_config` read or write themselves.
+The config lives in a `config` table inside the companion's
+`session_registry.db`, using the same `PRAGMA table_info` +
+`ALTER TABLE ... ADD COLUMN` migration shape and
+`INSERT ... ON CONFLICT DO UPDATE` upsert shape as session_registry.py's
+`sessions` table, so there is one local storage mechanism, not two.
+`path` in `load_config`/`save_config` is the SQLite db path (default
+session_registry.DEFAULT_SESSION_REGISTRY_PATH). `DEFAULT_CONFIG_PATH`
+names the JSON file `load_config` imports from when the table has no row
+yet (see load_config's docstring); the config is never stored there.
 
 The stored data holds secrets (`device_token`, `personal_oauth_token`,
-`codex_personal_api_key`), so every file this module creates carries the
-same owner-only-readable posture the old JSON file had: a process-wide
+`codex_personal_api_key`), so every file this module creates is
+owner-only readable: a process-wide
 `os.umask(0o077)` set once at import time (before this module's own first
 connection, so the db file and its `-journal` sidecar are both born at
 safe permissions - a post-hoc chmod alone only protects the success path,

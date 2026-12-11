@@ -331,6 +331,48 @@ def test_companion_version_is_read_from_the_afk_agents_package(monkeypatch):
     assert daemon_module._companion_version() == "0.7.0"
 
 
+def test_an_unpaired_daemon_waits_for_setup_instead_of_exiting(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    paired = CompanionConfig(relay_url="ws://127.0.0.1:1/ws/companion", device_token="t")
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            save_config(path, paired)  # setup finishes while the service is waiting
+
+    config = daemon_module.wait_for_config(path, sleep=sleep)
+
+    assert config.relay_url == paired.relay_url
+    assert sleeps == [daemon_module.SETUP_POLL_SECONDS] * 2
+
+
+def test_waiting_for_setup_is_logged_once(tmp_path, caplog):
+    path = str(tmp_path / "session_registry.db")
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 5:
+            save_config(path, CompanionConfig(relay_url="ws://127.0.0.1:1/ws/companion", device_token="t"))
+
+    with caplog.at_level("INFO", logger="companion.daemon"):
+        daemon_module.wait_for_config(path, sleep=sleep)
+
+    waiting = [r for r in caplog.records if "afk-agents setup" in r.getMessage()]
+    assert len(waiting) == 1
+
+
+def test_a_paired_daemon_starts_without_waiting(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    save_config(path, CompanionConfig(relay_url="ws://127.0.0.1:1/ws/companion", device_token="t"))
+
+    def sleep(seconds):
+        raise AssertionError("a paired daemon must not wait")
+
+    assert daemon_module.wait_for_config(path, sleep=sleep).device_token == "t"
+
+
 def test_companion_version_falls_back_to_0_0_0_when_neither_source_is_available(monkeypatch):
     """Belt-and-suspenders last resort: "0.0.0" is always below any relay
     version floor, so a broken lookup degrades to "rejected as too old"

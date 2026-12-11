@@ -52,6 +52,7 @@ import os
 import pathlib
 import random
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 from uuid import uuid4
@@ -73,6 +74,7 @@ from .adapters.events import Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config
+from .updater import PACKAGE_NAME
 from .plan_state import PlanState
 from .status_socket import StatusSocketServer
 
@@ -107,7 +109,7 @@ def _companion_version() -> str:
     anticipated), so a broken lookup still degrades to "rejected as too
     old" rather than crashing every connection attempt."""
     try:
-        return importlib.metadata.version("afk-agents")
+        return importlib.metadata.version(PACKAGE_NAME)
     except importlib.metadata.PackageNotFoundError:
         pass
     try:
@@ -135,14 +137,11 @@ COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "pl
 RESTART_CLOSE_CODES = frozenset({1001, 1012})
 RESTART_RETRY_JITTER_S = 1.0
 
-# Update Safety plan (U3), R4/R5/R6, KTD10: a second, separate Unix socket
-# from ObserveAdapter's own hooks.sock (adapters/observe_adapter.py) - this
-# one exists purely so the `companion precheck` CLI command (companion/cli.py)
-# can ask a running daemon "how many sessions do you consider active right
-# now" before an operator runs `brew upgrade`. Homebrew has no pre-upgrade
-# hook to wire this into (see this unit's plan), so it's a standalone
-# command the operator runs themselves - never something `brew upgrade`
-# itself depends on or blocks on (R5).
+# A second Unix socket, separate from ObserveAdapter's hooks.sock: it lets
+# `afk-agents precheck` (cli.py) ask a running daemon how many sessions it
+# considers active before someone runs `brew upgrade`. Homebrew has no
+# pre-upgrade hook, so this is a command the operator runs; `brew upgrade`
+# never depends on or waits for it.
 DEFAULT_STATUS_SOCKET_PATH = os.path.expanduser("~/.config/afk-agents/status.sock")
 
 # code-review finding (P1): the post-restart SDK-resume fast path below
@@ -298,14 +297,11 @@ class CompanionDaemon:
         # Same injectability reason, for session_registry.py's own default
         # path - see _try_resume_sdk_session for why this exists at all.
         self.session_registry_path = session_registry_path
-        # Update Safety plan (U3), R4/R6, KTD10: same injectability reason
-        # as the paths above - tests must never bind the real
-        # ~/.config/afk-agents/status.sock, and a machine
-        # running two daemons in parallel (dev + real) needs distinct
-        # sockets too. The server itself lives in status_socket.py (code
-        # review finding, maintainability) - this daemon only supplies the
-        # path and its own _count_active_sessions as the one thing the
-        # server needs to answer with.
+        # Injectable for the same reason as the paths above: tests must never
+        # bind the real status socket, and two daemons running side by side
+        # (dev and real) need different sockets. The server lives in
+        # status_socket.py; the daemon only supplies the path and
+        # _count_active_sessions.
         self.status_socket_path = status_socket_path or DEFAULT_STATUS_SOCKET_PATH
         # A lambda deferring the attribute lookup to call time, not a bound
         # method reference captured here - the latter would freeze in this
@@ -1249,10 +1245,37 @@ class CompanionDaemon:
             pass
 
 
+SETUP_POLL_SECONDS = 5.0
+
+
+def wait_for_config(
+    config_path: str,
+    poll_seconds: float = SETUP_POLL_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> CompanionConfig:
+    """The config, waiting for `afk-agents setup` to write it if there is none yet.
+
+    Homebrew installs the background service before the computer is paired. Exiting here would make launchd and
+    systemd restart the daemon in a tight loop until setup runs; waiting keeps the service running and lets it start
+    working as soon as setup finishes, without a restart."""
+    announced = False
+    while True:
+        try:
+            return load_config(config_path)
+        except FileNotFoundError:
+            if not announced:
+                logger.info("Not set up yet - waiting for `afk-agents setup` to pair this computer")
+                announced = True
+            sleep(poll_seconds)
+
+
 def main(config_path: Optional[str] = None, status_socket_path: Optional[str] = None) -> None:
     logging.basicConfig(level=logging.INFO)
     resolved_config_path = config_path or DEFAULT_SESSION_REGISTRY_PATH
-    config = load_config(resolved_config_path)
+    try:
+        config = wait_for_config(resolved_config_path)
+    except KeyboardInterrupt:
+        return
     try:
         check_ws_url(config.relay_url)
     except ValueError as exc:
