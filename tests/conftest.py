@@ -17,8 +17,15 @@ from __future__ import annotations
 import pytest
 
 import companion.config as config_module
+from companion import secret_store
 
 
 @pytest.fixture(autouse=True)
 def _isolate_default_config_path(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(tmp_path / "unused-legacy-config.json"))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_keychain(monkeypatch):
+    """No test reads or writes the user's Keychain. Tests of the Keychain path install a fake over this."""
+    monkeypatch.setattr(secret_store, "default_store", lambda path: None)

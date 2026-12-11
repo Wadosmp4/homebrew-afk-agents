@@ -72,6 +72,7 @@ from typing import Optional, Sequence
 from urllib.parse import urlsplit
 
 from . import hook_bridge, updater
+from .secret_store import SecretStoreError
 from .invite import check_ws_url, is_local_host, looks_like_invite, parse_invite
 from .config import (
     CompanionConfig,
@@ -719,7 +720,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.func(args)
+    try:
+        args.func(args)
+    except SecretStoreError as exc:
+        sys.exit(f"Could not use this computer's secrets in the Keychain: {exc}")
 
 
 if __name__ == "__main__":

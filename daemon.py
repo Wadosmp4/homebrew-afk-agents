@@ -74,6 +74,7 @@ from .adapters.events import Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config
+from .secret_store import SecretStoreError
 from .updater import PACKAGE_NAME
 from .plan_state import PlanState
 from .status_socket import StatusSocketServer
@@ -1259,13 +1260,20 @@ def wait_for_config(
     systemd restart the daemon in a tight loop until setup runs; waiting keeps the service running and lets it start
     working as soon as setup finishes, without a restart."""
     announced = False
+    unreadable = False
     while True:
         try:
-            return load_config(config_path)
+            return load_config(config_path, confirm_secrets=True)
         except FileNotFoundError:
             if not announced:
                 logger.info("Not set up yet - waiting for `afk-agents setup` to pair this computer")
                 announced = True
+            sleep(poll_seconds)
+        except SecretStoreError as exc:
+            # Retried rather than exiting: a locked Keychain clears on its own, and a restart loop would not help.
+            if not unreadable:
+                logger.error("Cannot read this computer's secrets: %s", exc)
+                unreadable = True
             sleep(poll_seconds)
 
 

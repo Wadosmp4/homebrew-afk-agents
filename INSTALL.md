@@ -187,6 +187,7 @@ Without Homebrew or systemd (for example on a Mac), use the same `pip` install a
 - The companion only starts and watches sessions on your computer. The app can only act through it.
 - Each phone and each computer has its own key. In the app, **Settings → Paired devices → Revoke** cuts one off at once, for example a lost phone.
 - Session messages pass through our service between your computer and your phone, so don't put anything in a session you wouldn't want it to carry.
+- On a Mac, the computer's login and any Claude or Codex token you added are kept in your Keychain, with nothing to click. On Linux they are kept in a file only your user can read. A program running as you can still ask the Keychain for them, so this guards against stolen files and backups, not against such a program. If you ever go back to an older version of the companion on a Mac, run `afk-agents setup` again.
 - Commands that Claude wants to run wait for your approval in the app, unless you chose a more automatic permission mode for a session.
 - Claude sessions the companion starts are told not to read the companion's own passwords, look them up in the Keychain or list their environment variables. This is a precaution, not a wall: an agent allowed to run any command can still get around it. Codex sessions do not have it yet.
 
@@ -198,5 +199,7 @@ brew uninstall afk-agents
 brew untap Wadosmp4/afk-agents
 rm -rf ~/.config/afk-agents
 ```
+
+On a Mac, the saved logins are Keychain entries named `afk-agents`. Delete them in Keychain Access.
 
 Then revoke the computer in the app under **Settings → Paired devices**.
