@@ -9,6 +9,7 @@ import pytest
 
 from companion import e2ee
 from companion.config import CompanionConfig, save_config
+from companion.daemon import CompanionDaemon
 from companion.keyring import Keyring
 from companion.sealed_link import MAX_FRAME_BYTES, SealedLink
 
@@ -197,3 +198,18 @@ def test_an_offer_without_proof_is_answered_with_no_grant(link):
     run(link.receive(phone.offer(bytes(16))))
 
     assert link.ws.sent == [{"token": "token", "type": "key_grant", "device_id": PHONE_ID, "grant": None}]
+
+
+def test_every_connection_sends_the_current_keys_to_the_trusted_phones(link, tmp_path):
+    phone = _paired(link)
+    daemon = CompanionDaemon(
+        link.keyring.config, config_path=link.keyring.path, status_socket_path=str(tmp_path / "s")
+    )
+    daemon.keyring = link.keyring
+    daemon._stop_event.set()
+
+    run(daemon._rotate_keys_loop(link))
+
+    [message] = link.ws.sent
+    assert message["type"] == "key_grant" and message["device_id"] == PHONE_ID
+    assert phone.epochs(message["grant"])

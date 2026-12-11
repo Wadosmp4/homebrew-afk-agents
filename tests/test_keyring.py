@@ -145,6 +145,24 @@ def test_a_malformed_offer_is_ignored(path, clock, offer):
     assert ring.accept_offer("phone-1", offer) is None
 
 
+def test_two_processes_that_read_the_config_before_there_were_keys_end_up_with_the_same_ones(path, clock):
+    service_config, command_config = load_config(path), load_config(path)
+
+    command = Keyring(command_config, path, clock=clock)
+    service = Keyring(service_config, path, clock=clock)
+
+    assert service.public_key == command.public_key
+
+
+def test_the_stored_key_list_stays_small_however_often_phones_are_removed(path, clock):
+    ring = _keyring(path, clock)
+    for _ in range(60):
+        ring.rotate()
+
+    stored = load_config(path).e2ee_epochs
+    assert len(json.loads(stored)) == 16 and len(stored) < 2000
+
+
 def test_a_grant_lists_the_trusted_phones(path, clock):
     ring = _keyring(path, clock)
     first, second = _paired(ring, clock, Phone("first")), _paired(ring, clock, Phone("second"))

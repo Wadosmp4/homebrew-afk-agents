@@ -581,7 +581,14 @@ def _setup(args: argparse.Namespace) -> None:
         return
 
     ws_url = _derive_ws_url(relay_url)
-    save_config(args.config_path, CompanionConfig(relay_url=ws_url, device_token=result["token"]))
+    # With its key pair from the start: the waiting service connects as soon as the config exists.
+    save_config(
+        args.config_path,
+        CompanionConfig(
+            relay_url=ws_url, device_token=result["token"],
+            e2ee_private_key=e2ee.b64encode(e2ee.generate_keypair().private),
+        ),
+    )
     print(f"This computer is now connected. Config written to {args.config_path}")
     _print_phone_pairing_code(relay_url, result["token"], args.config_path, getattr(args, "show_relay", False))
 

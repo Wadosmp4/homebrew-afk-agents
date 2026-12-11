@@ -514,6 +514,8 @@ class CompanionDaemon:
         return SealedLink(ws, self.keyring)
 
     async def _rotate_keys_loop(self, link: Any) -> None:
+        # On every connection: a key made while a grant could not be delivered reaches the phones now.
+        await link.send_grants()
         while not self._stop_event.is_set():
             if self.keyring is not None and self.keyring.rotate_if_due():
                 await link.send_grants()

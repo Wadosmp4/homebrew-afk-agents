@@ -9,11 +9,13 @@ import time
 from typing import Any, Callable, Iterable, Optional
 
 from . import e2ee
-from .config import CompanionConfig, update_config_field
+from .config import CompanionConfig, load_config, update_config_field
 
 ROTATE_AFTER_SECONDS = 7 * 24 * 3600
 # A replaced key outlives anything the relay can still replay under it.
 KEEP_REPLACED_SECONDS = 8 * 24 * 3600
+# The Keychain tool takes one command line of limited length, which bounds the stored list.
+MAX_EPOCHS = 16
 # How far a command's send time may be from this computer's clock, either way.
 COMMAND_MAX_AGE_SECONDS = 24 * 3600
 
@@ -69,10 +71,24 @@ class Keyring:
         with self._db() as conn:
             conn.execute(_PAIRING_SECRETS_TABLE)
             conn.execute("CREATE TABLE IF NOT EXISTS seen_commands (id TEXT PRIMARY KEY, sent_at REAL)")
+        self._adopt_stored_keys()
         if not config.e2ee_private_key:
             self._save(e2ee_private_key=e2ee.b64encode(e2ee.generate_keypair().private))
         if not config.e2ee_epochs:
             self._save_epochs([self._new_epoch(1)])
+
+    def _adopt_stored_keys(self) -> None:
+        """Another process (`afk-agents setup` or `pairing-code`) may have made the keys since this config was read.
+        Making a second set would leave the code it showed useless."""
+        if self.config.e2ee_private_key and self.config.e2ee_epochs:
+            return
+        try:
+            stored = load_config(self.path)
+        except FileNotFoundError:
+            return
+        for name in ("e2ee_private_key", "e2ee_epochs", "e2ee_phones", "computer_id"):
+            if value := getattr(stored, name):
+                setattr(self.config, name, value)
 
     @contextlib.contextmanager
     def _db(self):
@@ -120,7 +136,8 @@ class Keyring:
         epochs.append(self._new_epoch(epochs[-1]["n"] + 1))
         # An epoch was replaced when its successor began.
         cutoff = self.clock() - KEEP_REPLACED_SECONDS
-        self._save_epochs([epoch for epoch, successor in zip(epochs, epochs[1:]) if successor["at"] > cutoff] + epochs[-1:])
+        kept = [epoch for epoch, successor in zip(epochs, epochs[1:]) if successor["at"] > cutoff] + epochs[-1:]
+        self._save_epochs(kept[-MAX_EPOCHS:])
 
     def rotate_if_due(self) -> bool:
         if self.clock() - self._epochs()[-1]["at"] < ROTATE_AFTER_SECONDS:
