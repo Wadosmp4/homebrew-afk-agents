@@ -160,6 +160,9 @@ class Keyring:
             e2ee.shared_secret(self._private, phone_public)
         except (KeyError, TypeError, ValueError):
             return None
+        # A phone already trusted with this very key asks again when its grant never arrived. It needs no new secret.
+        if self.config.e2ee_phones.get(phone_id) == offer["k"]:
+            return self.grant(phone_id)
         public = self.public_key
         with self._db() as conn:
             rows = conn.execute("SELECT secret FROM pairing_secrets WHERE expires_at >= ?", (self.clock(),)).fetchall()
@@ -194,7 +197,12 @@ class Keyring:
         key = self.pair_key(phone_id)
         if key is None or self.computer_id is None:
             return None
-        body = {"computer_id": self.computer_id, "epochs": {str(e["n"]): e["k"] for e in self._epochs()}}
+        body = {
+            "computer_id": self.computer_id,
+            "epochs": {str(e["n"]): e["k"] for e in self._epochs()},
+            # So a phone the user already has can vouch for a newer one to their other computers.
+            "phones": dict(self.config.e2ee_phones),
+        }
         header = [e2ee.b64encode(self.public_key), self.config.e2ee_phones[phone_id]]
         return e2ee.seal(key, "grant", "", header, json.dumps(body).encode("utf-8"))
 

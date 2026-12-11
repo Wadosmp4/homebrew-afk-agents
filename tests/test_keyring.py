@@ -37,6 +37,7 @@ class Phone:
         header = [e2ee.b64encode(computer_public), e2ee.b64encode(self.keys.public)]
         body = json.loads(e2ee.open_sealed(self.pair_key(computer_public), "grant", "", header, grant))
         assert body["computer_id"] == COMPUTER_ID
+        self.known_phones = body["phones"]
         self.epochs = {int(n): e2ee.b64decode(k) for n, k in body["epochs"].items()}
 
     def command(self, computer_public, action, sent_at, command_id="c-1", session_id=None, cls="other"):
@@ -142,6 +143,26 @@ def test_a_malformed_offer_is_ignored(path, clock, offer):
     ring = _keyring(path, clock)
     ring.new_pairing_secret(ttl=300)
     assert ring.accept_offer("phone-1", offer) is None
+
+
+def test_a_grant_lists_the_trusted_phones(path, clock):
+    ring = _keyring(path, clock)
+    first, second = _paired(ring, clock, Phone("first")), _paired(ring, clock, Phone("second"))
+    first.take_grant(ring.public_key, ring.grant(first.id))
+    assert first.known_phones == {
+        "first": e2ee.b64encode(first.keys.public),
+        "second": e2ee.b64encode(second.keys.public),
+    }
+
+
+def test_a_trusted_phone_that_missed_its_grant_gets_it_again_but_not_with_another_key(path, clock):
+    ring = _keyring(path, clock)
+    phone = _paired(ring, clock)
+    same = {"k": e2ee.b64encode(phone.keys.public), "p": "stale"}
+    other = {"k": e2ee.b64encode(e2ee.generate_keypair().public), "p": "stale"}
+
+    assert ring.accept_offer(phone.id, same) is not None
+    assert ring.accept_offer(phone.id, other) is None
 
 
 def test_a_removed_phone_cannot_read_what_comes_after_or_send_commands(path, clock):

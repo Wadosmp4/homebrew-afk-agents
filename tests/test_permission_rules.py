@@ -454,7 +454,7 @@ async def test_the_hello_carries_the_capability_and_the_requests_still_pending(s
         config_path=str(tmp_path / "companion_config.json"),
         session_registry_path=projects.rules,
     )
-    assert daemon._hello()["capabilities"] == ["permission_rules", "attachments", "find_folders", "plan"]
+    assert daemon._hello()["capabilities"] == ["permission_rules", "attachments", "find_folders", "plan", "e2ee"]
     assert daemon._hello()["pending_request_ids"] == []
 
     client, events = await _sdk_session(sdk, projects.a)

@@ -62,6 +62,8 @@ import websockets
 
 from . import attachments, history, projects, session_registry
 from .invite import check_ws_url
+from .keyring import Keyring
+from .sealed_link import SealedLink
 from .actions import attachments as attachment_actions
 from .actions import files_git, merge_handlers
 from .actions import projects as project_actions
@@ -135,7 +137,9 @@ COMPANION_VERSION = _companion_version()
 # What this companion supports beyond the base protocol, told to the relay in every hello and passed on to phones
 # in `companion_status`, so a phone shows a feature only for computers that have it.
 # "plan": this companion applies the relay's plan to past-session history (plan_state.py).
-COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "plan")
+COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "plan", "e2ee")
+# How often to see whether the event key is due for renewal.
+KEY_ROTATION_CHECK_SECONDS = 60 * 60
 
 # Close codes meaning "the relay is restarting": 1012 now, 1001 from a relay that predates it.
 RESTART_CLOSE_CODES = frozenset({1001, 1012})
@@ -232,6 +236,8 @@ class CompanionDaemon:
         # shared session_registry.db file, not the legacy JSON path -
         # config.py's own load_config/save_config now read/write a table
         # inside it.
+        # Made at the first connection: it creates this computer's keys.
+        self.keyring: Optional[Keyring] = None
         self.config_path = config_path or DEFAULT_SESSION_REGISTRY_PATH
         # Project rules sit beside the session registry and the config, in the same file.
         self.permission_rules_path = session_registry_path or self.config_path
@@ -497,7 +503,21 @@ class CompanionDaemon:
         self._backoff = self.config.reconnect_initial_delay  # reset on success
         self._quick_retry_available = True
         self.state = "connected"
-        await self._serve_connection(ws)
+        await self._serve_connection(self._make_link(ws, reply))
+
+    def _make_link(self, ws: Any, ack: dict[str, Any]) -> Any:
+        """The connection everything after the hello goes through. It seals what is sent and opens what arrives."""
+        if self.keyring is None:
+            self.keyring = Keyring(self.config, self.config_path)
+        if isinstance(ack.get("device_id"), str):
+            self.keyring.set_computer_id(ack["device_id"])
+        return SealedLink(ws, self.keyring)
+
+    async def _rotate_keys_loop(self, link: Any) -> None:
+        while not self._stop_event.is_set():
+            if self.keyring is not None and self.keyring.rotate_if_due():
+                await link.send_grants()
+            await self._sleep_or_stop(KEY_ROTATION_CHECK_SECONDS)
 
     def _hello(self) -> dict[str, Any]:
         """The first message on every connection. `pending_request_ids` lets the relay drop inbox rows for requests
@@ -523,6 +543,7 @@ class CompanionDaemon:
         tasks = [
             asyncio.create_task(self._heartbeat_loop(ws)),
             asyncio.create_task(self._rotate_token_loop()),
+            asyncio.create_task(self._rotate_keys_loop(ws)),
             asyncio.create_task(self._receive_loop(ws)),
             asyncio.create_task(self._watch_active_sessions(ws)),
             asyncio.create_task(self._stop_event.wait()),
@@ -622,6 +643,11 @@ class CompanionDaemon:
                     continue
                 if not isinstance(message, dict):
                     continue
+                # In a running daemon this is always the sealed link; unit tests drive the loop with a plain socket.
+                if isinstance(ws, SealedLink):
+                    message = await ws.receive(message)
+                    if message is None:
+                        continue
                 kind = message.get("type")
                 if kind == "action":
                     asyncio.create_task(self._handle_action(ws, message.get("action") or {}))
