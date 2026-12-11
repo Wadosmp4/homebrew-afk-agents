@@ -10,6 +10,8 @@ comment on them).
 """
 from __future__ import annotations
 
+from companion import e2ee
+
 import json
 import os
 import socket
@@ -143,6 +145,12 @@ def test_no_subcommand_is_a_usage_error():
 
 
 # --- pair ------------------------------------------------------------------
+
+
+def _shown(out: str) -> e2ee.PairingText:
+    """What the QR code and the copyable line carry."""
+    [line] = [line.strip() for line in out.splitlines() if line.strip().startswith(e2ee.PAIRING_PREFIX)]
+    return e2ee.parse_pairing_text(line)
 
 
 @pytest.mark.parametrize(
@@ -335,10 +343,11 @@ def test_pairing_code_prints_only_the_code_by_default(monkeypatch, tmp_path, cap
     assert captured["relay_url"] == "https://relay.example.com"
     assert captured["device_token"] == "tok-abc123"
     out = capsys.readouterr().out
-    assert "482913" in out
+    assert _shown(out).code == "482913"
     # The app already knows the service address: nobody should have to read or type it.
     assert "relay.example.com" not in out
     assert "Relay address" not in out
+    assert _shown(out).relay_url == "https://relay.example.com"
 
 
 @pytest.mark.parametrize("command", ["pairing-code", "setup"])
@@ -363,7 +372,7 @@ def test_pairing_code_prints_the_address_too_when_asked(monkeypatch, tmp_path, c
     main(["pairing-code", "--show-relay", "--config-path", str(config_path)])
 
     out = capsys.readouterr().out
-    assert "482913" in out
+    assert _shown(out).code == "482913"
     assert "https://relay.example.com" in out
 
 
@@ -376,7 +385,7 @@ def test_setup_prints_only_the_code_after_claiming_an_invitation(monkeypatch, tm
     main(["setup", "--invite", make_invite("https://relay.example.com", "123456"), "--config-path", str(tmp_path / "config.json")])
 
     out = capsys.readouterr().out
-    assert "135790" in out
+    assert _shown(out).code == "135790"
     assert "relay.example.com" not in out
 
 
@@ -447,7 +456,7 @@ def test_setup_on_an_already_configured_mac_just_prints_a_phone_pairing_code(mon
 
     assert captured["relay_url"] == "https://relay.example.com"
     assert captured["device_token"] == "tok-abc123"
-    assert "482913" in capsys.readouterr().out
+    assert _shown(capsys.readouterr().out).code == "482913"
 
 
 def test_setup_with_a_bootstrap_code_claims_it_then_prints_a_phone_code(monkeypatch, tmp_path, capsys):
@@ -462,7 +471,7 @@ def test_setup_with_a_bootstrap_code_claims_it_then_prints_a_phone_code(monkeypa
     assert loaded.relay_url == "wss://relay.example.com/ws/companion"
     assert loaded.device_token == "tok-new"
     out = capsys.readouterr().out
-    assert "111111" in out
+    assert _shown(out).code == "111111"
 
 
 def test_setup_sends_the_bootstrap_code_the_user_typed(monkeypatch, tmp_path):
@@ -572,7 +581,7 @@ def test_setup_with_an_invitation_carries_its_own_address_and_claims_its_code(mo
         return {"token": "device-token"}
 
     monkeypatch.setattr(cli, "_claim_bootstrap_code", claim)
-    monkeypatch.setattr(cli, "_print_phone_pairing_code", lambda url, token, show_relay=False: print("PHONE CODE"))
+    monkeypatch.setattr(cli, "_print_phone_pairing_code", lambda url, token, config_path, show_relay=False: print("PHONE CODE"))
     monkeypatch.setattr("builtins.input", _fake_input("y", make_invite("https://relay.example.com", "123456")))
 
     main(["setup", "--config-path", str(tmp_path / "config.json")])

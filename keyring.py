@@ -20,6 +20,7 @@ COMMAND_MAX_AGE_SECONDS = 24 * 3600
 _STATE_CLASSES = frozenset(
     {"session_started", "permission_request", "permission_resolved", "waiting_for_input", "session_ended", "error"}
 )
+_PAIRING_SECRETS_TABLE = "CREATE TABLE IF NOT EXISTS pairing_secrets (secret TEXT PRIMARY KEY, expires_at REAL)"
 _PUSH_CATEGORIES = {
     "waiting_for_input": "waiting_for_input",
     "error": "error",
@@ -41,6 +42,15 @@ def event_header(event_type: str, data: dict[str, Any]) -> tuple[str, Optional[s
     return cls, request_id if isinstance(request_id, str) else None, push
 
 
+def store_pairing_secret(path: str, secret: bytes, ttl: float, clock: Callable[[], float] = time.time) -> None:
+    """Records a secret shown on screen, where the running service looks for it when a phone answers."""
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("PRAGMA secure_delete = ON")
+        conn.execute(_PAIRING_SECRETS_TABLE)
+        conn.execute("DELETE FROM pairing_secrets WHERE expires_at < ?", (clock(),))
+        conn.execute("INSERT INTO pairing_secrets VALUES (?, ?)", (e2ee.b64encode(secret), clock() + ttl))
+
+
 def command_class(action: dict[str, Any]) -> str:
     """The free-plan allowance a command spends, which the relay counts without seeing the command."""
     if action.get("kind") == "start_session":
@@ -57,7 +67,7 @@ class Keyring:
         self.clock = clock
         self._last_seq = 0
         with self._db() as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS pairing_secrets (secret TEXT PRIMARY KEY, expires_at REAL)")
+            conn.execute(_PAIRING_SECRETS_TABLE)
             conn.execute("CREATE TABLE IF NOT EXISTS seen_commands (id TEXT PRIMARY KEY, sent_at REAL)")
         if not config.e2ee_private_key:
             self._save(e2ee_private_key=e2ee.b64encode(e2ee.generate_keypair().private))
@@ -142,11 +152,9 @@ class Keyring:
         return e2ee.pair_key(self._private, peer, self.public_key, peer)
 
     def new_pairing_secret(self, ttl: float) -> bytes:
-        """A secret to show on screen. Kept in the config database, where the running service finds it."""
+        """A secret to show on screen."""
         secret = e2ee.new_key()[: e2ee.PAIRING_SECRET_BYTES]
-        with self._db() as conn:
-            conn.execute("DELETE FROM pairing_secrets WHERE expires_at < ?", (self.clock(),))
-            conn.execute("INSERT INTO pairing_secrets VALUES (?, ?)", (e2ee.b64encode(secret), self.clock() + ttl))
+        store_pairing_secret(self.path, secret, ttl, self.clock)
         return secret
 
     def accept_offer(self, phone_id: str, offer: Any) -> Optional[dict[str, Any]]:
