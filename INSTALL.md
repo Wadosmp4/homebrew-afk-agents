@@ -147,7 +147,7 @@ On Linux this is usually simpler than Homebrew: it needs only Python 3.10 or new
 
 ```bash
 python3 -m venv ~/.afk-agents
-~/.afk-agents/bin/pip install "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.7.1"
+~/.afk-agents/bin/pip install "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.8.0"
 ~/.afk-agents/bin/afk-agents setup
 ```
 
@@ -176,7 +176,7 @@ loginctl enable-linger "$USER"      # keeps it running when you are logged out
 systemctl --user status afk-agents
 ```
 
-To update later: `~/.afk-agents/bin/afk-agents update` (version 0.3.1 and newer; it restarts the service for you). On 0.3.0, once by hand: `~/.afk-agents/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@<new version>"`, then `systemctl --user restart afk-agents`. To use Codex as well, add the extra: `pip install "afk-agents[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.7.1"`.
+To update later: `~/.afk-agents/bin/afk-agents update` (version 0.3.1 and newer; it restarts the service for you). On 0.3.0, once by hand: `~/.afk-agents/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@<new version>"`, then `systemctl --user restart afk-agents`. To use Codex as well, add the extra: `pip install "afk-agents[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.8.0"`.
 
 ## Other ways to run it
 
