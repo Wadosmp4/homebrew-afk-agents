@@ -478,8 +478,11 @@ class SDKAdapter:
         # garbage-collected after the loop is gone.
         await cancel_and_wait(session.reader_task)
         await cancel_and_wait(session.context_task)
-        await session.client.disconnect()
+        # The session is over for the person who ended it the moment it is announced. Stopping the CLI behind it can
+        # take 5-15 s (it gets 5 s to finish on its own, then SIGTERM, then SIGKILL, and one busy with a turn or
+        # tools does not exit on its own), so that is not waited on before telling the phone.
         session.end("disconnected")
+        await session.client.disconnect()
 
     async def disconnect_all(self) -> None:
         """Daemon shutdown (companion/daemon.py's run()): every still-active

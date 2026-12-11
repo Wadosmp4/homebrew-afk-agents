@@ -1343,6 +1343,30 @@ async def test_disconnect_stops_session_and_emits_lifecycle_event(adapter):
 
 
 @pytest.mark.asyncio
+async def test_disconnect_announces_the_end_before_the_slow_shutdown_of_the_cli_finishes(adapter):
+    """A CLI busy with a turn takes seconds to stop; the phone must not wait for that to see the session end."""
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+    release = asyncio.Event()
+
+    async def slow_disconnect():
+        await release.wait()
+        client.disconnected = True
+
+    client.disconnect = slow_disconnect
+    ending = asyncio.create_task(adapter.disconnect("s1"))
+
+    ended = await asyncio.wait_for(events.__anext__(), timeout=1)
+    assert ended.type == "session_ended"
+    assert not ending.done()
+    release.set()
+    await ending
+    assert client.disconnected is True
+
+
+@pytest.mark.asyncio
 async def test_disconnect_denies_a_pending_permission_request_first(adapter):
     """F3/R5: ending a session must durably deny any still-open permission
     request on it, same as interrupt()'s own deny-pending loop."""
