@@ -39,6 +39,9 @@ class SealedLink:
     def __aiter__(self):
         return self.ws.__aiter__()
 
+    async def close(self, *args: Any, **kwargs: Any) -> None:
+        await self.ws.close(*args, **kwargs)
+
     # --- sending ---
 
     async def send(self, text: str) -> None:
