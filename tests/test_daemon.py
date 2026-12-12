@@ -468,6 +468,50 @@ async def test_daemon_reconnects_after_relay_restart_without_losing_identity(tmp
         await _stop_server(server2)
 
 
+def test_a_version_floor_this_companion_already_meets_is_not_an_upgrade_notice(monkeypatch):
+    from companion import daemon as daemon_module
+
+    monkeypatch.setattr(daemon_module, "COMPANION_VERSION", "0.9.3")
+    assert daemon_module._floor_already_met("unsupported companion version - minimum required is 0.9.0") is True
+    assert daemon_module._floor_already_met("unsupported companion version - minimum required is 0.9.3") is True
+    assert daemon_module._floor_already_met("unsupported companion version - minimum required is 0.9.4") is False
+    assert daemon_module._floor_already_met("unsupported companion version - minimum required is 1.0.0") is False
+    assert daemon_module._floor_already_met("") is False  # nothing to compare: keep the cautious behaviour
+
+
+@pytest.mark.asyncio
+async def test_run_reconnects_when_the_relay_names_a_floor_this_companion_already_meets(tmp_path, monkeypatch):
+    from companion import daemon as daemon_module
+
+    monkeypatch.setattr(daemon_module, "COMPANION_VERSION", "0.9.3")
+    port = _free_port()
+    hellos = []
+
+    async def handler(ws):
+        await ws.recv()
+        hellos.append(1)
+        await ws.close(code=4402, reason="unsupported companion version - minimum required is 0.9.0")
+
+    server = await websockets.serve(handler, "127.0.0.1", port)
+    try:
+        daemon = CompanionDaemon(
+            _fast_config(port, "irrelevant-token"),
+            observe_adapter=_test_observe_adapter(tmp_path),
+            recents_path=str(tmp_path / "recent_projects.json"),
+            config_path=str(tmp_path / "companion_config.json"),
+            session_registry_path=str(tmp_path / "session_registry.db"),
+        )
+        task = asyncio.create_task(daemon.run())
+        await _wait_until(lambda: len(hellos) >= 2)  # it came back for another try
+        assert daemon.state != "version_blocked"
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
 @pytest.mark.asyncio
 async def test_run_blocks_without_reconnecting_when_relay_closes_with_version_floor_code(tmp_path):
     """Update Safety plan (U2/R10/KTD9/AE8): a 4402 close (KTD6 - "version

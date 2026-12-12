@@ -128,6 +128,17 @@ def _companion_version() -> str:
     return "0.0.0"
 
 
+def _floor_already_met(reason: str) -> bool:
+    """Whether the version floor a relay names in its 4402 close is one this companion already meets. Such a refusal
+    was not about this companion's version (a message that reached the relay before the hello, say), and waiting
+    for an upgrade that is not needed would leave it disconnected until someone restarted it."""
+    match = re.search(r"minimum required is (\d+)\.(\d+)\.(\d+)", reason or "")
+    own = re.match(r"(\d+)\.(\d+)\.(\d+)", COMPANION_VERSION)
+    if match is None or own is None:
+        return False
+    return tuple(int(n) for n in own.groups()) >= tuple(int(n) for n in match.groups())
+
+
 # Read once at import time (daemon startup) and cached for the process
 # lifetime (KTD1) - every hello this companion ever sends (_connect_and_serve
 # below) reports this same value, rather than re-reading package metadata on
@@ -445,7 +456,11 @@ class CompanionDaemon:
                     # expectation - while genuinely never reconnecting; only
                     # an explicit stop() call or the next deliberate service
                     # restart ends it.
-                    if isinstance(exc, websockets.exceptions.ConnectionClosed) and exc.code == 4402:
+                    if (
+                        isinstance(exc, websockets.exceptions.ConnectionClosed)
+                        and exc.code == 4402
+                        and not _floor_already_met(exc.reason)
+                    ):
                         self.state = "version_blocked"
                         logger.error(
                             "relay rejected this companion's connection for being below "
