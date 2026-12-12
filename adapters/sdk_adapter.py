@@ -82,6 +82,9 @@ _LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS = 10.0
 AFK_SERVER = "afk"
 SEND_TO_PHONE = "send_to_phone"
 SEND_TO_PHONE_TOOL = f"mcp__{AFK_SERVER}__{SEND_TO_PHONE}"
+
+# How long background tasks may stay silent before a held-back "waiting for input" is announced anyway.
+STALE_TASK_SECONDS = 600.0
 # The SDK warns that an allowed tool bypasses `can_use_tool`; for this one tool that is the point.
 warnings.filterwarnings("ignore", message=f".*{SEND_TO_PHONE_TOOL}", category=CanUseToolShadowedWarning)
 _SEND_TO_PHONE_DESCRIPTION = (
@@ -593,6 +596,10 @@ class _Session:
         # The subtype of a finished turn whose "waiting_for_input" is being held back because
         # `active_tasks` was not empty; emitted once the last task ends.
         self.deferred_waiting: Optional[str] = None
+        # When the last report about a background task arrived, and the timer that gives up on a held-back
+        # "waiting for input" once they have been silent for STALE_TASK_SECONDS.
+        self.last_task_report = monotonic()
+        self._stale_timer: Optional[asyncio.TimerHandle] = None
 
     def emit(self, type_: str, **data: Any) -> Event:
         event = self.sequencer.emit(type_, **data)
@@ -607,6 +614,7 @@ class _Session:
         self._ended = True
         self.active_tasks.clear()
         self.deferred_waiting = None
+        self._cancel_stale_timer()
         self.emit("session_ended", reason=reason)
 
     async def prompt_stream(self):
@@ -839,22 +847,55 @@ class _Session:
         running - as soon as the last one finishes."""
         if self.active_tasks:
             self.deferred_waiting = subtype
+            self._arm_stale_timer(STALE_TASK_SECONDS)
         else:
             self.deferred_waiting = None
             self.emit("waiting_for_input", subtype=subtype)
 
     def _task_started(self, task_id: str) -> None:
         self.active_tasks.add(task_id)
+        self.last_task_report = monotonic()
 
     def _task_ended(self, task_id: str) -> None:
         self.active_tasks.discard(task_id)
+        self.last_task_report = monotonic()
         self.release_deferred_waiting()
 
     def release_deferred_waiting(self) -> None:
         """Emit a held-back "waiting_for_input" once nothing is left running."""
         if self.deferred_waiting is not None and not self.active_tasks:
+            self._cancel_stale_timer()
             subtype, self.deferred_waiting = self.deferred_waiting, None
             self.emit("waiting_for_input", subtype=subtype)
+
+    def _arm_stale_timer(self, delay: float) -> None:
+        self._cancel_stale_timer()
+        self._stale_timer = asyncio.get_running_loop().call_later(delay, self._give_up_on_silent_tasks)
+
+    def _cancel_stale_timer(self) -> None:
+        if self._stale_timer is not None:
+            self._stale_timer.cancel()
+            self._stale_timer = None
+
+    def _give_up_on_silent_tasks(self) -> None:
+        """A task whose end was never reported (its report was lost, or the CLI never sent one) would hold the
+        turn's "waiting for input" back for good, leaving the session reading as working for ever. Once no task
+        has reported anything for STALE_TASK_SECONDS they are treated as over."""
+        self._stale_timer = None
+        if self.deferred_waiting is None or not self.active_tasks:
+            return
+        silent_for = monotonic() - self.last_task_report
+        if silent_for < STALE_TASK_SECONDS:
+            self._arm_stale_timer(STALE_TASK_SECONDS - silent_for)
+            return
+        logger.warning(
+            "session %s: no report from %d background task(s) for %.0f s - treating them as finished",
+            self.session_id, len(self.active_tasks), silent_for,
+        )
+        for task_id in sorted(self.active_tasks):
+            self.emit("task_update", phase="notification", task_id=task_id, status="expired")
+        self.active_tasks.clear()
+        self.release_deferred_waiting()
 
     def _handle_message(self, message: Any) -> None:
         if isinstance(message, AssistantMessage):
@@ -903,6 +944,7 @@ class _Session:
                 tool_use_id=message.tool_use_id,
             )
         elif isinstance(message, TaskProgressMessage):
+            self.last_task_report = monotonic()
             self.emit(
                 "task_update",
                 phase="progress",

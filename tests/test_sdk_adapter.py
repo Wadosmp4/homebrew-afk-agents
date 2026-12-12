@@ -1576,6 +1576,13 @@ def _task_started(task_id: str) -> TaskStartedMessage:
     )
 
 
+def _task_progress(task_id: str) -> TaskProgressMessage:
+    return TaskProgressMessage(
+        subtype="task_progress", data={}, task_id=task_id, description="Reviewing", uuid=f"p-{task_id}",
+        session_id="s1", usage={"total_tokens": 0, "tool_uses": 0, "duration_ms": 1}, tool_use_id=f"tool-{task_id}",
+    )
+
+
 def _task_done(task_id: str, status: str = "completed") -> TaskNotificationMessage:
     return TaskNotificationMessage(
         subtype="task_notification", data={}, task_id=task_id, status=status, output_file="/tmp/x.json",
@@ -1632,6 +1639,47 @@ async def test_waiting_for_input_waits_for_every_subagent(adapter):
     await _assert_nothing_more(adapter)  # one is still running
 
     client.push(_task_done("t2"))
+    assert await _types_until_quiet(events, 2) == ["task_update", "waiting_for_input"]
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_never_reports_its_end_does_not_hold_waiting_for_input_back_for_good(adapter, monkeypatch):
+    monkeypatch.setattr("companion.adapters.sdk_adapter.STALE_TASK_SECONDS", 0.3)
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    client.push(_task_started("t1"))
+    client.push(_result_message({}))
+    assert await _types_until_quiet(events, 1) == ["task_update"]
+
+    # Silence from the task: it is written off, the phone is told it is over, and the turn's end is announced.
+    expired = await asyncio.wait_for(events.__anext__(), timeout=2)
+    assert (expired.type, expired.data["task_id"], expired.data["phase"], expired.data["status"]) == (
+        "task_update", "t1", "notification", "expired",
+    )
+    assert (await asyncio.wait_for(events.__anext__(), timeout=2)).type == "waiting_for_input"
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_keeps_reporting_is_not_written_off(adapter, monkeypatch):
+    monkeypatch.setattr("companion.adapters.sdk_adapter.STALE_TASK_SECONDS", 0.5)
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    client.push(_task_started("t1"))
+    client.push(_result_message({}))
+    await _types_until_quiet(events, 1)
+    for _ in range(3):
+        await asyncio.sleep(0.3)
+        client.push(_task_progress("t1"))
+        await _types_until_quiet(events, 1)
+    await _assert_nothing_more(adapter)  # still running: no waiting_for_input
+
+    client.push(_task_done("t1"))
     assert await _types_until_quiet(events, 2) == ["task_update", "waiting_for_input"]
 
 
