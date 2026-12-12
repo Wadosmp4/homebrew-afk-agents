@@ -74,6 +74,8 @@ ClientFactory = Callable[[ClaudeAgentOptions], Any]
 # as the only thing that ever notices. Bounded the same way every other
 # await-on-an-external-process call in this codebase is, rather than left
 # open-ended.
+# The tools Accept edits mode allows without asking.
+EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 _LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS = 10.0
 
 # The in-process MCP server every session gets, and the name the CLI knows its one tool by. Listed in
@@ -384,6 +386,7 @@ class SDKAdapter:
             logger.warning("set_session_permission_mode for %s timed out waiting on the CLI subprocess", session_id)
             return False
         session.emit("session_permission_mode", permission_mode=mode)
+        session.settle_pending_for_mode(mode)
         return True
 
     async def set_session_model(self, session_id: str, model: str) -> bool:
@@ -783,6 +786,16 @@ class _Session:
                 }
             ]
         }
+
+    def settle_pending_for_mode(self, mode: str) -> None:
+        """A mode change reaches only the requests that come after it, but someone who switches to a mode that would
+        have allowed what is waiting expects it to go ahead: allow those requests now. A question for the user is
+        never answered on their behalf."""
+        for request_id, (tool_name, tool_input) in list(self.pending_details.items()):
+            if _is_structured_question(tool_input):
+                continue
+            if mode == "bypassPermissions" or (mode == "acceptEdits" and tool_name in EDIT_TOOLS):
+                self.resolve_permission(request_id, "allow")
 
     def resolve_permission(self, request_id: str, decision: str, message: str = "") -> None:
         future = self.pending.pop(request_id, None)

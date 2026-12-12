@@ -337,6 +337,68 @@ async def test_set_session_permission_mode_applies_live_and_emits_confirmation(a
     assert confirm.data["permission_mode"] == "plan"
 
 
+async def _wait_for_request(adapter, tool, tool_input, tool_use_id):
+    from claude_agent_sdk import ToolPermissionContext
+
+    client = adapter._test_clients["latest"]
+    return asyncio.create_task(
+        client.options.can_use_tool(tool, tool_input, ToolPermissionContext(tool_use_id=tool_use_id))
+    )
+
+
+@pytest.mark.asyncio
+async def test_switching_to_fully_autonomous_lets_the_waiting_requests_go_ahead_but_not_a_question(adapter):
+    await adapter.connect("s1")
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+    bash = await _wait_for_request(adapter, "Bash", {"command": "npm install"}, "t-bash")
+    await events.__anext__()  # its permission_request
+    question = await _wait_for_request(
+        adapter, "AskUserQuestion", {"questions": [{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]}, "t-q"
+    )
+    await events.__anext__()
+
+    assert await adapter.set_session_permission_mode("s1", "bypassPermissions") is True
+
+    assert (await asyncio.wait_for(bash, timeout=1)).behavior == "allow"
+    assert not question.done(), "a question stays for the person to answer"
+    await adapter.respond_to_permission("s1", "t-q", "deny")
+    await question
+
+
+@pytest.mark.asyncio
+async def test_accept_edits_lets_a_waiting_edit_go_ahead_but_not_a_command(adapter):
+    await adapter.connect("s1")
+    events = adapter.subscribe("s1")
+    await events.__anext__()
+    edit = await _wait_for_request(adapter, "Edit", {"file_path": "a.ts", "old_string": "a", "new_string": "b"}, "t-edit")
+    await events.__anext__()
+    bash = await _wait_for_request(adapter, "Bash", {"command": "rm -rf build"}, "t-bash")
+    await events.__anext__()
+
+    assert await adapter.set_session_permission_mode("s1", "acceptEdits") is True
+
+    assert (await asyncio.wait_for(edit, timeout=1)).behavior == "allow"
+    assert not bash.done()
+    await adapter.respond_to_permission("s1", "t-bash", "deny")
+    await bash
+
+
+@pytest.mark.asyncio
+async def test_other_modes_leave_waiting_requests_waiting(adapter):
+    await adapter.connect("s1")
+    events = adapter.subscribe("s1")
+    await events.__anext__()
+    edit = await _wait_for_request(adapter, "Edit", {"file_path": "a.ts", "old_string": "a", "new_string": "b"}, "t-edit")
+    await events.__anext__()
+
+    assert await adapter.set_session_permission_mode("s1", "plan") is True
+
+    assert not edit.done()
+    await adapter.respond_to_permission("s1", "t-edit", "deny")
+    await edit
+
+
 @pytest.mark.asyncio
 async def test_set_session_permission_mode_for_unknown_session_returns_false_without_raising(adapter):
     assert await adapter.set_session_permission_mode("no-such-session", "plan") is False
