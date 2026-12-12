@@ -581,13 +581,26 @@ class ObserveAdapter:
         if entry_type == "assistant":
             for block in content if isinstance(content, list) else []:
                 if block.get("type") == "text":
+                    session.turn_open = True
+                    session.announced_from_transcript = False
                     session.emit("assistant_message", text=block["text"])
                 elif block.get("type") == "tool_use":
+                    session.turn_open = True
+                    session.announced_from_transcript = False
                     if entry_timestamp:
                         session.tool_started_at[block["id"]] = entry_timestamp
                     session.emit("tool_call", tool_use_id=block["id"], tool=block["name"], input=block.get("input"))
+            # The transcript says when a turn is over: its last assistant entry carries stop_reason "end_turn".
+            # Without this, a session watched without the Stop hook never reports the end of a turn, and the phone
+            # reads it as working for ever.
+            if entry.get("message", {}).get("stop_reason") == "end_turn" and session.turn_open:
+                session.turn_open = False
+                session.announced_from_transcript = True
+                session.emit("waiting_for_input", source="transcript")
         elif entry_type == "user":
             if isinstance(content, str):
+                session.turn_open = True
+                session.announced_from_transcript = False
                 session.emit("user_message", text=content)
             elif isinstance(content, list):
                 for block in content:
@@ -602,6 +615,8 @@ class ObserveAdapter:
                             duration_ms=duration_ms,
                         )
                     elif block.get("type") == "text":
+                        session.turn_open = True
+                        session.announced_from_transcript = False
                         session.emit("user_message", text=block["text"])
 
     def _normalize_codex_line(self, session: "_ObserveSession", entry: dict) -> None:
@@ -745,6 +760,11 @@ class ObserveAdapter:
             session.end("hook")
             return {}
         if event_name in _WAITING_HOOK_EVENTS:
+            # A Stop for a turn the transcript has already announced is the same turn ending.
+            if event_name == "Stop" and session.announced_from_transcript:
+                session.announced_from_transcript = False
+                return {}
+            session.turn_open = False
             session.emit("waiting_for_input", source=event_name, message=payload.get("message"))
             return {}
         if event_name == "PermissionRequest":
@@ -883,6 +903,10 @@ class _ObserveSession:
         self.tool_started_at: dict[str, str] = {}
         self.cwd: Optional[str] = None  # U10 (R16): captured from a JSONL entry's own `cwd` field
         self.opened = False
+        # True from the first step of a turn until its end has been seen in the transcript. `announced_from_transcript`
+        # then says the Stop hook for that same turn, when one arrives, must not announce it a second time.
+        self.turn_open = False
+        self.announced_from_transcript = False
         self._cwd_announced = False
         self._started = False
         self._ended = False

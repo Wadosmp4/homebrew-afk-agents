@@ -252,6 +252,50 @@ async def test_discovers_transcript_and_streams_normalized_events(adapter, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_the_end_of_a_turn_is_announced_from_the_transcript_once(adapter, tmp_path):
+    """A session watched without the Stop hook must still report when a turn is over: its last assistant entry says
+    stop_reason end_turn."""
+    project_dir = tmp_path / "projects" / "my-repo"
+    project_dir.mkdir()
+    transcript = project_dir / "session-end.jsonl"
+    transcript.touch()
+    await _wait_until(lambda: "session-end" in adapter.discover_sessions())
+    events = adapter.subscribe("session-end")
+    await events.__anext__()  # session_started
+    adapter.open_session("session-end")
+
+    _write_line(transcript, {"type": "user", "message": {"role": "user", "content": "go"}})
+    assert (await events.__anext__()).type == "user_message"
+    _write_line(
+        transcript,
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}],
+            },
+        },
+    )
+    assert (await events.__anext__()).type == "tool_call"  # a step, not the end
+    _write_line(
+        transcript,
+        {
+            "type": "assistant",
+            "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
+        },
+    )
+    assert (await events.__anext__()).type == "assistant_message"
+    ended = await events.__anext__()
+    assert (ended.type, ended.data["source"]) == ("waiting_for_input", "transcript")
+
+    # The Stop hook for that same turn does not announce it again.
+    await _send_hook_async(adapter.socket_path, "Stop", {"session_id": "session-end"})
+    _write_line(transcript, {"type": "user", "message": {"role": "user", "content": "next"}})
+    assert (await events.__anext__()).type == "user_message"
+
+
+@pytest.mark.asyncio
 async def test_subscribe_drains_any_already_queued_event_behind_a_terminating_error(adapter, tmp_path):
     """Code-review fix (whole-codebase SOLID/DRY audit): subscribe() used to
     return the instant it yielded a terminal "session_ended"/"error" event,
