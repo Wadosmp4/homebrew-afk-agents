@@ -1070,3 +1070,23 @@ def test_diff_of_a_file_removed_with_git_rm_still_works(repo):
     _git(repo, "rm", "-q", "committed.txt")
 
     assert "-original" in get_diff(str(repo), "committed.txt").diff
+
+
+def test_membership_is_asked_of_git_for_the_one_path_and_matches_the_whole_listing(repo):
+    """A file is in the project when git tracks it or would; the check names just that path, so a sibling that merely
+    shares its start, a folder, an ignored file and a name made of glob characters are all judged exactly as the
+    full listing judges them."""
+    (repo / "a").write_text("a\n")
+    (repo / "a.txt").write_text("a.txt\n")
+    (repo / "dir").mkdir()
+    (repo / "dir" / "inner.txt").write_text("x\n")
+    (repo / "*.txt").write_text("glob\n")
+    (repo / "secret.env").write_text("TOKEN=1\n")
+    (repo / ".gitignore").write_text("secret.env\n")
+
+    listed = set(git_status._listed_files(str(repo)))
+    for relative in ["committed.txt", "a", "a.txt", "dir", "dir/inner.txt", "*.txt", "secret.env", "missing.txt", "b.txt"]:
+        assert git_status._is_listed(str(repo), relative) == (relative in listed), relative
+    assert git_status._is_listed(str(repo), "*.txt") is True
+    assert git_status._is_listed(str(repo), "secret.env") is False
+    assert git_status._is_listed(str(repo), "dir") is False

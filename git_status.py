@@ -131,6 +131,15 @@ def _listed_files(cwd: str) -> list[str]:
     return [path for path in result.stdout.split("\0") if path]
 
 
+def _is_listed(cwd: str, relative: str) -> bool:
+    """Whether git tracks or would track this one file (same rule as `_listed_files`), asked of git by path so the
+    cost does not grow with the size of the project."""
+    result = _run_git(
+        cwd, "--literal-pathspecs", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", relative
+    )
+    return relative in result.stdout.split("\0")
+
+
 def _looks_binary(path: str) -> bool:
     """Git's own heuristic: a NUL byte in the first chunk."""
     try:
@@ -390,7 +399,7 @@ def _validate_session_path(cwd: str, path: str, *, allow_deleted: bool = False) 
             # Gone from disk, so there is nothing left to resolve; git reporting it deleted shows it was tracked.
             if not os.path.lexists(resolved_path):
                 return PathValidation(ok=True, resolved_path=resolved_path)
-        if relative not in _listed_files(cwd):
+        if not _is_listed(cwd, relative):
             return PathValidation(ok=False, reason="not_in_project")
     elif _in_skipped_folder(relative):
         return PathValidation(ok=False, reason="not_in_project")
