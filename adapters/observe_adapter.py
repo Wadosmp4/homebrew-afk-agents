@@ -99,6 +99,17 @@ def _matches_required_entrypoints(path: Path, required_entrypoints: frozenset[st
         for entrypoint in required_entrypoints
     )
 
+def _entrypoint_unknown(path: Path) -> bool:
+    """A short transcript that has not said which client wrote it yet: a file that starts with bookkeeping lines, or one
+    just created, gets its `entrypoint` with the first real message. Looked at again later, not turned away for good."""
+    try:
+        with open(path, "rb") as f:
+            chunk = f.read(_ENTRYPOINT_SCAN_BYTES)
+    except OSError:
+        return False
+    return len(chunk) < _ENTRYPOINT_SCAN_BYTES and b'"entrypoint"' not in chunk
+
+
 # Hook events that map directly onto a lifecycle/waiting event, per this
 # unit's judgment call on KTD2's hook set (see module docstring): there's
 # no dedicated "notification" event type in R6's model, so Stop/Notification
@@ -439,15 +450,13 @@ class ObserveAdapter:
                             )
                         continue
                     existed_at_startup = self._turned_away_for_cap.pop(path, is_initial_scan)
-                    # Marked known unconditionally (even when skipped below) so
-                    # a huge/stale real projects_dir doesn't re-stat every file
-                    # on every poll forever - a skipped file stays skipped until
-                    # the next daemon restart, which is an acceptable trade-off
-                    # for a personal-use app.
-                    self._known_transcripts.add(path)
                     skip_reason = await asyncio.to_thread(
                         self._check_transcript_eligibility, path, agent
                     )
+                    # A transcript that is skipped stays skipped (known) so a huge or stale projects_dir is not
+                    # re-read on every poll; a young one that has not yet named its client is the exception.
+                    if skip_reason != "entrypoint-unknown":
+                        self._known_transcripts.add(path)
                     if skip_reason is not None:
                         continue
                     self._start_watching_transcript(path, agent, skip_existing_content=existed_at_startup)
@@ -523,6 +532,8 @@ class ObserveAdapter:
         # filter simply doesn't apply to it rather than rejecting every
         # Codex session whenever a Claude-specific entrypoint is set.
         if agent == "claude" and self._required_entrypoints and not _matches_required_entrypoints(path, self._required_entrypoints):
+            if _entrypoint_unknown(path):
+                return "entrypoint-unknown"  # nothing yet says which client wrote it; looked at again on the next poll
             return "entrypoint-mismatch"  # not written by a client the user chose to see
         return None
 

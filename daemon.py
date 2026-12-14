@@ -496,7 +496,11 @@ class CompanionDaemon:
 
     async def _connect_and_serve(self) -> None:
         self._last_close_code = None
-        async with websockets.connect(self.config.relay_url, max_size=RELAY_MESSAGE_MAX_BYTES) as ws:
+        # A connection that went quiet without closing (the Mac woke from sleep, a network change) is noticed within about
+        # twenty seconds, not forty, so events are not sent into it for long.
+        async with websockets.connect(
+            self.config.relay_url, max_size=RELAY_MESSAGE_MAX_BYTES, ping_interval=10, ping_timeout=10
+        ) as ws:
             try:
                 await self._authenticate_and_serve(ws)
             finally:

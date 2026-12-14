@@ -893,7 +893,7 @@ async def test_watched_session_count_is_capped(tmp_path):
 
 @pytest.mark.asyncio
 async def test_a_session_left_idle_gives_its_place_to_a_newer_one(tmp_path, monkeypatch):
-    """Sessions left open in a terminal used to fill the watch budget for good, so every newer session was skipped and
+    """Sessions left open in a terminal must not fill the watch budget for good, or every newer session is skipped and
     never looked at again. One whose transcript has been quiet for the staleness window no longer holds a place, and a
     session turned away while the budget was full is watched as soon as there is room."""
     import time as real_time
@@ -952,6 +952,58 @@ async def test_a_session_from_a_client_not_in_required_entrypoints_is_never_watc
     try:
         await asyncio.sleep(FAST_POLL * 10)
         assert "session-vscode" not in a.discover_sessions()
+    finally:
+        await a.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_transcript_that_has_not_named_its_client_yet_is_looked_at_again(tmp_path):
+    """A transcript can start with bookkeeping lines and only name its client (`entrypoint`) with the first message;
+    turning it away for good at that point hid the session for as long as the daemon ran."""
+    projects_dir = tmp_path / "projects"
+    project_dir = projects_dir / "my-repo"
+    project_dir.mkdir(parents=True)
+    transcript = project_dir / "session-late.jsonl"
+    _write_line(transcript, {"type": "queue-operation", "operation": "enqueue"})
+
+    a = ObserveAdapter(
+        projects_dir=str(projects_dir),
+        socket_path=_short_socket_path(),
+        watch_poll_interval=FAST_POLL,
+        tail_poll_interval=FAST_POLL,
+        required_entrypoints=frozenset({"claude-desktop"}),
+    )
+    await a.start()
+    try:
+        await asyncio.sleep(FAST_POLL * 10)
+        assert "session-late" not in a.discover_sessions()
+
+        _write_line(transcript, {"type": "user", "entrypoint": "claude-desktop", "cwd": str(project_dir)})
+        await _wait_until(lambda: "session-late" in a.discover_sessions())
+    finally:
+        await a.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_transcript_from_another_client_stays_turned_away_once_it_has_said_so(tmp_path):
+    projects_dir = tmp_path / "projects"
+    project_dir = projects_dir / "my-repo"
+    project_dir.mkdir(parents=True)
+    transcript = project_dir / "session-code.jsonl"
+    _write_line(transcript, {"type": "user", "entrypoint": "claude-vscode", "cwd": str(project_dir)})
+
+    a = ObserveAdapter(
+        projects_dir=str(projects_dir),
+        socket_path=_short_socket_path(),
+        watch_poll_interval=FAST_POLL,
+        tail_poll_interval=FAST_POLL,
+        required_entrypoints=frozenset({"claude-desktop"}),
+    )
+    await a.start()
+    try:
+        await asyncio.sleep(FAST_POLL * 10)
+        assert "session-code" not in a.discover_sessions()
+        assert a._known_transcripts  # decided once, not read again on every poll
     finally:
         await a.stop()
 

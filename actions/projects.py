@@ -94,8 +94,23 @@ async def handle_list_project_sessions(
     await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
 
 
+# The most a phone may ask for in one reply; a first page is a few hundred events, the rest is asked for later.
+_MAX_HISTORY_PAGE = 2000
+
+
+def _page_limit(value) -> Optional[int]:
+    """The `limit` a phone asked for, or None for the whole history. Anything but a whole number from 1 up is ignored."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return min(value, _MAX_HISTORY_PAGE)
+
+
 async def handle_read_session_history(
-    ctx, ws: "websockets.WebSocketClientProtocol", session_id: Optional[str], requester: Optional[str] = None
+    ctx,
+    ws: "websockets.WebSocketClientProtocol",
+    session_id: Optional[str],
+    requester: Optional[str] = None,
+    limit: Optional[int] = None,
 ) -> None:
     """One past session's events. On the free plan a session last active before its history window is refused
     with `withheld: true` and no events, which the phone shows as hidden older history; one still running on this
@@ -112,15 +127,24 @@ async def handle_read_session_history(
         await _send_history(ctx, ws, session_id, [], withheld=True, requester=requester)
         return
     events = await asyncio.to_thread(history.read_session_history, session_id)
+    events = events if events is not None else []
+    # A first page: the newest events only, so the phone has something to show at once and a long transcript is not
+    # one large sealed frame. The reply says it is partial; the phone asks again, without a limit, for the rest.
+    page = _page_limit(limit)
+    partial = page is not None and len(events) > page
+    if partial:
+        events = events[-page:]
     # Sent straight over the websocket, not through the daemon's _send_event, so it needs its own redaction.
-    redacted_events = _redact_secrets(events if events is not None else [], ctx._secret_values())
-    await _send_history(ctx, ws, session_id, redacted_events, withheld=False, requester=requester)
+    redacted_events = _redact_secrets(events, ctx._secret_values())
+    await _send_history(ctx, ws, session_id, redacted_events, withheld=False, requester=requester, partial=partial)
 
 
 async def _send_history(
-    ctx, ws, session_id: str, events: list, *, withheld: bool, requester: Optional[str] = None
+    ctx, ws, session_id: str, events: list, *, withheld: bool, requester: Optional[str] = None, partial: bool = False
 ) -> None:
     data: dict = {"session_id": session_id, "events": events, "withheld": withheld}
+    if partial:
+        data["truncated"] = True
     if withheld:
         data["history_days"] = ctx.plan_state.history_days()
     event = {
@@ -180,6 +204,6 @@ ACTIONS = {
     "list_active_sessions": lambda ctx, ws, a: handle_list_active_sessions(ctx, ws),
     "list_project_sessions": lambda ctx, ws, a: handle_list_project_sessions(ctx, ws, a.get("cwd")),
     "read_session_history": lambda ctx, ws, a: handle_read_session_history(
-        ctx, ws, a.get("session_id"), a.get("requester_device_id")
+        ctx, ws, a.get("session_id"), a.get("requester_device_id"), a.get("limit")
     ),
 }

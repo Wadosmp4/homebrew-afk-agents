@@ -4276,6 +4276,38 @@ async def test_read_session_history_reply_names_the_phone_that_asked(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_read_session_history_with_a_limit_returns_the_newest_events_and_says_it_is_partial(monkeypatch):
+    from types import SimpleNamespace
+
+    from companion import history
+    from companion.actions import projects
+
+    all_events = [{"type": "assistant_message", "timestamp": f"t{i:03d}", "data": {"text": str(i)}} for i in range(10)]
+    monkeypatch.setattr(history, "read_session_history", lambda session_id, projects_dir=None: list(all_events))
+
+    async def not_withheld(ctx, session_id):
+        return False
+
+    monkeypatch.setattr(projects, "_withheld", not_withheld)
+    sent = []
+
+    class _Ws:
+        async def send(self, text):
+            sent.append(json.loads(text)["event"]["data"])
+
+    ctx = SimpleNamespace(
+        config=SimpleNamespace(device_token="t"), plan_state=SimpleNamespace(history_days=lambda: 7), _secret_values=lambda: []
+    )
+    action = {"kind": "read_session_history", "session_id": "s1"}
+    for limit in (3, 10, 50, None, 0, -4, True, "3"):
+        await projects.ACTIONS["read_session_history"](ctx, _Ws(), {**action, "limit": limit})
+
+    assert [e["data"]["text"] for e in sent[0]["events"]] == ["7", "8", "9"] and sent[0]["truncated"] is True
+    for whole in sent[1:]:  # a limit the history fits in, none, or one that is not a whole number from 1 up
+        assert len(whole["events"]) == 10 and "truncated" not in whole
+
+
+@pytest.mark.asyncio
 async def test_read_session_history_action_for_unknown_session_returns_empty_events(
     running_daemon, phone_token, tmp_path, monkeypatch
 ):
