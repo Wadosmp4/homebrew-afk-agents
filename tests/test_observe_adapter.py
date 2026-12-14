@@ -15,7 +15,7 @@ from datetime import datetime
 
 import pytest
 
-from companion.adapters.observe_adapter import ObserveAdapter
+from companion.adapters.observe_adapter import ObserveAdapter, _entrypoint_verdict
 
 FAST_POLL = 0.01
 
@@ -982,6 +982,18 @@ async def test_a_transcript_that_has_not_named_its_client_yet_is_looked_at_again
         await _wait_until(lambda: "session-late" in a.discover_sessions())
     finally:
         await a.stop()
+
+
+def test_the_entrypoint_verdict_comes_from_one_read_of_the_file(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    wanted = frozenset({"claude-desktop"})
+    _write_line(transcript, {"type": "queue-operation"})
+    assert _entrypoint_verdict(transcript, wanted) == "unknown"
+    _write_line(transcript, {"type": "user", "entrypoint": "claude-vscode"})
+    assert _entrypoint_verdict(transcript, wanted) == "mismatch"
+    _write_line(transcript, {"type": "user", "entrypoint": "claude-desktop"})
+    assert _entrypoint_verdict(transcript, wanted) == "match"
+    assert _entrypoint_verdict(tmp_path / "missing.jsonl", wanted) == "mismatch"
 
 
 @pytest.mark.asyncio

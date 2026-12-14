@@ -88,26 +88,24 @@ KNOWN_ENTRYPOINTS = ("claude-desktop", "claude-vscode", "sdk-py", "sdk-ts")
 _ENTRYPOINT_SCAN_BYTES = 65536
 
 
-def _matches_required_entrypoints(path: Path, required_entrypoints: frozenset[str]) -> bool:
+def _entrypoint_verdict(path: Path, required_entrypoints: frozenset[str]) -> str:
+    """"match", "unknown" or "mismatch" from ONE read of the file's head. "unknown" is a short transcript that has not
+    said which client wrote it yet (it starts with bookkeeping lines, or was just created; the first real message
+    carries `entrypoint`): looked at again later, not turned away for good. Reading once matters: a second read could
+    see a message appended since the first and call a file of the right client a mismatch."""
     try:
         with open(path, "rb") as f:
             chunk = f.read(_ENTRYPOINT_SCAN_BYTES)
     except OSError:
-        return False
-    return any(
+        return "mismatch"
+    if any(
         re.search(rb'"entrypoint"\s*:\s*"' + re.escape(entrypoint.encode()) + rb'"', chunk) is not None
         for entrypoint in required_entrypoints
-    )
-
-def _entrypoint_unknown(path: Path) -> bool:
-    """A short transcript that has not said which client wrote it yet: a file that starts with bookkeeping lines, or one
-    just created, gets its `entrypoint` with the first real message. Looked at again later, not turned away for good."""
-    try:
-        with open(path, "rb") as f:
-            chunk = f.read(_ENTRYPOINT_SCAN_BYTES)
-    except OSError:
-        return False
-    return len(chunk) < _ENTRYPOINT_SCAN_BYTES and b'"entrypoint"' not in chunk
+    ):
+        return "match"
+    if len(chunk) < _ENTRYPOINT_SCAN_BYTES and b'"entrypoint"' not in chunk:
+        return "unknown"
+    return "mismatch"
 
 
 # Hook events that map directly onto a lifecycle/waiting event, per this
@@ -531,10 +529,12 @@ class ObserveAdapter:
         # Codex rollout file has no "entrypoint" field to match, so this
         # filter simply doesn't apply to it rather than rejecting every
         # Codex session whenever a Claude-specific entrypoint is set.
-        if agent == "claude" and self._required_entrypoints and not _matches_required_entrypoints(path, self._required_entrypoints):
-            if _entrypoint_unknown(path):
-                return "entrypoint-unknown"  # nothing yet says which client wrote it; looked at again on the next poll
-            return "entrypoint-mismatch"  # not written by a client the user chose to see
+        if agent == "claude" and self._required_entrypoints:
+            verdict = _entrypoint_verdict(path, self._required_entrypoints)
+            if verdict == "unknown":
+                return "entrypoint-unknown"  # looked at again on the next poll
+            if verdict == "mismatch":
+                return "entrypoint-mismatch"  # not written by a client the user chose to see
         return None
 
     def _start_watching_transcript(self, path: Path, agent: str = "claude", *, skip_existing_content: bool) -> None:
