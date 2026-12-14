@@ -33,6 +33,22 @@ _TAIL_SCAN_BYTES = 65536  # last ~64KB - enough to find a recent, valid timestam
 # with a marker, don't silently drop everything" posture (U9/R14) - recent
 # activity is what a "what happened in this session" browse actually needs.
 _MAX_HISTORY_EVENTS = 2000
+# A tool call's input can hold a whole file (a Write) or a long diff; the reply carries up to _MAX_HISTORY_EVENTS of
+# them in one sealed frame, which is limited in size, so each text in an input is cut here rather than the whole frame
+# being trimmed and sealed again several times on the way out.
+_MAX_TOOL_INPUT_TEXT_CHARS = 8192
+
+
+def _shorten_tool_input(value):
+    if isinstance(value, str):
+        if len(value) <= _MAX_TOOL_INPUT_TEXT_CHARS:
+            return value
+        return value[:_MAX_TOOL_INPUT_TEXT_CHARS] + f"\n… [shortened, {len(value)} chars total]"
+    if isinstance(value, list):
+        return [_shorten_tool_input(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _shorten_tool_input(item) for key, item in value.items()}
+    return value
 
 
 @dataclass(frozen=True)
@@ -311,7 +327,11 @@ def _events_from_entry(entry: dict, tool_started_at: dict[str, str]) -> list[dic
                     {
                         "type": "tool_call",
                         "timestamp": timestamp,
-                        "data": {"tool_use_id": block["id"], "tool": block["name"], "input": block.get("input")},
+                        "data": {
+                            "tool_use_id": block["id"],
+                            "tool": block["name"],
+                            "input": _shorten_tool_input(block.get("input")),
+                        },
                     }
                 )
     elif entry_type == "user":

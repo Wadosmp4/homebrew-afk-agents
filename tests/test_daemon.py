@@ -4244,6 +4244,38 @@ async def test_read_session_history_action_returns_the_normalized_conversation(
 
 
 @pytest.mark.asyncio
+async def test_read_session_history_reply_names_the_phone_that_asked(monkeypatch):
+    """A long history is a large frame; the relay sends it to the phone that asked, and to no other."""
+    from types import SimpleNamespace
+
+    from companion import history
+    from companion.actions import projects
+
+    monkeypatch.setattr(history, "read_session_history", lambda session_id, projects_dir=None: [])
+
+    async def not_withheld(ctx, session_id):
+        return False
+
+    monkeypatch.setattr(projects, "_withheld", not_withheld)
+    sent = []
+
+    class _Ws:
+        async def send(self, text):
+            sent.append(json.loads(text))
+
+    ctx = SimpleNamespace(
+        config=SimpleNamespace(device_token="t"), plan_state=SimpleNamespace(history_days=lambda: 7), _secret_values=lambda: []
+    )
+    await projects.ACTIONS["read_session_history"](
+        ctx, _Ws(), {"kind": "read_session_history", "session_id": "s1", "requester_device_id": "phone-7"}
+    )
+    await projects.ACTIONS["read_session_history"](ctx, _Ws(), {"kind": "read_session_history", "session_id": "s1"})
+
+    assert sent[0]["event"]["target_device_id"] == "phone-7"
+    assert "target_device_id" not in sent[1]["event"]
+
+
+@pytest.mark.asyncio
 async def test_read_session_history_action_for_unknown_session_returns_empty_events(
     running_daemon, phone_token, tmp_path, monkeypatch
 ):

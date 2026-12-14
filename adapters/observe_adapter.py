@@ -67,7 +67,7 @@ DEFAULT_TAIL_POLL_INTERVAL = 0.5
 # transcripts, some 70+MB, from byte 0, all at once). Neither limit
 # applies to test fixtures (freshly-created files are never stale, and
 # tests watch far fewer than the cap).
-DEFAULT_MAX_WATCHED_SESSIONS = 10
+DEFAULT_MAX_WATCHED_SESSIONS = 20
 DEFAULT_STALE_AFTER_SECONDS = 6 * 3600  # only watch transcripts touched recently
 
 # ~/.claude/projects is shared machine-wide across every Claude Code
@@ -139,6 +139,10 @@ class ObserveAdapter:
         self._auto_approve = auto_approve
         self._sessions: dict[str, "_ObserveSession"] = {}
         self._known_transcripts: set[Path] = set()
+        self._opened_session_ids: set[str] = set()
+        # Transcripts waiting for a free place, each with whether it already existed when the daemon started (so its
+        # old content is skipped, not replayed as new, when it is finally watched).
+        self._turned_away_for_cap: dict[Path, bool] = {}
         self._server: Optional[asyncio.AbstractServer] = None
         self._watch_task: Optional[asyncio.Task] = None
         # True only for the very first watch-loop pass: a file discovered
@@ -230,6 +234,9 @@ class ObserveAdapter:
         content start forwarding (see _ObserveSession.emit). Silently a
         no-op for an unknown session_id - a phone request racing ahead of
         this adapter's own discovery isn't an error to surface."""
+        # Remembered even when the session is not known yet: a phone that asks for it before discovery (or just after
+        # a restart) must still see its content once the session turns up.
+        self._opened_session_ids.add(session_id)
         session = self._sessions.get(session_id)
         if session is not None:
             session.mark_opened()
@@ -342,6 +349,8 @@ class ObserveAdapter:
                 auto_approve=self._auto_approve,
                 agent=agent,
             )
+            if session_id in self._opened_session_ids:
+                session.mark_opened()
             self._sessions[session_id] = session
         return session
 
@@ -363,10 +372,16 @@ class ObserveAdapter:
         sessions had ever finished for an agent, every subsequent real
         session for that agent was silently skipped forever."""
         is_codex = agent == "codex"
+        # A session whose transcript has been quiet for as long as a transcript may be stale before it is not watched at
+        # all no longer holds a place: without this, sessions left open in a terminal for a day filled the budget and
+        # every newer session was skipped. Its tail keeps running, so it streams again if it wakes up.
+        now = time.time()
         return sum(
             1
             for s in self._sessions.values()
-            if not s._ended and (s.agent == "codex") == is_codex
+            if not s._ended
+            and (s.agent == "codex") == is_codex
+            and now - s.last_activity <= self._stale_after_seconds
         )
 
     def get_agent(self, session_id: str) -> Optional[str]:
@@ -410,31 +425,32 @@ class ObserveAdapter:
                 for path, agent in candidates:
                     if path in self._known_transcripts:
                         continue
+                    # Capped per agent (not against one shared total) so a burst of transcripts from one root can't
+                    # consume the whole budget and starve the other's discovery - each agent gets the same ceiling.
+                    # A transcript turned away for the cap is not remembered: it is looked at again on the next poll,
+                    # and watched as soon as an idle session has given its place up.
+                    agent_count = self._watched_count_for_agent(agent)
+                    if agent_count >= self._max_watched_sessions:
+                        if path not in self._turned_away_for_cap:
+                            self._turned_away_for_cap[path] = is_initial_scan
+                            logger.info(
+                                "not watching %s yet: already watching %d %s sessions (max %d)",
+                                path, agent_count, agent, self._max_watched_sessions,
+                            )
+                        continue
+                    existed_at_startup = self._turned_away_for_cap.pop(path, is_initial_scan)
                     # Marked known unconditionally (even when skipped below) so
                     # a huge/stale real projects_dir doesn't re-stat every file
                     # on every poll forever - a skipped file stays skipped until
                     # the next daemon restart, which is an acceptable trade-off
                     # for a personal-use app.
                     self._known_transcripts.add(path)
-                    # Code-review fix: capped per-agent (not against one shared
-                    # total) so a burst of transcripts from one root can't
-                    # permanently consume the whole budget and starve the
-                    # other's discovery until the next restart - each agent
-                    # gets the same _max_watched_sessions ceiling an existing
-                    # Claude-only user already had, rather than splitting it.
-                    agent_count = self._watched_count_for_agent(agent)
-                    if agent_count >= self._max_watched_sessions:
-                        logger.info(
-                            "not watching %s: already watching %d %s sessions (max %d)",
-                            path, agent_count, agent, self._max_watched_sessions,
-                        )
-                        continue
                     skip_reason = await asyncio.to_thread(
                         self._check_transcript_eligibility, path, agent
                     )
                     if skip_reason is not None:
                         continue
-                    self._start_watching_transcript(path, agent, skip_existing_content=is_initial_scan)
+                    self._start_watching_transcript(path, agent, skip_existing_content=existed_at_startup)
                 self._initial_scan_done = True
             except asyncio.CancelledError:
                 raise
@@ -550,6 +566,7 @@ class ObserveAdapter:
             session.emit("error", message=str(exc))
 
     def _normalize_line(self, session: "_ObserveSession", raw_line: bytes) -> None:
+        session.last_activity = time.time()
         try:
             entry = json.loads(raw_line.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -900,6 +917,8 @@ class _ObserveSession:
         self.pending: dict[str, asyncio.Future] = {}
         self.pending_details: dict[str, tuple[Any, Any, Optional[str]]] = {}
         self.tail_task: Optional[asyncio.Task] = None
+        # When this session's transcript last had a line, or when it was found: what the watch cap counts by.
+        self.last_activity = time.time()
         self.tool_started_at: dict[str, str] = {}
         self.cwd: Optional[str] = None  # U10 (R16): captured from a JSONL entry's own `cwd` field
         self.opened = False

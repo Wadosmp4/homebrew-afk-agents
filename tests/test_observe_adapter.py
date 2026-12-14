@@ -7,6 +7,7 @@ intervals are sped up for test speed.
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import socket
 import uuid
@@ -147,6 +148,28 @@ async def test_content_events_are_not_forwarded_until_the_session_is_opened(adap
     next_event = await events.__anext__()
     assert next_event.type == "assistant_message"
     assert next_event.data["text"] == "after opening"
+
+
+@pytest.mark.asyncio
+async def test_a_session_the_phone_opened_before_it_was_discovered_still_forwards(adapter, tmp_path):
+    """The phone says a session is open on every reconnect, which can be before the daemon (just restarted) has found
+    its transcript; once found, its content must reach the phone without another request."""
+    adapter.open_session("session-early")
+    project_dir = tmp_path / "projects" / "my-repo"
+    project_dir.mkdir()
+    transcript = project_dir / "session-early.jsonl"
+    transcript.touch()
+    await _wait_until(lambda: "session-early" in adapter.discover_sessions())
+    events = adapter.subscribe("session-early")
+    assert (await events.__anext__()).type == "session_started"
+
+    _write_line(
+        transcript,
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}},
+    )
+    next_event = await asyncio.wait_for(events.__anext__(), timeout=5)
+    assert next_event.type == "assistant_message"
+    assert next_event.data["text"] == "hello"
 
 
 @pytest.mark.asyncio
@@ -864,6 +887,42 @@ async def test_watched_session_count_is_capped(tmp_path):
         await _wait_until(lambda: len(a.discover_sessions()) >= 1)
         await asyncio.sleep(FAST_POLL * 10)
         assert len(a.discover_sessions()) == 1
+    finally:
+        await a.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_session_left_idle_gives_its_place_to_a_newer_one(tmp_path, monkeypatch):
+    """Sessions left open in a terminal used to fill the watch budget for good, so every newer session was skipped and
+    never looked at again. One whose transcript has been quiet for the staleness window no longer holds a place, and a
+    session turned away while the budget was full is watched as soon as there is room."""
+    import time as real_time
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    project_dir = projects_dir / "my-repo"
+    project_dir.mkdir()
+    (project_dir / "session-a.jsonl").touch()
+
+    a = ObserveAdapter(
+        projects_dir=str(projects_dir),
+        socket_path=_short_socket_path(),
+        watch_poll_interval=FAST_POLL,
+        tail_poll_interval=FAST_POLL,
+        max_watched_sessions=1,
+    )
+    await a.start()
+    try:
+        await _wait_until(lambda: "session-a" in a.discover_sessions())
+        (project_dir / "session-b.jsonl").touch()
+        await asyncio.sleep(FAST_POLL * 10)
+        assert a.discover_sessions() == ["session-a"]  # the budget is full, and a is still active
+
+        # Seven hours on: a has been quiet since, b has just been written to.
+        later = real_time.time() + 7 * 3600
+        monkeypatch.setattr("companion.adapters.observe_adapter.time.time", lambda: later)
+        os.utime(project_dir / "session-b.jsonl", (later, later))
+        await _wait_until(lambda: "session-b" in a.discover_sessions())
     finally:
         await a.stop()
 

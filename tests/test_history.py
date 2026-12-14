@@ -472,3 +472,28 @@ def test_a_transcript_that_links_outside_the_projects_directory_is_not_read(tmp_
     (projects_dir / "-a" / "linked.jsonl").symlink_to(outside)
 
     assert read_session_history("linked", str(projects_dir)) is None
+
+
+def test_a_huge_tool_input_is_shortened_in_the_history_reply(tmp_path):
+    projects = tmp_path / "projects"
+    project = projects / "-Users-x-app"
+    project.mkdir(parents=True)
+    big = "x" * 50_000
+    entry = {
+        "type": "assistant",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "tool-1", "name": "Write", "input": {"file_path": "a.txt", "content": big, "n": 3}}
+            ],
+        },
+    }
+    (project / "session-big.jsonl").write_text(json.dumps(entry) + "\n")
+
+    events = read_session_history("session-big", str(projects))
+
+    shown = events[0]["data"]["input"]
+    assert shown["file_path"] == "a.txt" and shown["n"] == 3
+    assert len(shown["content"]) < 9000
+    assert shown["content"].endswith("[shortened, 50000 chars total]")

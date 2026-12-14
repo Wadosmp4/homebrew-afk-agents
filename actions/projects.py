@@ -95,7 +95,7 @@ async def handle_list_project_sessions(
 
 
 async def handle_read_session_history(
-    ctx, ws: "websockets.WebSocketClientProtocol", session_id: Optional[str]
+    ctx, ws: "websockets.WebSocketClientProtocol", session_id: Optional[str], requester: Optional[str] = None
 ) -> None:
     """One past session's events. On the free plan a session last active before its history window is refused
     with `withheld: true` and no events, which the phone shows as hidden older history; one still running on this
@@ -106,18 +106,20 @@ async def handle_read_session_history(
     if not is_valid_id(session_id):
         # Still answered, with nothing in it, so the phone is not left waiting.
         logger.warning("read_session_history action with a malformed session_id")
-        await _send_history(ctx, ws, str(session_id)[:64], [], withheld=False)
+        await _send_history(ctx, ws, str(session_id)[:64], [], withheld=False, requester=requester)
         return
     if await _withheld(ctx, session_id):
-        await _send_history(ctx, ws, session_id, [], withheld=True)
+        await _send_history(ctx, ws, session_id, [], withheld=True, requester=requester)
         return
     events = await asyncio.to_thread(history.read_session_history, session_id)
     # Sent straight over the websocket, not through the daemon's _send_event, so it needs its own redaction.
     redacted_events = _redact_secrets(events if events is not None else [], ctx._secret_values())
-    await _send_history(ctx, ws, session_id, redacted_events, withheld=False)
+    await _send_history(ctx, ws, session_id, redacted_events, withheld=False, requester=requester)
 
 
-async def _send_history(ctx, ws, session_id: str, events: list, *, withheld: bool) -> None:
+async def _send_history(
+    ctx, ws, session_id: str, events: list, *, withheld: bool, requester: Optional[str] = None
+) -> None:
     data: dict = {"session_id": session_id, "events": events, "withheld": withheld}
     if withheld:
         data["history_days"] = ctx.plan_state.history_days()
@@ -125,6 +127,8 @@ async def _send_history(ctx, ws, session_id: str, events: list, *, withheld: boo
         "session_id": f"_history:{session_id}",
         "event_id": 0,
         "transient": True,
+        # Only the phone that asked needs it (the relay drops this field before delivering).
+        **({"target_device_id": requester} if requester else {}),
         "type": "session_history",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "data": data,
@@ -175,5 +179,7 @@ ACTIONS = {
     "find_folders": lambda ctx, ws, a: handle_find_folders(ctx, ws, a.get("query"), a.get("request_id")),
     "list_active_sessions": lambda ctx, ws, a: handle_list_active_sessions(ctx, ws),
     "list_project_sessions": lambda ctx, ws, a: handle_list_project_sessions(ctx, ws, a.get("cwd")),
-    "read_session_history": lambda ctx, ws, a: handle_read_session_history(ctx, ws, a.get("session_id")),
+    "read_session_history": lambda ctx, ws, a: handle_read_session_history(
+        ctx, ws, a.get("session_id"), a.get("requester_device_id")
+    ),
 }
