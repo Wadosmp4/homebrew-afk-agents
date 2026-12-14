@@ -9,8 +9,8 @@ class AfkAgents < Formula
 
   desc "Mac companion for the AFK Agents remote-control app"
   homepage "https://github.com/Wadosmp4/homebrew-afk-agents"
-  url "https://github.com/Wadosmp4/homebrew-afk-agents/archive/refs/tags/v0.9.5.tar.gz"
-  sha256 "f36505f73d57db668713232e09541ea5f24b7ef4594b87e96153363efa860bb4"
+  url "https://github.com/Wadosmp4/homebrew-afk-agents/archive/refs/tags/v0.9.6.tar.gz"
+  sha256 "c2560977124a23709828da000a64bfab830bc009f0de69703ad524ec7d561486"
   license "MIT"
 
   depends_on "python@3.12"
