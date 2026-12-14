@@ -4308,6 +4308,46 @@ async def test_read_session_history_with_a_limit_returns_the_newest_events_and_s
 
 
 @pytest.mark.asyncio
+async def test_read_session_history_skips_what_the_phone_has_and_echoes_the_skip(monkeypatch):
+    from types import SimpleNamespace
+
+    from companion import history
+    from companion.actions import projects
+
+    all_events = [{"type": "assistant_message", "timestamp": f"t{i:03d}", "data": {"text": str(i)}} for i in range(10)]
+    monkeypatch.setattr(history, "read_session_history", lambda session_id, projects_dir=None: list(all_events))
+
+    async def not_withheld(ctx, session_id):
+        return False
+
+    monkeypatch.setattr(projects, "_withheld", not_withheld)
+    sent = []
+
+    class _Ws:
+        async def send(self, text):
+            sent.append(json.loads(text)["event"]["data"])
+
+    ctx = SimpleNamespace(
+        config=SimpleNamespace(device_token="t"), plan_state=SimpleNamespace(history_days=lambda: 7), _secret_values=lambda: []
+    )
+    action = {"kind": "read_session_history", "session_id": "s1"}
+    for limit, skip in ((3, 0), (3, 3), (3, 6), (3, 9), (3, 12), (None, 4), (3, -2), (3, True)):
+        await projects.ACTIONS["read_session_history"](ctx, _Ws(), {**action, "limit": limit, "skip": skip})
+    await projects.ACTIONS["read_session_history"](ctx, _Ws(), {**action, "limit": 3})
+
+    texts = [[e["data"]["text"] for e in page["events"]] for page in sent]
+    assert texts[0] == ["7", "8", "9"] and sent[0]["truncated"] is True and sent[0]["skip"] == 0
+    assert texts[1] == ["4", "5", "6"] and sent[1]["truncated"] is True and sent[1]["skip"] == 3
+    assert texts[2] == ["1", "2", "3"] and sent[2]["truncated"] is True
+    assert texts[3] == ["0"] and "truncated" not in sent[3]  # the oldest page: nothing older remains
+    assert texts[4] == [] and "truncated" not in sent[4] and sent[4]["skip"] == 12  # past the start
+    assert texts[5] == ["0", "1", "2", "3", "4", "5"] and "truncated" not in sent[5]  # skip without a limit
+    assert texts[6] == ["7", "8", "9"] and sent[6]["skip"] == 0  # a skip that is not a whole number from 0 up
+    assert texts[7] == ["7", "8", "9"] and sent[7]["skip"] == 0
+    assert "skip" in sent[8]  # a reply always says this computer pages by skip
+
+
+@pytest.mark.asyncio
 async def test_read_session_history_action_for_unknown_session_returns_empty_events(
     running_daemon, phone_token, tmp_path, monkeypatch
 ):
