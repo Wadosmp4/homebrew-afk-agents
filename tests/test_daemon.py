@@ -1535,10 +1535,11 @@ async def test_a_session_that_completes_naturally_also_marks_the_registry_row_en
         assert ended["type"] == "session_ended"
 
         # The daemon forwards session_ended to the phone before it writes the registry, so wait for the write.
-        await _wait_until(
-            lambda: session_registry.get_session(session_id, daemon.session_registry_path).status == "ended",
-            timeout=5.0,
-        )
+        def _row_ended() -> bool:
+            row = session_registry.get_session(session_id, daemon.session_registry_path)
+            return row is not None and row.status == "ended"  # the row may not be written at the first poll
+
+        await _wait_until(_row_ended, timeout=5.0)
     finally:
         await phone.close()
 
@@ -1562,10 +1563,11 @@ async def test_a_crashed_session_marks_the_registry_row_ended(running_daemon, ph
         assert session_ended_event["type"] == "session_ended"
 
         # The daemon forwards session_ended to the phone before it writes the registry, so wait for the write.
-        await _wait_until(
-            lambda: session_registry.get_session(session_id, daemon.session_registry_path).status == "ended",
-            timeout=5.0,
-        )
+        def _row_ended() -> bool:
+            row = session_registry.get_session(session_id, daemon.session_registry_path)
+            return row is not None and row.status == "ended"  # the row may not be written at the first poll
+
+        await _wait_until(_row_ended, timeout=5.0)
     finally:
         await phone.close()
 
