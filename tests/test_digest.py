@@ -191,11 +191,11 @@ async def test_the_configured_cli_env_is_threaded_into_the_cli_subprocess_call(m
     )
 
     assert result == "summary"
-    assert captured_env == {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-test"}
+    assert captured_env == {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-test", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
 
 
 @pytest.mark.asyncio
-async def test_with_no_env_argument_the_cli_subprocess_gets_an_empty_dict_never_none():
+async def test_with_no_env_argument_the_cli_subprocess_still_gets_a_dict_never_none():
     """Mirrors sdk_adapter.py's own CRITICAL regression coverage - the real
     subprocess transport unconditionally dict-unpacks ClaudeAgentOptions.env
     (**self._options.env); passing env=None would raise a TypeError."""
@@ -207,7 +207,7 @@ async def test_with_no_env_argument_the_cli_subprocess_gets_an_empty_dict_never_
 
     await digest.generate_digest(_SAMPLE_EVENTS, query_fn=_capturing_query)
 
-    assert captured_env["value"] == {}
+    assert captured_env["value"] == {"ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
 
 
 def test_get_api_client_returns_none_without_an_api_key(monkeypatch):
@@ -422,8 +422,8 @@ async def test_the_cli_call_uses_the_fast_model_keeps_no_transcript_and_gets_the
     assert options.model == "haiku"
     assert options.thinking == {"type": "disabled"}
     assert options.extra_args == {"no-session-persistence": None}
-    assert options.env == env
-    assert options.tools == []
+    assert options.env == {**env, "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+    assert (options.tools, options.strict_mcp_config) == ([], True)
 
 
 @pytest.mark.parametrize(
