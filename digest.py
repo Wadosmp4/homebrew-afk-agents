@@ -64,8 +64,8 @@ _SYSTEM_PROMPT = (
     "error. Keep it scannable at a glance, not a wall of text."
 )
 
-# Writes one overview across every active session on every online paired Mac. Each entry is that session's
-# activity notes (recent_activity), or a ready summary from a companion that does not send notes.
+# Writes the optional overview of the sessions the phone's catch-up lists. Each entry is that session's state and
+# its activity notes (recent_activity), or what the phone shows for it when no notes arrived.
 _COMPOSE_SYSTEM_PROMPT = (
     "You are given notes on several currently-active coding agent sessions, "
     "spanning one or more Macs and agent CLIs. Each entry starts with a `###` "
@@ -177,8 +177,52 @@ def _activity_line(event: dict[str, Any], *, answered: bool) -> Optional[str]:
     return f"{who}: {_clip(text, _ACTIVITY_LINE_CHARS)}" if text else None
 
 
+_LAST_WORD_CHARS = 200
+
+
+def _plain_start(text: str) -> Optional[str]:
+    """The first two lines of a message as plain text, short enough for one row on a phone."""
+    lines = [line.strip().lstrip("#>-* ").replace("**", "").replace("`", "") for line in text.splitlines()]
+    start = " ".join([line for line in lines if line][:2])
+    if len(start) > _LAST_WORD_CHARS:
+        start = start[: _LAST_WORD_CHARS - 1].rstrip() + "…"
+    return start or None
+
+
+def last_word(transcript_events: list[dict[str, Any]]) -> Optional[str]:
+    """How the agent's latest message starts. An agent ends a turn by saying what it did or what it needs, so this
+    already summarizes the session without another model call."""
+    for event in reversed(transcript_events):
+        if event.get("type") == "assistant_message":
+            return _plain_start(str((event.get("data") or {}).get("text") or ""))
+    return None
+
+
+def waiting_on_person(transcript_events: list[dict[str, Any]]) -> Optional[str]:
+    """The question or plan the session is waiting for an answer to, or None. Permission prompts are not in a
+    transcript; the phone learns of those from the approvals themselves."""
+    finished = {(e.get("data") or {}).get("tool_use_id") for e in transcript_events if e.get("type") == "tool_result"}
+    for event in reversed(transcript_events):
+        data = event.get("data") or {}
+        if event.get("type") == "user_message" and not str(data.get("text") or "").lstrip().startswith(
+            _MACHINE_TEXT_PREFIXES
+        ):
+            return None  # the person has spoken since
+        if event.get("type") != "tool_call" or data.get("tool") not in ("AskUserQuestion", "ExitPlanMode"):
+            continue
+        if data.get("tool_use_id") in finished:
+            return None
+        if data.get("tool") == "ExitPlanMode":
+            return "A plan is waiting for your approval"
+        tool_input = data.get("input") if isinstance(data.get("input"), dict) else {}
+        questions = tool_input.get("questions")
+        first = questions[0] if isinstance(questions, list) and questions and isinstance(questions[0], dict) else {}
+        return _plain_start(str(first.get("question") or "")) or "A question is waiting for your answer"
+    return None
+
+
 def recent_activity(transcript_events: list[dict[str, Any]], *, max_chars: int = MAX_ACTIVITY_CHARS) -> Optional[str]:
-    """A session's latest messages and actions as short lines, with no model call, so the overview costs one
+    """A session's latest messages and actions as short lines, with no model call, so a written overview costs one
     call in total and not one per session first. None when there is nothing worth reporting."""
     tail = transcript_events[-MAX_EVENTS_IN_PROMPT:]
     finished = {(e.get("data") or {}).get("tool_use_id") for e in tail if e.get("type") == "tool_result"}

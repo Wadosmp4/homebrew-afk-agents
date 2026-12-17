@@ -463,3 +463,27 @@ def test_machine_written_user_messages_are_not_reported_as_the_persons_words():
     )
 
     assert notes == "person: ship it\nperson: <b> tags render wrong, please fix"
+
+
+def test_the_last_word_is_the_start_of_the_latest_message_as_plain_short_text():
+    events = [
+        _event("assistant_message", text="old"),
+        _event("assistant_message", text="## **Fixed** the `parser`\n\n- 12 tests pass\n- more detail"),
+        _event("tool_call", tool_use_id="a", tool="Bash", input={}),
+    ]
+
+    assert digest.last_word(events) == "Fixed the parser 12 tests pass"
+    assert len(digest.last_word([_event("assistant_message", text="w" * 900)])) == 200
+    assert digest.last_word([_event("user_message", text="hi")]) is None
+
+
+def test_a_session_waits_on_the_person_only_until_it_is_answered():
+    ask = _event("tool_call", tool_use_id="q", tool="AskUserQuestion", input={"questions": [{"question": "Keep it?"}]})
+    plan = _event("tool_call", tool_use_id="p", tool="ExitPlanMode", input={"plan": "x"})
+
+    assert digest.waiting_on_person([ask]) == "Keep it?"
+    assert digest.waiting_on_person([plan]) == "A plan is waiting for your approval"
+    assert digest.waiting_on_person([ask, _event("tool_result", tool_use_id="q", content="yes")]) is None
+    assert digest.waiting_on_person([ask, _event("user_message", text="never mind")]) is None
+    assert digest.waiting_on_person([ask, _event("user_message", text="<task-notification>x")]) == "Keep it?"
+    assert digest.waiting_on_person([_event("tool_call", tool_use_id="b", tool="Bash", input={})]) is None

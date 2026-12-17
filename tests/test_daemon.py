@@ -2919,7 +2919,7 @@ async def test_get_session_digest_action_reports_unavailable_when_generation_fai
 
 
 @pytest.mark.asyncio
-async def test_a_brief_digest_request_returns_activity_notes_without_calling_a_model(running_daemon, phone_token):
+async def test_sessions_activity_reports_each_session_without_calling_a_model(running_daemon, phone_token):
     from companion import digest as digest_module
     from companion import history as history_module
 
@@ -2927,27 +2927,36 @@ async def test_a_brief_digest_request_returns_activity_notes_without_calling_a_m
     phone = await _FakePhone.connect(port, phone_token)
     try:
         await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
-        session_id = (await phone.next_event())["session_id"]
+        own_id = (await phone.next_event())["session_id"]
 
-        def _fake_read_session_history(sid, projects_dir=None):
-            return [{"type": "assistant_message", "timestamp": "t1", "data": {"text": "did a thing"}}]
+        def _fake_read_recent_events(sid, projects_dir=None, **_kwargs):
+            if sid == "gone":
+                return None
+            return [{"type": "assistant_message", "timestamp": "t1", "data": {"text": "## Done\n\nAll `12` pass."}}]
 
         async def _must_not_be_called(*args, **kwargs):
-            raise AssertionError("a brief request must not call a model")
+            raise AssertionError("activity must not call a model")
 
-        original_read = history_module.read_session_history
-        original_generate = digest_module.generate_digest
-        history_module.read_session_history = _fake_read_session_history
-        digest_module.generate_digest = _must_not_be_called
+        original = (history_module.read_recent_events, digest_module.generate_digest,
+                    digest_module.compose_cross_session_digest)
+        history_module.read_recent_events = _fake_read_recent_events
+        digest_module.generate_digest = digest_module.compose_cross_session_digest = _must_not_be_called
         try:
-            await phone.send_action({"kind": "get_session_digest", "session_id": session_id, "brief": True})
+            await phone.send_action({"kind": "get_sessions_activity", "session_ids": [own_id, "watched-1", "gone", 7]})
             event = await phone.next_event()
         finally:
-            history_module.read_session_history = original_read
-            digest_module.generate_digest = original_generate
+            (history_module.read_recent_events, digest_module.generate_digest,
+             digest_module.compose_cross_session_digest) = original
 
-        assert event["type"] == "session_digest"
-        assert event["data"] == {"available": True, "text": "agent: did a thing", "brief": True}
+        assert (event["session_id"], event["type"]) == ("_sessions_activity", "sessions_activity")
+        by_id = {s["session_id"]: s for s in event["data"]["sessions"]}
+        assert by_id[own_id] == {
+            "session_id": own_id, "own": True, "last": "Done All 12 pass.", "waiting": None,
+            "notes": "agent: ## Done All `12` pass.",
+        }
+        assert by_id["watched-1"]["own"] is False
+        assert by_id["gone"] == {"session_id": "gone", "own": None, "last": None, "waiting": None, "notes": None}
+        assert 7 not in by_id
     finally:
         await phone.close()
 

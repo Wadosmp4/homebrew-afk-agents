@@ -8,7 +8,8 @@ import json
 
 import pytest
 
-from companion.history import find_transcript_cwd, list_project_sessions, read_session_history
+from companion import history
+from companion.history import find_transcript_cwd, list_project_sessions, read_recent_events, read_session_history
 
 
 def _write_transcript(path, entries) -> None:
@@ -497,3 +498,48 @@ def test_a_huge_tool_input_is_shortened_in_the_history_reply(tmp_path):
     assert shown["file_path"] == "a.txt" and shown["n"] == 3
     assert len(shown["content"]) < 9000
     assert shown["content"].endswith("[shortened, 50000 chars total]")
+
+
+# --- read_recent_events ----------------------------------------------------------
+
+
+def _said(text: str) -> dict:
+    return {"type": "assistant", "timestamp": "2026-12-17T10:00:00Z", "cwd": "/p",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+
+
+def _texts(events):
+    return [e["data"]["text"] for e in events]
+
+
+def test_recent_events_reads_only_the_end_of_a_long_transcript(tmp_path, monkeypatch):
+    monkeypatch.setattr(history, "_RECENT_BYTES", 2_000)
+    _write_transcript(tmp_path / "-p" / "long.jsonl", [_said(f"message {i}") for i in range(500)])
+
+    events = read_recent_events("long", str(tmp_path), at_least=3)
+
+    assert _texts(events)[-1] == "message 499"
+    assert 3 <= len(events) < 30, "the start of the file is not read"
+    # Every event is whole: the line the span cut through is dropped, not half-parsed.
+    assert _texts(events) == [f"message {i}" for i in range(500 - len(events), 500)]
+
+
+def test_recent_events_widens_past_a_huge_line_until_it_has_enough(tmp_path, monkeypatch):
+    monkeypatch.setattr(history, "_RECENT_BYTES", 1_000)
+    entries = [_said("first"), _said("x" * 20_000), _said("last")]
+    _write_transcript(tmp_path / "-p" / "big.jsonl", entries)
+
+    events = read_recent_events("big", str(tmp_path), at_least=3)
+
+    assert [t[:5] for t in _texts(events)] == ["first", "xxxxx", "last"]
+
+
+def test_recent_events_skips_broken_lines_and_is_none_without_a_transcript(tmp_path):
+    path = tmp_path / "-p" / "s.jsonl"
+    _write_transcript(path, [_said("ok")])
+    with open(path, "ab") as f:
+        f.write(b"\xff\xfe not text\n{\"half\": ")
+
+    assert _texts(read_recent_events("s", str(tmp_path))) == ["ok"]
+    assert read_recent_events("missing", str(tmp_path)) is None
+    assert read_recent_events("../s", str(tmp_path)) is None

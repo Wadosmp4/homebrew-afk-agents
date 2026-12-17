@@ -116,28 +116,19 @@ async def on_stop_task(ctx, adapter: Any, session_id: str, action: dict[str, Any
         await adapter.stop_task(session_id, action.get("task_id"))
 
 
-async def handle_session_digest(ctx, adapter, session_id: str, brief: bool = False) -> None:
+async def handle_session_digest(ctx, adapter, session_id: str) -> None:
     """On-demand "Catch me up": the same off-loop I/O + emit_custom shape as the git actions. No cwd means no
     transcript to read; a missing transcript or a
     fail-closed digest.generate_digest (no ANTHROPIC_API_KEY, timeout,
     any other failure) both report available=False - never an
-    exception out of the dispatch.
-
-    `brief` asks for the session's recent activity as notes, with no model call: the cross-session overview
-    collects these and makes one call for all of them. The reply is marked so an open session's own catch-up
-    does not take the notes for its summary."""
-    mark = {"brief": True} if brief else {}
+    exception out of the dispatch."""
     cwd = adapter.get_cwd(session_id)
     if cwd is None:
-        adapter.emit_custom(session_id, "session_digest", available=False, text=None, **mark)
+        adapter.emit_custom(session_id, "session_digest", available=False, text=None)
         return
     events = await asyncio.to_thread(history.read_session_history, session_id, str(ctx.observe_adapter.projects_dir))
     if not events:
-        adapter.emit_custom(session_id, "session_digest", available=False, text=None, **mark)
-        return
-    if brief:
-        notes = digest.recent_activity(events)
-        adapter.emit_custom(session_id, "session_digest", available=notes is not None, text=notes, **mark)
+        adapter.emit_custom(session_id, "session_digest", available=False, text=None)
         return
     # The direct-API path only when the user turned it on (CompanionConfig.digest_use_api).
     api_client = digest.get_api_client() if ctx.config.digest_use_api else None
@@ -147,14 +138,61 @@ async def handle_session_digest(ctx, adapter, session_id: str, brief: bool = Fal
     adapter.emit_custom(session_id, "session_digest", available=text is not None, text=text)
 
 
+# One catch-up asks about the sessions the phone would list; this bounds how many transcripts one request reads.
+MAX_ACTIVITY_SESSIONS = 40
+
+
+async def handle_sessions_activity(ctx, ws: "websockets.WebSocketClientProtocol", session_ids) -> None:
+    """What the phone's catch-up list shows for each session, read from the transcripts with no model call: how the
+    agent's last message starts, any question it is waiting on, notes for an optional written summary, and whether
+    the session is the user's own (started or resumed from a phone) or one this computer only watches."""
+    ids = [s for s in session_ids if isinstance(s, str)][:MAX_ACTIVITY_SESSIONS] if isinstance(session_ids, list) else []
+    started_here = set(ctx.sdk_adapter.discover_sessions()) | set(ctx.codex_adapter.discover_sessions())
+    try:
+        async with ctx._session_registry_lock:
+            records = await asyncio.to_thread(session_registry.list_known_sessions, path=ctx.session_registry_path)
+        started_here |= {record.session_id for record in records}
+    except Exception:
+        logger.exception("session_registry read failed; only running sessions count as the user's own")
+    projects_dir = str(ctx.observe_adapter.projects_dir)
+
+    def read() -> list[dict]:
+        found = []
+        for session_id in ids:
+            try:
+                events = history.read_recent_events(session_id, projects_dir, at_least=digest.MAX_EVENTS_IN_PROMPT) or []
+            except Exception:
+                logger.exception("could not read activity for session %r", session_id)
+                continue
+            found.append(
+                {
+                    "session_id": session_id,
+                    # None when there is no way to tell (no record and no transcript, as for an old Codex
+                    # session): the phone then goes by what it already knows.
+                    "own": True if session_id in started_here else (False if events else None),
+                    "last": digest.last_word(events),
+                    "waiting": digest.waiting_on_person(events),
+                    "notes": digest.recent_activity(events),
+                }
+            )
+        return found
+
+    event = {
+        "session_id": "_sessions_activity",
+        "event_id": 0,
+        "transient": True,
+        "type": "sessions_activity",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "data": {"sessions": await asyncio.to_thread(read)},
+    }
+    await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
+
+
 async def handle_compose_digest(
     ctx, ws: "websockets.WebSocketClientProtocol", session_summaries: Optional[list]
 ) -> None:
-    """The phone has already
-    collected one per-session digest per active session across every
-    online paired Mac (its own compose-then-collect orchestration,
-    reusing AFK Digest's get_session_digest action per session) and
-    sends the collected texts here for one final merge call. Not
+    """The written version of the catch-up list, made only when the user asks for it: the phone sends each listed
+    session's notes, from every paired computer, for one model call. Not
     scoped to a single session_id, so this responds the same way
     handle_get_account_settings does - a raw event on a sentinel
     session_id, matching the existing "_account_settings"/
@@ -282,6 +320,7 @@ ACTIONS = {
     "start_session": on_start_session,
     "open_session": on_open_session,
     "compose_digest": lambda ctx, ws, a: handle_compose_digest(ctx, ws, a.get("session_summaries")),
+    "get_sessions_activity": lambda ctx, ws, a: handle_sessions_activity(ctx, ws, a.get("session_ids")),
 }
 
 SESSION_ACTIONS = {
@@ -294,7 +333,7 @@ SESSION_ACTIONS = {
     "resolve_agent_limit_offer": lambda ctx, adapter, sid, a: ctx.agent_limits.resolve_agent_limit_offer(
         adapter, sid, a.get("rate_limit_type"), a.get("decision")
     ),
-    "get_session_digest": lambda ctx, adapter, sid, a: handle_session_digest(ctx, adapter, sid, a.get("brief") is True),
+    "get_session_digest": lambda ctx, adapter, sid, a: handle_session_digest(ctx, adapter, sid),
     "set_session_auto_approve": on_set_session_auto_approve,
     "set_session_permission_mode": on_set_session_permission_mode,
     "set_session_model": on_set_session_model,

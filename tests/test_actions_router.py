@@ -17,7 +17,7 @@ ACTION_KINDS = {
     "get_cli_settings", "get_account_settings", "clear_personal_account_token",
     "clear_personal_codex_account_token", "start_session", "open_session", "list_project_sessions",
     "read_session_history", "set_observe_entrypoints", "set_auto_approve_settings", "set_cli_settings",
-    "set_active_account", "set_active_codex_account", "compose_digest",
+    "set_active_account", "set_active_codex_account", "compose_digest", "get_sessions_activity",
     "set_personal_account_token", "set_personal_codex_account_token", "fetch_file",
 }
 SESSION_ACTION_KINDS = {

@@ -362,6 +362,44 @@ def _events_from_entry(entry: dict, tool_started_at: dict[str, str]) -> list[dic
     return events
 
 
+# How much of a transcript's end read_recent_events starts with, and where it stops widening.
+_RECENT_BYTES = 1024 * 1024
+_MAX_RECENT_BYTES = 16 * 1024 * 1024
+
+
+def read_recent_events(session_id: str, projects_dir: Optional[str] = None, *, at_least: int = 100) -> Optional[list[dict]]:
+    """A session's latest events, reading only the end of its transcript. A long session's file runs to hundreds of
+    megabytes, and the catch-up asks about dozens at once while the phone waits: read whole, that takes longer than
+    the phone does. The span widens until it holds `at_least` events, as single lines can be very large (pasted
+    images). None if there is no such transcript."""
+    root = Path(projects_dir if projects_dir is not None else DEFAULT_PROJECTS_DIR)
+    transcript = _find_transcript(session_id, root) if root.is_dir() else None
+    if transcript is None:
+        return None
+    span = _RECENT_BYTES
+    while True:
+        try:
+            with open(transcript, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(max(size - span, 0))
+                lines = f.read().split(b"\n")
+        except OSError:
+            return None
+        if span < size:
+            lines = lines[1:]  # the first one is cut off
+        events: list[dict] = []
+        tool_started_at: dict[str, str] = {}
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:  # blank, half-written or not text
+                continue
+            events.extend(_events_from_entry(entry, tool_started_at))
+        if len(events) >= at_least or span >= size or span >= _MAX_RECENT_BYTES:
+            return events
+        span *= 4
+
+
 def _duration_since(tool_started_at: dict[str, str], tool_use_id: Optional[str], result_timestamp: str) -> Optional[float]:
     """Mirrors observe_adapter.py's _ObserveSession._duration_since (U9,
     R14) - duration here also comes from the JSONL entries' own timestamp
