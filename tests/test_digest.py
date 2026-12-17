@@ -337,3 +337,129 @@ async def test_the_overview_prompt_sets_a_size_budget_and_an_order():
     assert "at most 6 bullets" in system
     assert "under 90 words" in system
     assert "needs the person first" in system
+
+
+# --- prompt size, activity notes and the CLI call's options --------------------
+
+
+def _event(kind, **data):
+    return {"type": kind, "timestamp": "t", "data": data}
+
+
+def test_a_session_full_of_huge_tool_output_still_makes_a_bounded_prompt():
+    events = [_event("tool_result", content="x" * 50_000) for _ in range(100)]
+    events.append(_event("assistant_message", text="All 12 tests pass now."))
+
+    prompt = digest._format_events(events)
+
+    assert len(prompt) <= digest.MAX_PROMPT_CHARS
+    assert "All 12 tests pass now." in prompt
+
+
+def test_a_long_message_keeps_its_start_and_its_end():
+    events = [_event("assistant_message", text="STARTING " + "y" * 20_000 + " FINISHED")]
+
+    prompt = digest._format_events(events)
+
+    assert "STARTING" in prompt and "FINISHED" in prompt
+    assert len(prompt) < 2_000
+
+
+def test_recent_activity_reports_messages_actions_and_failures_but_not_successful_output():
+    notes = digest.recent_activity(
+        [
+            _event("user_message", text="fix the\nparser"),
+            _event("tool_call", tool_use_id="a", tool="Bash", input={"command": "npm test"}),
+            _event("tool_result", tool_use_id="a", content="SECRET OUTPUT", is_error=False),
+            _event("tool_result", tool_use_id="b", content="2 tests failed", is_error=True),
+            _event("assistant_message", text="Two tests fail, looking."),
+        ]
+    )
+
+    assert notes == (
+        "person: fix the parser\ntool: Bash npm test\nfailed: 2 tests failed\nagent: Two tests fail, looking."
+    )
+
+
+def test_recent_activity_is_bounded_and_keeps_the_newest_lines():
+    notes = digest.recent_activity([_event("assistant_message", text=f"step {i} " + "z" * 300) for i in range(100)])
+
+    assert len(notes) <= digest.MAX_ACTIVITY_CHARS
+    assert "step 99" in notes and "step 0 " not in notes
+
+
+def test_recent_activity_of_a_session_with_nothing_to_report_is_none():
+    assert digest.recent_activity([_event("tool_result", content="ok", is_error=False)]) is None
+
+
+def test_the_overview_prompt_stays_bounded_with_many_sessions_and_keeps_each_newest_line():
+    notes = "\n".join([f"agent: old line {i} " + "q" * 200 for i in range(30)] + ["agent: NEWEST"])
+    summaries = [{"device_label": "Mac", "agent": "claude_code", "cwd": f"/p{i}", "text": notes} for i in range(40)]
+
+    prompt = digest._format_session_summaries(summaries)
+
+    assert len(prompt) < digest.MAX_OVERVIEW_PROMPT_CHARS + 40 * 100
+    assert prompt.count("### Mac / claude_code") == 40
+    assert prompt.count("agent: NEWEST") == 40
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compose", [False, True])
+async def test_the_cli_call_uses_the_fast_model_keeps_no_transcript_and_gets_the_account_env(compose):
+    seen = []
+
+    async def _query(*, prompt, options):
+        seen.append(options)
+        yield AssistantMessage(content=[TextBlock(text="ok")], model="claude")
+
+    env = {"CLAUDE_CODE_OAUTH_TOKEN": "t"}
+    if compose:
+        await digest.compose_cross_session_digest(_SAMPLE_SESSION_SUMMARIES, query_fn=_query, env=env)
+    else:
+        await digest.generate_digest(_SAMPLE_EVENTS, query_fn=_query, env=env)
+
+    options = seen[0]
+    assert options.model == "haiku"
+    assert options.thinking == {"type": "disabled"}
+    assert options.extra_args == {"no-session-persistence": None}
+    assert options.env == env
+    assert options.tools == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "tool_input", "waiting", "answered"),
+    [
+        (
+            "AskUserQuestion",
+            {"questions": [{"question": "Drop the old table or keep it?"}]},
+            "waiting for the person's answer: Drop the old table or keep it?",
+            "asked the person: Drop the old table or keep it?",
+        ),
+        (
+            "ExitPlanMode",
+            {"plan": "Move the relay"},
+            "waiting for the person to approve a plan: Move the relay",
+            "proposed a plan: Move the relay",
+        ),
+        ("Bash", {"command": "npm test"}, "tool not finished: Bash npm test", "tool: Bash npm test"),
+    ],
+)
+def test_a_tool_call_without_a_result_reads_differently_from_a_finished_one(tool, tool_input, waiting, answered):
+    call = _event("tool_call", tool_use_id="q1", tool=tool, input=tool_input)
+
+    assert digest.recent_activity([call]) == waiting
+    assert digest.recent_activity([call, _event("tool_result", tool_use_id="q1", content="ok")]) == answered
+
+
+def test_machine_written_user_messages_are_not_reported_as_the_persons_words():
+    notes = digest.recent_activity(
+        [
+            _event("user_message", text="ship it"),
+            _event("user_message", text="<task-notification>\nbuild done\n</task-notification>"),
+            _event("user_message", text="[Request interrupted by user]"),
+            _event("user_message", text="This session is being continued from a previous conversation"),
+            _event("user_message", text="<b> tags render wrong, please fix"),
+        ]
+    )
+
+    assert notes == "person: ship it\nperson: <b> tags render wrong, please fix"

@@ -116,19 +116,28 @@ async def on_stop_task(ctx, adapter: Any, session_id: str, action: dict[str, Any
         await adapter.stop_task(session_id, action.get("task_id"))
 
 
-async def handle_session_digest(ctx, adapter, session_id: str) -> None:
+async def handle_session_digest(ctx, adapter, session_id: str, brief: bool = False) -> None:
     """On-demand "Catch me up": the same off-loop I/O + emit_custom shape as the git actions. No cwd means no
     transcript to read; a missing transcript or a
     fail-closed digest.generate_digest (no ANTHROPIC_API_KEY, timeout,
     any other failure) both report available=False - never an
-    exception out of the dispatch."""
+    exception out of the dispatch.
+
+    `brief` asks for the session's recent activity as notes, with no model call: the cross-session overview
+    collects these and makes one call for all of them. The reply is marked so an open session's own catch-up
+    does not take the notes for its summary."""
+    mark = {"brief": True} if brief else {}
     cwd = adapter.get_cwd(session_id)
     if cwd is None:
-        adapter.emit_custom(session_id, "session_digest", available=False, text=None)
+        adapter.emit_custom(session_id, "session_digest", available=False, text=None, **mark)
         return
     events = await asyncio.to_thread(history.read_session_history, session_id, str(ctx.observe_adapter.projects_dir))
     if not events:
-        adapter.emit_custom(session_id, "session_digest", available=False, text=None)
+        adapter.emit_custom(session_id, "session_digest", available=False, text=None, **mark)
+        return
+    if brief:
+        notes = digest.recent_activity(events)
+        adapter.emit_custom(session_id, "session_digest", available=notes is not None, text=notes, **mark)
         return
     # The direct-API path only when the user turned it on (CompanionConfig.digest_use_api).
     api_client = digest.get_api_client() if ctx.config.digest_use_api else None
@@ -153,7 +162,7 @@ async def handle_compose_digest(
     emit_custom, which requires an already-connected real session."""
     summaries = session_summaries or []
     api_client = digest.get_api_client() if ctx.config.digest_use_api else None
-    text = await digest.compose_cross_session_digest(summaries, api_client=api_client)
+    text = await digest.compose_cross_session_digest(summaries, api_client=api_client, env=ctx._effective_cli_env())
     event = {
         "session_id": "_cross_session_digest",
         "event_id": 0,
@@ -285,7 +294,7 @@ SESSION_ACTIONS = {
     "resolve_agent_limit_offer": lambda ctx, adapter, sid, a: ctx.agent_limits.resolve_agent_limit_offer(
         adapter, sid, a.get("rate_limit_type"), a.get("decision")
     ),
-    "get_session_digest": lambda ctx, adapter, sid, a: handle_session_digest(ctx, adapter, sid),
+    "get_session_digest": lambda ctx, adapter, sid, a: handle_session_digest(ctx, adapter, sid, a.get("brief") is True),
     "set_session_auto_approve": on_set_session_auto_approve,
     "set_session_permission_mode": on_set_session_permission_mode,
     "set_session_model": on_set_session_model,

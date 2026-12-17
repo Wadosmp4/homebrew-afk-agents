@@ -2918,6 +2918,40 @@ async def test_get_session_digest_action_reports_unavailable_when_generation_fai
         await phone.close()
 
 
+@pytest.mark.asyncio
+async def test_a_brief_digest_request_returns_activity_notes_without_calling_a_model(running_daemon, phone_token):
+    from companion import digest as digest_module
+    from companion import history as history_module
+
+    daemon, port, _fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
+        session_id = (await phone.next_event())["session_id"]
+
+        def _fake_read_session_history(sid, projects_dir=None):
+            return [{"type": "assistant_message", "timestamp": "t1", "data": {"text": "did a thing"}}]
+
+        async def _must_not_be_called(*args, **kwargs):
+            raise AssertionError("a brief request must not call a model")
+
+        original_read = history_module.read_session_history
+        original_generate = digest_module.generate_digest
+        history_module.read_session_history = _fake_read_session_history
+        digest_module.generate_digest = _must_not_be_called
+        try:
+            await phone.send_action({"kind": "get_session_digest", "session_id": session_id, "brief": True})
+            event = await phone.next_event()
+        finally:
+            history_module.read_session_history = original_read
+            digest_module.generate_digest = original_generate
+
+        assert event["type"] == "session_digest"
+        assert event["data"] == {"available": True, "text": "agent: did a thing", "brief": True}
+    finally:
+        await phone.close()
+
+
 # --- Cross-Session Digest plan (010), U1: compose_digest action --------
 
 
