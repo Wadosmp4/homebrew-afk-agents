@@ -41,13 +41,15 @@ class _FakeApiTextBlock:
 
 
 class _FakeApiResponse:
-    def __init__(self, text: str):
+    def __init__(self, text: str, stop_reason: str = "end_turn"):
         self.content = [_FakeApiTextBlock(text)]
+        self.stop_reason = stop_reason
 
 
 class _FakeApiClient:
-    def __init__(self, *, response_text=None, raises=None, delay: float = 0.0):
+    def __init__(self, *, response_text=None, raises=None, delay: float = 0.0, stop_reason: str = "end_turn"):
         self._response_text = response_text
+        self._stop_reason = stop_reason
         self._raises = raises
         self._delay = delay
         self.calls: list[dict] = []
@@ -59,7 +61,7 @@ class _FakeApiClient:
             await asyncio.sleep(self._delay)
         if self._raises:
             raise self._raises
-        return _FakeApiResponse(self._response_text)
+        return _FakeApiResponse(self._response_text, self._stop_reason)
 
 
 _SAMPLE_EVENTS = [
@@ -294,3 +296,44 @@ async def test_compose_cross_session_digest_with_an_empty_list_still_calls_throu
     result = await digest.compose_cross_session_digest([], query_fn=_fake_query("Nothing active right now."))
 
     assert result == "Nothing active right now."
+
+
+@pytest.mark.asyncio
+async def test_a_reply_cut_off_by_the_token_limit_loses_only_its_unfinished_last_line():
+    cut = "- Marketing: posts are live\n- Relay: deploy done\n- Jupiter: blocked on an appr"
+    api_client = _FakeApiClient(response_text=cut, stop_reason="max_tokens")
+
+    result = await digest.compose_cross_session_digest(_SAMPLE_SESSION_SUMMARIES, api_client=api_client)
+
+    assert result == "- Marketing: posts are live\n- Relay: deploy done"
+
+
+@pytest.mark.asyncio
+async def test_a_complete_reply_is_never_trimmed():
+    complete = "- Marketing: posts are live\n- Relay: deploy done"
+    api_client = _FakeApiClient(response_text=complete)
+
+    result = await digest.compose_cross_session_digest(_SAMPLE_SESSION_SUMMARIES, api_client=api_client)
+
+    assert result == complete
+
+
+@pytest.mark.asyncio
+async def test_a_single_cut_off_line_is_kept_rather_than_returning_nothing():
+    api_client = _FakeApiClient(response_text="- Marketing: posts are li", stop_reason="max_tokens")
+
+    result = await digest.compose_cross_session_digest(_SAMPLE_SESSION_SUMMARIES, api_client=api_client)
+
+    assert result == "- Marketing: posts are li"
+
+
+@pytest.mark.asyncio
+async def test_the_overview_prompt_sets_a_size_budget_and_an_order():
+    api_client = _FakeApiClient(response_text="- ok")
+
+    await digest.compose_cross_session_digest(_SAMPLE_SESSION_SUMMARIES, api_client=api_client)
+
+    system = api_client.calls[0]["system"]
+    assert "at most 6 bullets" in system
+    assert "under 90 words" in system
+    assert "needs the person first" in system

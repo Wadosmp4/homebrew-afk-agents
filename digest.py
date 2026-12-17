@@ -56,16 +56,25 @@ _SYSTEM_PROMPT = (
 # text per session, not a raw transcript.
 _COMPOSE_SYSTEM_PROMPT = (
     "You are given short summaries of several currently-active coding agent "
-    "sessions, each already condensed to a few sentences, spanning one or more "
-    "Macs and one or more agent CLIs. Each entry names which Mac, which "
-    "directory, and which agent it belongs to. Respond with a short bulleted "
-    "overview, one bullet per session, each starting with the device and agent "
-    "label, briefly stating what that session is doing or waiting on. Be "
-    "concrete, not generic. You cannot use any tools yourself; only answer.\n\n"
-    "Format the response in markdown, rendered on a phone screen: use an "
-    "actual markdown bullet list (one `- ` per session, not a run-on "
-    "sentence), wrap file/command/variable names in backticks, and use "
-    "**bold** sparingly for the one or two things that matter most."
+    "sessions, spanning one or more Macs and agent CLIs. Each entry names the "
+    "Mac, the directory and the agent. Write a glanceable overview for a phone "
+    "screen, at most 6 bullets and under 90 words in total.\n\n"
+    "Rules:\n"
+    "- Put what needs the person first: a session blocked on an approval, a "
+    "decision or an error. Then the sessions that finished. Then the ones still "
+    "running.\n"
+    "- One bullet per session, at most 15 words, starting with a short session "
+    "name taken from the directory (not the Mac or agent name, unless several "
+    "sessions share the same directory).\n"
+    "- Merge sessions doing the same thing into one bullet. Leave out a session "
+    "with nothing new to say.\n"
+    "- If more than 6 sessions remain, keep the 5 that matter most and end with "
+    "one bullet such as `- 4 others running, nothing needs you`.\n"
+    "- State the outcome or the blocker, not the steps taken. No preamble or "
+    "closing line. You cannot use any tools yourself; only answer.\n\n"
+    "Format the response in markdown: an actual bullet list (one `- ` per "
+    "line), file/command/variable names in backticks, and **bold** only for "
+    "what is waiting on the person."
 )
 
 QueryFn = Callable[..., Any]
@@ -106,6 +115,14 @@ def get_api_client() -> Optional[Any]:
     return _api_client
 
 
+def _without_cut_off_tail(text: str) -> str:
+    """A reply that hit the token limit ends mid-sentence. Showing "- Marketing: also hit the Prompt is t" is
+    worse than showing one bullet fewer, so drop the unfinished last line (a single unfinished line stays, as
+    there is nothing complete to fall back to)."""
+    head, sep, _tail = text.rpartition("\n")
+    return head.rstrip() if sep and head.strip() else text
+
+
 async def _via_api(
     prompt: str, *, api_client: Any, timeout_seconds: float, system_prompt: str = _SYSTEM_PROMPT
 ) -> Optional[str]:
@@ -125,6 +142,8 @@ async def _via_api(
         for block in response.content:
             if getattr(block, "type", None) == "text":
                 text = block.text.strip()
+                if getattr(response, "stop_reason", None) == "max_tokens":
+                    text = _without_cut_off_tail(text)
                 return text or None
         return None
     except Exception:
