@@ -84,8 +84,10 @@ _COMPOSE_SYSTEM_PROMPT = (
     "sessions share the same directory).\n"
     "- Merge sessions doing the same thing into one bullet. Leave out a session "
     "with nothing new to say.\n"
-    "- If more than 6 sessions remain, keep the 5 that matter most and end with "
-    "one bullet such as `- 4 others running, nothing needs you`.\n"
+    "- Report only sessions that are in the notes; the first line says how many "
+    "there are. With more than 6, keep the 5 that matter most and end with one "
+    "bullet saying how many more there are. With 6 or fewer, never add a bullet "
+    "about other sessions.\n"
     "- State the outcome or the blocker, not the steps taken. No preamble or "
     "closing line. You cannot use any tools yourself; only answer.\n\n"
     "Format the response in markdown: an actual bullet list (one `- ` per "
@@ -393,7 +395,7 @@ async def compose_cross_session_digest(
 ) -> Optional[str]:
     """Writes one short overview from every active session's notes. Same fail-closed-to-None contract and
     api_client-then-query_fn fallback as generate_digest."""
-    prompt = f"Active sessions:\n{_format_session_summaries(session_summaries)}"
+    prompt = f"Active sessions: {len(session_summaries)}\n{_format_session_summaries(session_summaries)}"
 
     if api_client is not None:
         api_result = await _via_api(

@@ -487,3 +487,14 @@ def test_a_session_waits_on_the_person_only_until_it_is_answered():
     assert digest.waiting_on_person([ask, _event("user_message", text="never mind")]) is None
     assert digest.waiting_on_person([ask, _event("user_message", text="<task-notification>x")]) == "Keep it?"
     assert digest.waiting_on_person([_event("tool_call", tool_use_id="b", tool="Bash", input={})]) is None
+
+
+@pytest.mark.asyncio
+async def test_the_overview_is_told_how_many_sessions_there_are_and_given_no_example_count():
+    api_client = _FakeApiClient(response_text="- ok")
+
+    await digest.compose_cross_session_digest(_SAMPLE_SESSION_SUMMARIES, api_client=api_client)
+
+    assert api_client.calls[0]["messages"][0]["content"].startswith("Active sessions: 2\n###")
+    # An example such as "4 others running" gets copied into the answer.
+    assert "others running" not in api_client.calls[0]["system"]
