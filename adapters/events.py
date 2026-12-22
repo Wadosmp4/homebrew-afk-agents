@@ -10,6 +10,7 @@ below for the full set including later additions.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -255,9 +256,24 @@ def _truncate_text(text: str) -> str:
 
 
 def _truncate_block(block: Any) -> Any:
-    if isinstance(block, dict) and isinstance(block.get("text"), str) and len(block["text"]) > MAX_TOOL_RESULT_CONTENT_CHARS:
-        return {**block, "text": _truncate_text(block["text"])}
-    return block
+    if not isinstance(block, dict):
+        return block
+    if isinstance(block.get("text"), str):
+        if len(block["text"]) > MAX_TOOL_RESULT_CONTENT_CHARS:
+            return {**block, "text": _truncate_text(block["text"])}
+        return block
+    # A screenshot arrives as base64 inside the block: hundreds of kilobytes that the phone never draws (it shows a
+    # result's text only) but has to receive, decrypt and parse. In a session that took a few screenshots they were
+    # most of the history: one page of 150 events was 2.7 MB and held the phone's JS thread for over a second.
+    size = len(json.dumps(block, default=str))
+    if size <= MAX_TOOL_RESULT_CONTENT_CHARS:
+        return block
+    placeholder: dict[str, Any] = {"type": block.get("type"), "omitted": True, "chars": size}
+    source = block.get("source")
+    media_type = source.get("media_type") if isinstance(source, dict) else block.get("media_type")
+    if isinstance(media_type, str):
+        placeholder["media_type"] = media_type
+    return placeholder
 
 
 class EventSequencer:

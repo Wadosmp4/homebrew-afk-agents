@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from companion.adapters.events import (
@@ -70,6 +72,32 @@ def test_truncate_list_of_blocks_only_truncates_long_text_blocks():
     assert result[0] == {"type": "text", "text": "short"}
     assert "truncated" in result[1]["text"]
     assert result[2] == {"type": "image", "data": "base64..."}
+
+
+def test_a_large_image_block_is_replaced_by_a_marker_and_a_small_one_is_kept():
+    screenshot = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 400_000}}
+    small = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBOR"}}
+
+    result = truncate_tool_result_content([{"type": "text", "text": "caption"}, screenshot, small])
+
+    assert result[0] == {"type": "text", "text": "caption"}
+    assert result[1]["type"] == "image"
+    assert result[1]["omitted"] is True
+    assert result[1]["media_type"] == "image/png"
+    assert result[1]["chars"] > 400_000
+    assert "data" not in result[1] and "source" not in result[1]
+    assert len(json.dumps(result)) < 1_000
+    assert result[2] == small
+
+
+def test_a_large_block_of_an_unknown_kind_is_replaced_too_and_the_input_is_not_changed():
+    big = {"type": "document", "data": "B" * 50_000}
+    blocks = [big]
+
+    result = truncate_tool_result_content(blocks)
+
+    assert result == [{"type": "document", "omitted": True, "chars": len(json.dumps(big))}]
+    assert blocks == [big] and big["data"] == "B" * 50_000
 
 
 def test_truncate_non_string_non_list_content_passes_through():
