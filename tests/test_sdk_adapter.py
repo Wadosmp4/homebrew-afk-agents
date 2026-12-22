@@ -30,7 +30,7 @@ from claude_agent_sdk import (
     ToolUseBlock,
 )
 
-from companion.adapters.sdk_adapter import SDKAdapter
+from companion.adapters.sdk_adapter import SDKAdapter, context_reading_is_free
 
 
 class FakeSDKClient:
@@ -536,6 +536,58 @@ async def test_context_usage_is_emitted_after_each_completed_turn(adapter):
     assert usage_event.data["is_auto_compact_enabled"] is True
     assert usage_event.data["auto_compact_threshold"] == 180000
     assert usage_event.data["model"] == "claude-opus-5"
+
+
+@pytest.mark.parametrize(
+    "session_env, free",
+    [
+        ({}, True),
+        ({"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}, True),
+        ({"CLAUDE_CODE_USE_BEDROCK": "1"}, False),
+        ({"CLAUDE_CODE_USE_VERTEX": "true"}, False),
+        ({"CLAUDE_CODE_USE_FOUNDRY": "1"}, False),
+        ({"CLAUDE_CODE_USE_BEDROCK": "0"}, True),
+        ({"CLAUDE_CODE_USE_BEDROCK": ""}, True),
+        ({"ANTHROPIC_BASE_URL": "http://localhost:4000"}, False),
+    ],
+)
+def test_context_reading_is_only_free_on_anthropics_own_api(monkeypatch, session_env, free):
+    for key in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+                "CLAUDE_CODE_USE_MANTLE", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    assert context_reading_is_free(session_env) is free
+
+
+def test_the_companions_own_provider_setting_counts_unless_the_session_overrides_it(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    assert context_reading_is_free({}) is False
+    assert context_reading_is_free({"CLAUDE_CODE_USE_BEDROCK": "0"}) is True
+
+
+@pytest.mark.asyncio
+async def test_no_context_reading_is_taken_where_it_would_be_billed(adapter, monkeypatch):
+    """Without a token-counting endpoint the CLI answers a reading with real requests carrying every tool
+    definition, so a session on such a provider never asks for one: not at connect, not after a turn."""
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    await adapter.connect("s1", cli_env={"CLAUDE_CODE_USE_BEDROCK": "1"})
+    client = adapter._test_clients["latest"]
+    readings = []
+
+    async def fake_get_context_usage():
+        readings.append(1)
+        return {"totalTokens": 1, "maxTokens": 2, "percentage": 50.0}
+
+    client.get_context_usage = fake_get_context_usage
+    events = adapter.subscribe("s1")
+    assert (await events.__anext__()).type == "session_started"
+    client.push(
+        ResultMessage(
+            subtype="success", duration_ms=10, duration_api_ms=8, is_error=False, num_turns=1, session_id="s1"
+        )
+    )
+    assert (await asyncio.wait_for(events.__anext__(), timeout=2)).type == "waiting_for_input"
+    await asyncio.sleep(0.05)
+    assert readings == []
 
 
 @pytest.mark.asyncio

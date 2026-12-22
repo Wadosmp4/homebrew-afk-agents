@@ -8,6 +8,7 @@ the same way, via an injected fake `api_client`.
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from claude_agent_sdk import AssistantMessage, TextBlock
@@ -191,7 +192,8 @@ async def test_the_configured_cli_env_is_threaded_into_the_cli_subprocess_call(m
     )
 
     assert result == "summary"
-    assert captured_env == {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-test", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+    assert captured_env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-test"
+    assert captured_env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
 
 
 @pytest.mark.asyncio
@@ -207,7 +209,42 @@ async def test_with_no_env_argument_the_cli_subprocess_still_gets_a_dict_never_n
 
     await digest.generate_digest(_SAMPLE_EVENTS, query_fn=_capturing_query)
 
-    assert captured_env["value"] == {"ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+    assert isinstance(captured_env["value"], dict)
+    assert captured_env["value"]["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+
+
+@pytest.mark.asyncio
+async def test_a_summary_leaves_out_what_the_user_has_set_up_for_their_own_sessions():
+    """Their CLAUDE.md files, auto-memory and SessionStart hooks would ride along on every summary call. Their
+    settings as a whole stay in effect, since those say which provider and login the CLI uses."""
+    captured = {}
+
+    async def _capturing_query(*, prompt, options):
+        captured["options"] = options
+        yield AssistantMessage(content=[TextBlock(text="summary")], model="claude")
+
+    await digest.generate_digest(_SAMPLE_EVENTS, query_fn=_capturing_query)
+    options = captured["options"]
+
+    assert options.env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"
+    assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert json.loads(options.settings) == {"disableAllHooks": True}
+    assert options.setting_sources is None  # not []: that would drop the user's provider and login settings
+    assert options.tools == []
+    assert options.strict_mcp_config is True
+
+
+@pytest.mark.asyncio
+async def test_a_summary_reply_is_capped_in_length():
+    captured = {}
+
+    async def _capturing_query(*, prompt, options):
+        captured["env"] = options.env
+        yield AssistantMessage(content=[TextBlock(text="summary")], model="claude")
+
+    await digest.compose_cross_session_digest([{"text": "x", "cwd": "/a"}], query_fn=_capturing_query)
+
+    assert captured["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "600"
 
 
 def test_get_api_client_returns_none_without_an_api_key(monkeypatch):
@@ -422,7 +459,8 @@ async def test_the_cli_call_uses_the_fast_model_keeps_no_transcript_and_gets_the
     assert options.model == "haiku"
     assert options.thinking == {"type": "disabled"}
     assert options.extra_args == {"no-session-persistence": None}
-    assert options.env == {**env, "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+    assert options.env["CLAUDE_CODE_OAUTH_TOKEN"] == "t"
+    assert options.env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
     assert (options.tools, options.strict_mcp_config) == ([], True)
 
 

@@ -87,6 +87,27 @@ SEND_TO_PHONE_TOOL = f"mcp__{AFK_SERVER}__{SEND_TO_PHONE}"
 
 # How long background tasks may stay silent before a held-back "waiting for input" is announced anyway.
 STALE_TASK_SECONDS = 600.0
+
+# Settings that point the CLI at a provider other than Anthropic's own API. Such a provider may have no
+# token-counting endpoint, and then the CLI answers a context reading by sending real requests carrying every
+# tool definition (about 26k input tokens each time), so the reading is not asked for.
+_OTHER_PROVIDER_ENV_KEYS = (
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+)
+_ANTHROPIC_API_HOST = "api.anthropic.com"
+
+
+def context_reading_is_free(session_env: dict[str, str]) -> bool:
+    """Whether `get_context_usage` is answered by Anthropic's free token-counting endpoint. The session's own
+    environment wins over the companion's, as it does for the CLI it starts."""
+    env = {**os.environ, **session_env}
+    if any(env.get(key, "").strip().lower() not in ("", "0", "false") for key in _OTHER_PROVIDER_ENV_KEYS):
+        return False
+    base_url = env.get("ANTHROPIC_BASE_URL", "").strip()
+    return not base_url or _ANTHROPIC_API_HOST in base_url
 # The SDK warns that an allowed tool bypasses `can_use_tool`; for this one tool that is the point.
 warnings.filterwarnings("ignore", message=f".*{SEND_TO_PHONE_TOOL}", category=CanUseToolShadowedWarning)
 _SEND_TO_PHONE_DESCRIPTION = (
@@ -178,6 +199,7 @@ class SDKAdapter:
             rate_limit_estimator=self._rate_limit_estimator,
             permission_rules_path=self.permission_rules_path,
             attachments=self.attachments,
+            reads_context=context_reading_is_free(cli_env),
         )
         # Resolved (not just whatever string the phone sent) so this
         # matches what the real `claude` subprocess itself records as its
@@ -572,8 +594,10 @@ class _Session:
         rate_limit_estimator: RateLimitEstimator,
         permission_rules_path: Optional[str] = None,
         attachments: Optional[AttachmentStore] = None,
+        reads_context: bool = True,
     ):
         self.session_id = session_id
+        self.reads_context = reads_context
         self.permission_rules_path = permission_rules_path
         self.attachments = attachments
         self.sequencer = EventSequencer(session_id)
@@ -837,8 +861,9 @@ class _Session:
         """Polled once when the session connects and once per completed turn (ResultMessage), not on every
         message: mid-turn the number is still moving, matching when the CLI's own /context command would read
         it. Best-effort: a disconnected client, or a test double that doesn't implement get_context_usage,
-        must never crash the read loop over what's a nice-to-have status update."""
-        if self._ended:
+        must never crash the read loop over what's a nice-to-have status update. Skipped where the reading would
+        be billed (see `context_reading_is_free`): the meter is then absent rather than costly."""
+        if self._ended or not self.reads_context:
             return
         try:
             usage = await self.client.get_context_usage()

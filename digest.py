@@ -15,6 +15,7 @@ just shows the raw feed instead.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from typing import Any, Callable, Optional
@@ -365,13 +366,20 @@ def _format_session_summaries(session_summaries: list[dict[str, Any]]) -> str:
     return "\n\n".join(entries)
 
 
+# A summary is a few sentences; this stops a runaway reply from being billed at the model's full output limit.
+_CLI_MAX_OUTPUT_TOKENS = 600
+
+
 def _cli_options(system_prompt: str, env: Optional[dict[str, str]]) -> ClaudeAgentOptions:
     """A summary is one short answer: a fast model, no thinking, no tools, and no transcript left behind in the
     user's ~/.claude for every "Catch me up".
 
     `tools=[]` removes only the built-in tools. MCP servers from the user's settings and connectors from their
     claude.ai account would still attach to every call: tokens spent on each summary, and tools within reach of
-    whatever a transcript says."""
+    whatever a transcript says. The same goes for the user's own CLAUDE.md files, auto-memory and SessionStart
+    hooks, which the CLI adds to a call's first message: a long global CLAUDE.md made every summary many times
+    larger. They are switched off one by one rather than by skipping the user's settings as a whole, because
+    those settings also say which provider and login the CLI uses."""
     return ClaudeAgentOptions(
         system_prompt=system_prompt,
         tools=[],
@@ -379,9 +387,16 @@ def _cli_options(system_prompt: str, env: Optional[dict[str, str]]) -> ClaudeAge
         max_turns=1,
         thinking={"type": "disabled"},
         strict_mcp_config=True,
+        settings=json.dumps({"disableAllHooks": True}),
         extra_args={"no-session-persistence": None},
         # A plain dict, never None: ClaudeAgentOptions.env is merged into the subprocess env.
-        env={**(env or {}), "ENABLE_CLAUDEAI_MCP_SERVERS": "false"},
+        env={
+            **(env or {}),
+            "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(_CLI_MAX_OUTPUT_TOKENS),
+        },
     )
 
 
