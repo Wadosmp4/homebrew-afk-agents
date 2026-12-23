@@ -30,7 +30,7 @@ from claude_agent_sdk import (
     ToolUseBlock,
 )
 
-from companion.adapters.sdk_adapter import SDKAdapter, context_reading_is_free
+from companion.adapters.sdk_adapter import SDKAdapter, cli_too_old_message, context_reading_is_free
 
 
 class FakeSDKClient:
@@ -1996,3 +1996,87 @@ async def test_a_started_session_is_told_not_to_read_the_companions_credentials(
     assert {"Bash(cd *.config/afk-agents)", "Bash(cd *.config/afk-agents/)"} <= set(rules)
     assert {"Bash(*.config/afk-agents/c*)", "Bash(*.config/afk-agents/s*)"} <= set(rules)
     assert not any("attachments" in rule for rule in rules)
+
+
+_TOO_OLD_TEXT = (
+    "API Error: 400 Claude Code 2.1.234 does not support this model; version 2.1.280 or newer is required. "
+    "Run 'claude update', or update the Claude desktop app, then try again."
+)
+
+
+def _failed_result(text: str) -> ResultMessage:
+    return ResultMessage(
+        subtype="success",
+        duration_ms=10,
+        duration_api_ms=8,
+        is_error=True,
+        num_turns=1,
+        session_id="s1",
+        result=text,
+    )
+
+
+def test_the_too_old_refusal_is_explained_in_plain_words():
+    message = cli_too_old_message(_TOO_OLD_TEXT)
+    assert message is not None
+    assert "2.1.234" in message and "2.1.280" in message
+    assert "claude update" in message
+    assert "API Error" not in message
+
+
+def test_other_errors_are_not_mistaken_for_the_too_old_refusal():
+    assert cli_too_old_message("API Error: 500 overloaded") is None
+    assert cli_too_old_message("") is None
+    assert cli_too_old_message(None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_too_old_claude_code_is_reported_plainly_and_its_process_is_let_go(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    client.push(AssistantMessage(content=[TextBlock(text=_TOO_OLD_TEXT)], model="<synthetic>"))
+    client.push(_failed_result(_TOO_OLD_TEXT))
+    error = await events.__anext__()
+
+    # The raw refusal never reaches the feed as a Claude message: the error is the one place that says it.
+    assert error.type == "error"
+    assert "2.1.234" in error.data["message"] and "claude update" in error.data["message"]
+    await asyncio.sleep(0.05)
+    assert client.disconnected
+    # Let go of, not ended: no session_ended, so the registry keeps it resumable by the daemon.
+    assert adapter.discover_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_a_too_old_claude_code_can_be_connected_again_under_the_same_id(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()
+    client.push(_failed_result(_TOO_OLD_TEXT))
+    await events.__anext__()
+    await asyncio.sleep(0.05)
+
+    await adapter.connect("s1", resume="s1")
+
+    assert adapter.discover_sessions() == ["s1"]
+    assert adapter._test_clients["latest"] is not client
+
+
+@pytest.mark.asyncio
+async def test_any_other_failed_turn_keeps_its_session_and_its_own_text(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()
+
+    client.push(_failed_result("API Error: 500 overloaded"))
+    error = await events.__anext__()
+    await asyncio.sleep(0.05)
+
+    assert error.data["message"] == "API Error: 500 overloaded"
+    assert adapter.discover_sessions() == ["s1"]
+    assert not client.disconnected

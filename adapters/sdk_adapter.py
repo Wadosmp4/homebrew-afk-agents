@@ -17,6 +17,7 @@ import base64
 import contextlib
 import logging
 import os
+import re
 import stat
 import warnings
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -152,6 +153,8 @@ class SDKAdapter:
         # keep them.
         self.attachments = attachments
         self._sessions: dict[str, "_Session"] = {}
+        # Held so a release in progress is not garbage-collected before it finishes.
+        self._release_tasks: set[asyncio.Task] = set()
         # Bug fix (user report): one estimator for this whole adapter, not
         # per-session - an account's rate limit is shared across every
         # session this companion happens to be driving concurrently, so the
@@ -272,6 +275,7 @@ class SDKAdapter:
             env=cli_env,
         )
         session.client = self._client_factory(options)
+        session.on_cli_too_old = lambda: self._release_old_cli(session)
 
         await session.client.connect(session.prompt_stream())
         # Code-review fix (P3, narrow race): a concurrently-dispatched
@@ -512,6 +516,28 @@ class SDKAdapter:
         session.end("disconnected")
         await session.client.disconnect()
 
+    def _release_old_cli(self, session: "_Session") -> None:
+        """Lets go of a session whose `claude` process is too old for its model, without ending the session. That
+        process keeps running the version it started with, so updating Claude Code does not reach it, and every
+        further message would fail the same way. With it gone the next message resumes the session from its
+        transcript (daemon._try_resume_sdk_session) in a new process, which runs whatever `claude` is installed
+        by then."""
+        task = asyncio.create_task(self._drop_old_cli(session))
+        self._release_tasks.add(task)
+        task.add_done_callback(self._release_tasks.discard)
+
+    async def _drop_old_cli(self, session: "_Session") -> None:
+        if self._sessions.get(session.session_id) is not session:
+            return
+        del self._sessions[session.session_id]
+        for request_id in list(session.pending):
+            session.resolve_permission(request_id, "deny", "Claude Code was too old to go on with this")
+        session.retire()
+        await cancel_and_wait(session.reader_task)
+        await cancel_and_wait(session.context_task)
+        with contextlib.suppress(Exception):
+            await session.client.disconnect()
+
     async def disconnect_all(self) -> None:
         """Daemon shutdown (companion/daemon.py's run()): every still-active
         session's reader_task must be cancelled and awaited before the
@@ -560,6 +586,26 @@ class SDKAdapter:
             return self._sessions[session_id]
         except KeyError:
             raise KeyError(f"unknown SDK-owned session: {session_id}") from None
+
+
+# What the API answers when the Claude Code CLI a session runs on is too old for the chosen model.
+_CLI_TOO_OLD = re.compile(
+    r"Claude Code (\d+(?:\.\d+)+) does not support this model; version (\d+(?:\.\d+)+) or newer is required"
+)
+
+
+def cli_too_old_message(text: Optional[str]) -> Optional[str]:
+    """Plain words for the API's "this Claude Code is too old for the model" refusal, or None for any other text.
+    The raw message tells the reader to update the desktop app, but a session runs on the `claude` command the
+    companion found on this computer, which updating the desktop app does not touch."""
+    match = _CLI_TOO_OLD.search(text or "")
+    if match is None:
+        return None
+    have, need = match.groups()
+    return (
+        f"Claude Code on your computer ({have}) is too old for this model; {need} or newer is needed. "
+        "Run `claude update` in a terminal on that computer, then send your message again."
+    )
 
 
 def _tool_error(text: str) -> dict:
@@ -627,6 +673,17 @@ class _Session:
         # "waiting for input" once they have been silent for STALE_TASK_SECONDS.
         self.last_task_report = monotonic()
         self._stale_timer: Optional[asyncio.TimerHandle] = None
+        # Called once when a turn fails because the CLI under this session is too old, so the adapter can let go
+        # of that process (see SDKAdapter._release_old_cli).
+        self.on_cli_too_old: Optional[Callable[[], None]] = None
+
+    def retire(self) -> None:
+        """Stops this session's own bookkeeping without announcing that it ended: its conversation goes on, in a
+        new process, the next time a message for it arrives."""
+        self._ended = True
+        self.active_tasks.clear()
+        self.deferred_waiting = None
+        self._cancel_stale_timer()
 
     def emit(self, type_: str, **data: Any) -> Event:
         event = self.sequencer.emit(type_, **data)
@@ -939,7 +996,9 @@ class _Session:
         if isinstance(message, AssistantMessage):
             for block in message.content:
                 if isinstance(block, TextBlock):
-                    self.emit("assistant_message", text=block.text)
+                    # The raw refusal is also the failed turn's error, which says it in plain words.
+                    if cli_too_old_message(block.text) is None:
+                        self.emit("assistant_message", text=block.text)
                 elif isinstance(block, ToolUseBlock):
                     self.tool_started_at[block.id] = monotonic()
                     self.emit("tool_call", tool_use_id=block.id, tool=block.name, input=block.input)
@@ -947,7 +1006,10 @@ class _Session:
                     self._handle_tool_result(block)
         elif isinstance(message, ResultMessage):
             if message.is_error:
-                self.emit("error", message=message.result or f"turn ended with error: {message.subtype}")
+                too_old = cli_too_old_message(message.result)
+                self.emit("error", message=too_old or message.result or f"turn ended with error: {message.subtype}")
+                if too_old is not None and self.on_cli_too_old is not None:
+                    self.on_cli_too_old()
             else:
                 self._announce_turn_finished(message.subtype)
             # Bug fix (user report): this turn's own token usage, recorded
