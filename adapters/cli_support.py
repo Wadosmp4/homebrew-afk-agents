@@ -66,13 +66,15 @@ def _resolve_configured_cli(cli_path: str, env: Mapping[str, str], cwd: Optional
     return shutil.which(cli_path, path=env.get("PATH"))
 
 
-def _read_version(cli: str, env: Mapping[str, str]) -> Optional[tuple[int, ...]]:
+def _read_version(cli: str, env: Mapping[str, str], cwd: Optional[str]) -> Optional[tuple[int, ...]]:
     result = subprocess.run(
         [cli, "--version"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=env,
+        # Where the session itself starts it: a version manager's `claude` picks the version by folder.
+        cwd=cwd,
         timeout=VERSION_TIMEOUT_SECONDS,
     )
     match = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", result.stdout.decode("utf-8", "replace"))
@@ -114,10 +116,11 @@ class ThoughtSummarySupport:
         real_path = os.path.realpath(cli)
         key = (real_path, os.stat(real_path).st_mtime_ns)
         if key not in self._versions:
-            version = _read_version(cli, env)
-            if version is None:
-                # Not remembered: a machine too busy to answer once would go without summaries until a restart.
-                return None
+            version = _read_version(cli, env, cwd)
+            if version is None or version < MIN_THOUGHT_SUMMARY_VERSION:
+                # Not remembered. A machine too busy to answer once, or a wrapper script that stays the same file while
+                # the `claude` behind it is updated, would go without summaries until a restart.
+                return version
             self._versions[key] = version
         return self._versions[key]
 

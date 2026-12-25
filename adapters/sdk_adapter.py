@@ -102,18 +102,27 @@ SEND_TO_PHONE_TOOL = f"mcp__{AFK_SERVER}__{SEND_TO_PHONE}"
 MAX_THOUGHT_TEXT_CHARS = 1500
 THOUGHT_TRIMMED_MARK = "…"
 
-# Readings and background progress that can arrive while Claude is still thinking. They do not end the stretch a
-# thought is measured over; otherwise a thought beside a busy subagent would report a second instead of a minute.
-_STATUS_EVENT_TYPES = frozenset(
+# What moves the conversation on, and so starts the stretch the next thought is measured over. Everything else can
+# arrive while Claude is still thinking (a subagent's progress, a usage reading, the answer to a phone opening Files),
+# and would cut a minute's thought down to a second.
+_CONVERSATION_EVENT_TYPES = frozenset(
     {
-        "context_usage",
-        "rate_limit",
-        "rate_limit_estimate",
-        "session_model",
-        "session_permission_mode",
-        "task_update",
+        "session_started",
+        "user_message",
+        "thought",
+        "assistant_message",
+        "tool_call",
+        "tool_result",
+        "permission_request",
+        "permission_resolved",
+        "waiting_for_input",
+        "error",
     }
 )
+
+# Task types Claude Code runs for its own upkeep (`dream` tidies its memory). Nobody waits on them, so they are not
+# reported and do not hold back the end of a turn.
+_HOUSEKEEPING_TASK_TYPES = frozenset({"dream"})
 
 
 def trim_thought_text(text: str) -> str:
@@ -330,7 +339,19 @@ class SDKAdapter:
         )
         session.on_cli_too_old = lambda: self._release_old_cli(session)
 
-        await self._start_client(session, options)
+        try:
+            await self._start_client(session, options)
+        except BaseException as exc:
+            # Left registered, a session that never started would refuse every later attempt under its id as already
+            # connected.
+            if self._sessions.get(session_id) is session:
+                if isinstance(exc, Exception):
+                    # Also what ends a subscription already waiting on this session, so that the next attempt gets a
+                    # new one.
+                    session.emit("error", message=str(exc))
+                del self._sessions[session_id]
+                session.retire()
+            raise
         # Code-review fix (P3, narrow race): a concurrently-dispatched
         # disconnect() (daemon.py dispatches every phone action as its own
         # unordered asyncio.create_task, same race set_session_permission_
@@ -752,9 +773,10 @@ class _Session:
         self.pending: dict[str, asyncio.Future] = {}
         self.pending_details: dict[str, tuple[str, Any]] = {}
         self.tool_started_at: dict[str, float] = {}
-        # When the conversation last moved (see _STATUS_EVENT_TYPES): a thought's duration is the gap since then, so
+        # When the conversation last moved (see _CONVERSATION_EVENT_TYPES): a thought's duration is the gap since then, so
         # one that follows a slow tool starts at the tool's result, not at its call.
         self.last_step_at = monotonic()
+        self.housekeeping_tasks: set[str] = set()
         # Bug fix (user report): shared across every session this adapter
         # drives (see SDKAdapter.__init__'s own comment) - not this
         # session's own private tracker.
@@ -789,7 +811,7 @@ class _Session:
 
     def emit(self, type_: str, **data: Any) -> Event:
         event = self.sequencer.emit(type_, **data)
-        if type_ not in _STATUS_EVENT_TYPES:
+        if type_ in _CONVERSATION_EVENT_TYPES:
             self.last_step_at = monotonic()
         self.events.put_nowait(event)
         return event
@@ -1141,21 +1163,17 @@ class _Session:
             self._emit_rate_limit_estimates()
         elif isinstance(message, RateLimitEvent):
             self._handle_rate_limit(message)
-        # Bug fix (user report): a background subagent dispatched via the
-        # "Task" tool (claude_agent_sdk.ToolUseBlock with name "Task",
-        # already rendered as "Running subagent" - see
-        # mobile/lib/toolDescriptions.ts) keeps running after the
-        # dispatching turn's own ResultMessage/waiting_for_input fires -
-        # the two are unrelated: one SDK query() call completing has
-        # nothing to do with a detached subagent it kicked off still being
-        # active. These four message types (all claude_agent_sdk.SystemMessage
-        # subclasses, so must be checked as their own isinstance branches,
-        # not folded into a generic SystemMessage case that doesn't exist
-        # here) are the CLI's own lifecycle reporting for that subagent -
-        # forwarding them lets the phone track "is a task I dispatched
-        # still running" independently of this turn's own waiting_for_input,
-        # and lets stop_task() below give it something real to cancel.
+        elif getattr(message, "task_id", None) in self.housekeeping_tasks:
+            # Later messages name the task but not its type.
+            if isinstance(message, TaskNotificationMessage):
+                self.housekeeping_tasks.discard(message.task_id)
+        # A subagent or background command keeps running after the turn that started it has ended. These four messages
+        # are the CLI's reports on it; with them the phone knows what is still running, and stop_task() has something
+        # to stop.
         elif isinstance(message, TaskStartedMessage):
+            if getattr(message, "task_type", None) in _HOUSEKEEPING_TASK_TYPES:
+                self.housekeeping_tasks.add(message.task_id)
+                return
             self._task_started(message.task_id)
             started_fields = {}
             # claude-agent-sdk is allowed from 0.2.0, whose task-start message has no task_type; the key is left out

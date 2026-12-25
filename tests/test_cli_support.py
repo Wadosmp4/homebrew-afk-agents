@@ -97,6 +97,25 @@ def test_a_failed_read_is_tried_again(tmp_path):
     assert support(str(cli), {}, None) is True
 
 
+def test_a_wrapper_that_stays_the_same_file_is_asked_again_until_it_runs_a_new_enough_claude(tmp_path):
+    current = tmp_path / "current"
+    current.write_text("2.1.225")
+    cli = _write_cli(tmp_path / "claude", f'echo "$(cat "{current}") (Claude Code)"')
+    support = ThoughtSummarySupport()
+    assert support(str(cli), {}, None) is False
+    current.write_text("2.1.226")
+    assert support(str(cli), {}, None) is True
+
+
+def test_the_version_is_read_from_the_sessions_folder(tmp_path):
+    # A version manager's `claude` picks the version by the folder it is run in.
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "version").write_text("2.1.226")
+    cli = _write_cli(tmp_path / "claude", 'echo "$(cat ./version) (Claude Code)"')
+    assert ThoughtSummarySupport()(str(cli), {}, str(project)) is True
+
+
 def test_a_binary_updated_in_place_is_read_again(tmp_path):
     log = tmp_path / "log"
     cli = _versioned_cli(tmp_path / "claude", "2.1.225", log)

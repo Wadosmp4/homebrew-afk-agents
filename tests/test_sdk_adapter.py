@@ -1444,7 +1444,18 @@ def test_a_thought_after_a_tool_result_measures_from_that_result_not_the_call(cl
 
 @pytest.mark.parametrize(
     "type_",
-    ["task_update", "context_usage", "rate_limit", "rate_limit_estimate", "session_model", "session_permission_mode"],
+    [
+        "task_update",
+        "context_usage",
+        "rate_limit",
+        "rate_limit_estimate",
+        "session_model",
+        "session_permission_mode",
+        # Answers to what the phone asked for while Claude was thinking.
+        "git_status",
+        "project_files",
+        "session_digest",
+    ],
 )
 def test_a_status_event_arriving_mid_thought_does_not_shorten_it(clock, type_):
     session = _bare_session()
@@ -2744,3 +2755,61 @@ async def test_a_substituted_client_never_has_the_installed_cli_asked_for_its_ve
     monkeypatch.setattr("companion.adapters.cli_support.subprocess.run", forbidden)
     await adapter.connect("s1")
     assert adapter._test_clients["latest"].options.extra_args == {}
+
+
+# Claude Code tidies its own memory in a background task the user neither asked for nor waits on.
+@pytest.mark.asyncio
+async def test_a_housekeeping_task_is_neither_reported_nor_waited_for(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    started = _task_started("dream-1")
+    started.task_type = "dream"
+    client.push(started)
+    client.push(_task_progress("dream-1"))
+    client.push(_result_message({}))
+    client.push(_task_done("dream-1"))
+    client.push(_task_started("t1"))  # an ordinary task after it is still reported
+
+    assert (await _next_within(events)).type == "waiting_for_input"
+    reported = await _next_within(events)
+    assert (reported.type, reported.data["task_id"]) == ("task_update", "t1")
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_claude_could_not_start_can_be_started_again():
+    clients = []
+    starting, watching = asyncio.Event(), asyncio.Event()
+
+    def factory(options):
+        client = FakeSDKClient(options)
+        if not clients:
+
+            async def refuse(prompt=None):
+                starting.set()
+                await watching.wait()
+                raise CLINotFoundError("Claude Code not found")
+
+            client.connect = refuse
+        clients.append(client)
+        return client
+
+    adapter = SDKAdapter(client_factory=factory)
+    failing = asyncio.create_task(adapter.connect("s1"))
+    await asyncio.wait_for(starting.wait(), 3)
+    watched = adapter.subscribe("s1")  # someone may already be following it
+    told = asyncio.create_task(_next_within(watched))
+    await asyncio.sleep(0)
+    watching.set()
+    with pytest.raises(CLINotFoundError):
+        await failing
+    assert (await told).type == "error"
+    with pytest.raises(StopAsyncIteration):
+        await _next_within(watched)
+    assert not adapter.is_active("s1")
+
+    await adapter.connect("s1")
+    assert adapter.is_active("s1")
+    await adapter.disconnect("s1")

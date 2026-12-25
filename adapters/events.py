@@ -99,23 +99,13 @@ EVENT_TYPES = frozenset(
         # own memory. Mirrors "permission_request"'s own auto_approved=True
         # self-documenting shape for the manual/interrupt-denied path.
         "permission_resolved",
-        # Bug fix (user report): a background subagent dispatched via the
-        # "Task" tool keeps running after the SDK's own turn ends
-        # (waiting_for_input fires the moment the dispatching turn itself
-        # completes, independent of the subagent it just kicked off) - the
-        # phone was showing "Waiting for your input" and disabling Cancel
-        # while a subagent it dispatched was still actively working.
-        # SDK-owned only (SDKAdapter._handle_message, claude_agent_sdk's
-        # TaskStartedMessage/TaskProgressMessage/TaskUpdatedMessage/
-        # TaskNotificationMessage) - `phase` discriminates which of those
-        # four this came from; `status` (when present) is one of
-        # claude_agent_sdk's own pending/running/paused/completed/failed/
-        # killed/stopped values. The "started" phase also carries
-        # `task_type` (the SDK's own kind string for the task) when the
-        # SDK reports one; the key is absent otherwise, never null.
-        # ObserveAdapter/CodexAdapter never emit
-        # this - neither drives a session through a client with its own
-        # stop_task() control request to report on.
+        # What a subagent or background command is doing. It keeps running after the turn that started it has ended, so
+        # the phone needs its own word on it to show it and to offer Stop. SDK-owned only (SDKAdapter._handle_message):
+        # `phase` says which of the SDK's four task messages this came from, and `status`, when present, is one of its
+        # own pending/running/paused/completed/failed/killed/stopped values. The "started" phase also carries
+        # `task_type` (the SDK's own kind string for the task) when the SDK reports one; the key is absent otherwise,
+        # never null. ObserveAdapter/CodexAdapter never emit this: neither drives a session through a client that can
+        # stop a task.
         "task_update",
         # Bug fix (user report): a calibrated guess at a rate-limit
         # window's current utilization, filling the gap between real
