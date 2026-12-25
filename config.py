@@ -1,32 +1,16 @@
-"""Companion configuration: relay URL and device identity.
+"""Companion configuration: the relay's address, this computer's login and its settings.
 
-`device_token` is a companion-kind bearer token for the relay. The normal
-way to get one is `afk-agents setup` (cli.py), which claims a one-time
-bootstrap code a relay operator generated locally with
-`relay/bootstrap_companion.py` (an action against the database, not an
-HTTP call - see relay/auth.py's module docstring for why minting stays
-off the network).
+`device_token` is this computer's login with the relay. The normal way to get one is `afk-agents setup` (cli.py).
 
-The config lives in a `config` table inside the companion's
-`session_registry.db`, using the same `PRAGMA table_info` +
-`ALTER TABLE ... ADD COLUMN` migration shape and
-`INSERT ... ON CONFLICT DO UPDATE` upsert shape as session_registry.py's
-`sessions` table, so there is one local storage mechanism, not two.
-`path` in `load_config`/`save_config` is the SQLite db path (default
-session_registry.DEFAULT_SESSION_REGISTRY_PATH). `DEFAULT_CONFIG_PATH`
-names the JSON file `load_config` imports from when the table has no row
-yet (see load_config's docstring); the config is never stored there.
+The config is the one row of a `config` table in the companion's `session_registry.db`, so there is one local store,
+not two. `path` in `load_config`/`save_config` is that database. `DEFAULT_CONFIG_PATH` names the JSON file an early
+version kept: `load_config` imports it when the table has no row, and nothing is stored there.
 
-The stored data holds secrets (`device_token`, `personal_oauth_token`,
-`codex_personal_api_key`). On macOS they move to the Keychain (secret_store.py); elsewhere they stay in
-the database. Either way every file this module creates is
-owner-only readable: a process-wide
-`os.umask(0o077)` set once at import time (before this module's own first
-connection, so the db file and its `-journal` sidecar are both born at
-safe permissions - a post-hoc chmod alone only protects the success path,
-not a crash exactly mid-transaction that leaves a journal page exposed at
-the OS default instead), backed up by an explicit `os.chmod(0o600)` on
-both files after every write.
+Some of it is secret (`SECRET_FIELDS`). On macOS the secrets move to the Keychain (secret_store.py); elsewhere they
+stay in the database. Either way every file made here is readable by its owner only. The umask is set at import, before
+the first connection, so the database and its `-journal` are born that way: a chmod afterwards would leave the journal
+exposed if the process died in the middle of a transaction. The chmod after every write closes files whose permissions
+were loosened since.
 """
 from __future__ import annotations
 
@@ -47,32 +31,14 @@ from .session_registry import DEFAULT_SESSION_REGISTRY_PATH, ensure_table_column
 
 logger = logging.getLogger(__name__)
 
-# Legacy JSON location (pre-migration) - see this module's own docstring
-# and load_config's migration branch. Not read or written by save_config
-# at all anymore; load_config only ever reads it once, lazily, the first
-# time no SQLite row exists yet.
-#
-# Deliberately read as the bare module-level name at call time inside
-# save_config/load_config below (via `DEFAULT_CONFIG_PATH`, not a
-# precomputed `DEFAULT_CONFIG_PATH + ".migrated"` constant) - a test
-# monkeypatching this name (mirroring test_session_registry.py's own
-# DEFAULT_SESSION_REGISTRY_PATH convention) needs the migrated-path
-# derivation to follow the patched value, which a module-load-time-frozen
-# constant would not.
+# Where an early version kept the config. Read by name at call time, so that a test can point it elsewhere.
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.config/afk-agents/config.json")
 
-# `setup`/`pair` (cli.py) fall back to this when --relay-url isn't passed,
-# mirroring how the mobile app bakes in EXPO_PUBLIC_RELAY_URL at build time
-# (mobile/screens/PairingScreen.tsx) - this is a personal, single-relay
-# app, so there's no real reason to type the same hostname every time.
-# None (unset) is a legitimate value: the CLI just asks for --relay-url
-# explicitly in that case instead of silently failing.
+# What `setup` and `pair` use when --relay-url is not given. May be unset: the address then has to be given.
 DEFAULT_RELAY_URL = os.environ.get("AFK_RELAY_URL")
 
-# Set once, at module import time, before this module's own first
-# connection - see this module's own docstring for why. Process-wide by
-# design (os.umask has no per-module scope); a companion daemon/CLI
-# process has no other file-creation code this could conflict with.
+# At import, before this module's first connection (see its docstring). A umask belongs to the whole process and to the
+# programs it starts.
 os.umask(0o077)
 
 
@@ -83,33 +49,16 @@ class CompanionConfig:
     heartbeat_interval: float = 5.0
     reconnect_initial_delay: float = 1.0
     reconnect_max_delay: float = 30.0
-    # How often the daemon polls ObserveAdapter.discover_sessions() for a
-    # session it hasn't started forwarding yet (U4 has no "new session"
-    # callback, only the growing list - see daemon.py's _watch_active_sessions).
+    # How often the daemon looks for sessions it does not forward yet: ObserveAdapter has no "new session" callback.
     observe_scan_interval: float = 1.0
-    # Which Claude Code clients' sessions the observe-only watcher surfaces
-    # (ObserveAdapter's required_entrypoints, R: "give an ability to choose
-    # what clients to use") - ~/.claude/projects is shared machine-wide
-    # across every client and project, so without this, an unrelated repo
-    # opened from a different client shows up in the phone's Sessions list
-    # too. Defaults to just the Desktop app; the phone can change this via
-    # set_observe_entrypoints (daemon.py), which persists back here.
+    # Which Claude Code clients' sessions are watched. ~/.claude/projects is shared by every client and project on the
+    # computer, so without this an unrelated repo opened elsewhere would show on the phone too. The phone changes it
+    # with set_observe_entrypoints.
     observe_entrypoints: list[str] = field(default_factory=lambda: ["claude-desktop"])
-    # The rule-based auto-approve policy (companion/auto_approve.py), applied
-    # to observed/hook-based sessions: a terminal-started `claude` session's
-    # PermissionRequest hook checks it live (ObserveAdapter._dispatch_hook).
-    # Defaults off; the phone toggles it via set_auto_approve_settings
-    # (daemon.py), which persists back here.
+    # Whether watched sessions use the rule-based auto-approve (companion/auto_approve.py). The phone changes it with
+    # set_auto_approve_settings.
     observe_auto_approve: bool = False
-    # R7/KD5/KTD5: which Claude Code CLI binary/profile this Mac's companion
-    # invokes for new SDK-owned sessions (companion/adapters/sdk_adapter.py's
-    # connect(), threaded into ClaudeAgentOptions' own cli_path/env). A
-    # separate mechanism from the per-session `model` field above - not a
-    # repurposing of it. Defaults keep a pre-existing on-disk config.json
-    # (written before this field existed) loading under
-    # CompanionConfig(**json.load(f))'s strict field match; cli_env must
-    # stay dict-shaped (never None) since ClaudeAgentOptions.env is
-    # dict-typed, not Optional, on the SDK side.
+    # Which Claude Code program new sessions run, and with what environment. cli_env is never None: the SDK takes a dict.
     cli_path: Optional[str] = None
     cli_env: dict[str, str] = field(default_factory=dict)
     # Opt-in fast path for catch-up digests (companion/digest.py): when true
@@ -121,22 +70,13 @@ class CompanionConfig:
     # `claude` login and stays the default. Also needs `pip install
     # anthropic` (companion/README.md), kept out of the default install.
     digest_use_api: bool = False
-    # Which Claude identity new SDK-owned sessions launch under (U1 of the
-    # session-account-switch plan). "vscode" reuses the CLI's existing
-    # default login (the same one the VS Code extension shares) with no
-    # extra config; "personal" requires personal_oauth_token to be set,
-    # merged into cli_env as CLAUDE_CODE_OAUTH_TOKEN only for that spawn
-    # (see daemon.py's session-start call sites and _send_event redaction -
-    # KTD1/KTD8). personal_oauth_token is a `claude setup-token`-minted
-    # credential, not the device_token's bearer-token shape - same 0600
-    # file, same "never echoed back over the wire" posture as device_token.
+    # Which Claude login new sessions use. "vscode" is the CLI's own default login. "personal" needs
+    # personal_oauth_token (made by `claude setup-token`), which goes into the environment of those sessions only
+    # (daemon.py `_effective_cli_env`) and is never sent to the phone.
     active_account: str = "vscode"
     personal_oauth_token: Optional[str] = None
-    # Codex Agent Integration plan (002), U2 (R8/R9/R10/PKTD3): Codex's own
-    # independent active_account/token pair, deliberately never read or
-    # written by any Claude-account code path (and vice versa) - mirrors
-    # active_account/personal_oauth_token's shape exactly, one level over,
-    # so switching one agent's identity can never bleed into the other's.
+    # The same pair for Codex. No Claude account code reads or writes these, nor the reverse, so switching one agent's
+    # login never changes the other's.
     codex_active_account: str = "vscode"
     codex_personal_api_key: Optional[str] = None
     # End-to-end encryption (keyring.py): this computer's private key and the keys it publishes under, both
@@ -147,21 +87,15 @@ class CompanionConfig:
     computer_id: Optional[str] = None
 
 
-# --- SQLite-backed storage (Companion-Local Token Entry & SQLite Config plan) ---
+# --- SQLite-backed storage ---
 
-# KTD1: which fields need non-TEXT column affinity / value conversion.
-# Every other field is a plain str/Optional[str] and round-trips through
-# TEXT with no conversion. Hand-maintained rather than reflected from
-# CompanionConfig's own dataclass field types - `from __future__ import
-# annotations` makes those types plain strings at runtime (postponed
-# evaluation), which would need fragile parsing to use reliably here.
+# The fields not stored as plain text. Kept by hand: with postponed annotations the dataclass's types are only strings
+# at run time.
 _JSON_FIELDS = frozenset({"observe_entrypoints", "cli_env", "e2ee_phones"})
 _BOOL_FIELDS = frozenset({"observe_auto_approve", "digest_use_api"})
 _FLOAT_FIELDS = frozenset({"heartbeat_interval", "reconnect_initial_delay", "reconnect_max_delay", "observe_scan_interval"})
 
-# Shared across CREATE TABLE, INSERT, and SELECT below so adding/renaming a
-# CompanionConfig field can't drift between them - same discipline
-# session_registry.py's own _COLUMNS constant documents for its table.
+# Used by CREATE TABLE, INSERT and SELECT alike, so a new field cannot be missing from one of them.
 _CONFIG_FIELDS: list[str] = [f.name for f in dataclasses.fields(CompanionConfig)]
 _CONFIG_COLUMNS = ", ".join(_CONFIG_FIELDS)
 _CONFIG_PLACEHOLDERS = ", ".join("?" for _ in _CONFIG_FIELDS)
@@ -173,7 +107,7 @@ def _column_type(name: str) -> str:
         return "INTEGER"
     if name in _FLOAT_FIELDS:
         return "REAL"
-    return "TEXT"  # plain str/Optional[str] fields, and the two JSON-serialized ones
+    return "TEXT"  # plain strings, and the JSON ones
 
 
 def _to_column_value(name: str, value: Any) -> Any:
@@ -186,11 +120,7 @@ def _to_column_value(name: str, value: Any) -> Any:
 
 def _from_column_value(name: str, value: Any) -> Any:
     if name in _JSON_FIELDS:
-        # A freshly-migrated or never-written row can't reach here with a
-        # NULL JSON column (the migration/save path always writes a real
-        # value for every field), but a defensive fallback to the
-        # dataclass's own default is cheap insurance against a malformed
-        # row rather than a confusing json.loads(None) crash.
+        # A column added since the row was written reads NULL.
         return json.loads(value) if value is not None else None
     if name in _BOOL_FIELDS:
         # A column added since the row was written reads NULL; every switch defaults off, and None would fail
@@ -209,19 +139,8 @@ def _row_to_config(row: tuple) -> CompanionConfig:
 
 
 def _connect(path: str) -> sqlite3.Connection:
-    """KTD1/KTD4: mirrors session_registry.py's own _connect() shape - a
-    short-lived connection, secure_delete + journal_mode=DELETE set
-    explicitly (this module's own posture, independent of whatever
-    session_registry.py leaves at SQLite's factory default), a synthetic
-    single-row primary key (`id INTEGER PRIMARY KEY CHECK (id = 1)` - no
-    natural key like session_registry's own `session_id` exists for a
-    single config row).
-
-    code-review finding (P2): the forward-migration column check itself
-    (PRAGMA table_info + per-missing-column ALTER TABLE, including
-    tolerating a concurrent duplicate-column race) is shared with
-    session_registry.py via ensure_table_columns rather than hand-
-    duplicated here - see that function's own docstring for why."""
+    """A short-lived connection, with the tables in place. secure_delete and journal_mode=DELETE keep a replaced
+    secret from staying behind in a freed page or a WAL file. `id = 1` is the only row there can be."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA secure_delete = ON")
@@ -340,16 +259,8 @@ def _with_secrets(path: str, config: CompanionConfig, confirm: bool) -> Companio
 
 
 def save_config(path: str, config: CompanionConfig) -> None:
-    """KTD1: a real single-row invariant enforced by the database itself
-    (the `id = 1` CHECK constraint plus this upsert's own ON CONFLICT
-    clause), not just by convention - calling this twice in a row updates
-    the same row rather than accumulating duplicates.
-
-    KTD7/R11: deletes the migration recovery copy (see load_config's own
-    migration branch) once it's confirmed durable - the very next
-    successful save after a migration means the SQLite row is the
-    account's own living copy of the data from here on, so the JSON
-    recovery copy's job is done."""
+    """Writes the whole row. The first save after an import also deletes the JSON file's recovery copy (see
+    load_config): from then on the row is the living copy."""
     data = asdict(config)
     store = secret_store.default_store(path)
     in_keychain = store is not None and _secret_state(path)[0] == _IN_KEYCHAIN
@@ -378,20 +289,9 @@ def save_config(path: str, config: CompanionConfig) -> None:
 
 
 def update_config_field(path: str, **fields: Any) -> None:
-    """code-review finding (P1): a load_config -> mutate one in-memory
-    field -> save_config round trip is a lost-update race against any
-    other process doing the same thing concurrently (e.g. this CLI's own
-    `token set` racing the running daemon's own save_config calls) -
-    save_config's UPSERT always writes every column from whatever
-    CompanionConfig snapshot it's handed, so the loser's save silently
-    reverts every field the winner just changed, not just the one field
-    the loser actually cared about. This does a single-column, read-free
-    SQL UPDATE for exactly the named field(s) instead - two concurrent
-    calls updating different fields can never clobber each other's
-    change, because neither one ever touches a column it wasn't asked to
-    set. Raises the same way save_config does if the row doesn't exist
-    yet (a caller that needs to distinguish that case, like `token set`,
-    should call load_config first purely as an existence check)."""
+    """Writes only the named fields. Loading, changing one field and saving the whole config would undo whatever another
+    process (`token set` beside a running daemon) changed in between. Does nothing when there is no row yet: a caller
+    that has to know calls load_config first."""
     unknown = [name for name in fields if name not in _CONFIG_FIELDS]
     if unknown:
         raise ValueError(f"not a config field: {', '.join(unknown)}")
@@ -415,32 +315,11 @@ def update_config_field(path: str, **fields: Any) -> None:
 
 
 def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH, confirm_secrets: bool = False) -> CompanionConfig:
-    """KTD3: the existing-row check, the legacy-JSON read, and the
-    migration INSERT all happen inside one BEGIN IMMEDIATE transaction, so
-    two processes racing this same first-post-upgrade call can't both
-    insert - the loser's INSERT hits the `id = 1` conflict and becomes a
-    no-op DO UPDATE against data the winner already committed, rather than
-    a second row (SQLite's own default busy-timeout, 5s, is what makes the
-    loser wait for the winner's transaction instead of immediately raising
-    "database is locked" - comfortably longer than this transaction's own
-    read-JSON-then-INSERT work ever takes). The JSON-file rename that
-    follows is a separate, non-transactional filesystem step, deliberately
-    outside the transaction - if the process is killed between the commit
-    and the rename, the SQLite row is already durable and correct (every
-    subsequent load_config call reads it directly, never re-touching the
-    JSON), but the original config.json is left un-renamed at its original
-    path indefinitely. This is an accepted, harmless outcome (the
-    "recovery fallback" the JSON file exists for is still met - it's still
-    there, just not renamed), not a bug this function tries to eliminate.
+    """The stored config. With no row yet, it imports the JSON file of an early version. Looking for the row, reading
+    the file and inserting are one BEGIN IMMEDIATE transaction, so two processes doing this at once cannot both insert.
+    The file is renamed after it: if the process dies in between, the file only keeps its old name, and the row is used.
 
-    Raises FileNotFoundError when neither a SQLite row nor a legacy JSON
-    file exists - matching this function's own pre-migration behavior for
-    a config that has genuinely never been written yet (the original
-    JSON-only load_config raised the same error opening a nonexistent
-    file); there is no meaningful "fresh default" CompanionConfig to
-    return instead, since relay_url/device_token have no default value at
-    all (every real caller already treats a missing config as "not set up
-    yet," not as a construction the loader can synthesize itself).
+    Raises FileNotFoundError when there is neither a row nor a file: the address and the token have no defaults.
 
     Raises secret_store.SecretStoreError when the secrets live only in the Keychain and it cannot be read.
     `confirm_secrets` is for the daemon's start, which completes the move to the Keychain."""
@@ -450,14 +329,7 @@ def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH, confirm_secrets: bool
         row = conn.execute(f"SELECT {_CONFIG_COLUMNS} FROM config WHERE id = 1").fetchone()
         if row is not None:
             conn.commit()
-            # code-review finding (P0-equivalent): this existing-row fast
-            # path - the one every daemon startup actually hits - never
-            # called _chmod_if_exists, unlike save_config and the migration
-            # branch below, which both do. Without this, a db file whose
-            # permissions were ever loosened outside this module's own
-            # write paths (a backup/restore, `cp -p`, a manual edit) stays
-            # loosely permissioned indefinitely - every subsequent
-            # load_config call would just keep reading from it as-is.
+            # On a read as well, for a file whose permissions were loosened since (a restored backup, `cp -p`).
             _chmod_if_exists(path)
             _chmod_if_exists(path + "-journal")
             return _with_secrets(path, _row_to_config(row), confirm_secrets)

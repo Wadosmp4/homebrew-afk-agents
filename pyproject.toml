@@ -21,48 +21,20 @@ codex = ["openai-codex>=0.147.0,<0.148.0"]
 [project.scripts]
 afk-agents = "companion.cli:main"
 
-# fix(review): this file's own directory - `companion/` in the monorepo,
-# or the exported public repo's own root once `git subtree split
-# --prefix=companion` promotes this directory's contents to a repo root -
-# is what setuptools should treat as the `companion` package
-# (`package-dir` maps "the current directory" to that name), so
-# `companion.cli:main` above resolves the same way whether this file is
-# read from inside the monorepo or from the standalone exported repo. The
-# repo-root pyproject.toml still carries its own separate copy of this
-# same metadata for the monorepo's own `pip install .` (run from the
-# monorepo root, where `companion/` is a real subdirectory, not this
-# file's own directory) - the two are deliberately parallel, not one
-# reading the other, since `pip install` never recurses into a
-# subdirectory's pyproject.toml.
+# This directory is the `companion` package, here and in the exported repo, whose root it is. The repo-root
+# pyproject.toml carries its own copy of this metadata for a `pip install .` from there, because pip never reads a
+# subdirectory's file: keep the two in step.
 [tool.setuptools]
 package-dir = { "companion" = "." }
 packages = ["companion", "companion.actions", "companion.adapters"]
 
-# This file exists both for pytest's local config when running `pytest`
-# from within companion/ during dev, and (via the packaging metadata
-# above) as the sole pyproject.toml for the exported standalone repo -
-# see docs/notes/2026-08-19-homebrew-companion-release.md for why this
-# and companion/README.md are the two files a subtree-export sync needs
-# to already be correct, since nothing patches them post-export.
+# Used when pytest runs inside companion/. This is also the only pyproject.toml of the exported repo.
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 # See the root pyproject.toml.
 timeout = 60
 timeout_method = "signal"
-# Real websocket/uvicorn fixtures (test_daemon.py) mean a just-cancelled
-# asyncio.Task's coroutine frame is sometimes only actually garbage-
-# collected well after the test that cancelled it has already finished -
-# Python's GC runs on its own allocation-driven schedule, not per-test.
-# pytest's unraisableexception plugin turns that GC-time cleanup
-# (`PytestUnraisableExceptionWarning`) into a hard failure on whichever
-# unrelated test happens to be executing at that exact moment - confirmed
-# by tracing several instances to warnings raised during test_config.py/
-# test_digest.py runs that never touch asyncio tasks at all. The
-# underlying tasks are correctly cancelled and (where this codebase owns
-# the awaiting side) awaited - see SDKAdapter.disconnect/CodexAdapter.
-# disconnect/ObserveAdapter.stop's own comments - so this reflects finalize
-# timing, not a real resource or correctness bug. Downgraded to a plain
-# warning rather than disabling the plugin outright, so a genuinely new
-# unraisable exception is still visible in the test summary.
+# A cancelled task's coroutine is sometimes collected only after its test has finished, and pytest then reports it
+# against whichever test happens to be running.
 filterwarnings = ["ignore::pytest.PytestUnraisableExceptionWarning"]

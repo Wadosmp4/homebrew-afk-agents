@@ -28,10 +28,7 @@ async def refuse_credential_action(ctx, ws: "websockets.WebSocketClientProtocol"
 
 
 async def handle_get_observe_settings(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
-    """R: "give an ability to choose what clients to use" - reports
-    every entrypoint value this build knows about plus which ones are
-    currently selected, so the phone can render a set of toggles
-    without hardcoding the list on both sides."""
+    """Every client this build knows and the ones selected, so the phone does not keep a list of its own."""
     event = {
         "session_id": "_observe_settings",
         "event_id": 0,
@@ -52,12 +49,8 @@ async def handle_set_observe_entrypoints(
     if entrypoints is None:
         logger.warning("set_observe_entrypoints action missing entrypoints")
         return
-    # A bare string (or any non-list-of-strings payload) must be rejected outright, not passed to frozenset() -
-    # frozenset() happily iterates a str's individual characters
-    # instead of raising, which would silently corrupt the configured
-    # entrypoint set rather than failing loudly. Reject-and-confirm-back
-    # matches this file's own convention elsewhere (e.g.
-    # handle_set_active_account) for an invalid phone-supplied value.
+    # frozenset() would take a bare string apart into its characters without an error, so anything but a list of
+    # strings is refused, and the phone is told the state as it stands.
     if not isinstance(entrypoints, list) or not all(isinstance(e, str) for e in entrypoints):
         logger.warning(
             "rejected set_observe_entrypoints %r: expected a list of strings", entrypoints
@@ -127,19 +120,10 @@ async def handle_get_cli_settings(
 async def handle_set_cli_settings(
     ctx, ws: "websockets.WebSocketClientProtocol", cli_path: Optional[str], cli_env: Optional[dict]
 ) -> None:
-    """`None` for either argument leaves that field as it was already
-    saved, same convention as handle_set_auto_approve_settings - the
-    phone sends only the field(s) it's actually changing.
+    """`None` leaves that field as it was: the phone sends only what it changes.
 
-    Unlike the other settings this daemon accepts over the wire,
-    cli_path/cli_env feed straight into the subprocess spawned for
-    every subsequent session (sdk_adapter.py's ClaudeAgentOptions) -
-    entirely outside the can_use_tool permission gating everything
-    else goes through. A rejected value is dropped silently from this
-    call (logged, not applied) rather than raising - the confirm-back
-    below still reports the last-accepted state either way, so the
-    phone can tell a rejection happened by comparing what it sent
-    against what comes back."""
+    Both feed straight into the process started for every later session, outside the permission prompts that everything
+    else goes through, so a bad value is refused and logged. The answer names what was refused."""
     rejected: list[str] = []
     if cli_path is not None:
         if not cli_path.strip():
@@ -172,17 +156,8 @@ async def handle_set_cli_settings(
 
 
 async def handle_get_account_settings(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
-    """Which identity new SDK-owned sessions launch under. Never reports personal_oauth_token's raw value - only whether it's configured, so the phone can show
-    the "Custom auth token" option as available/unavailable without the
-    secret ever riding this response.
-
-    The same event also carries Codex's own, independent codex_active_account/
-    codex_personal_configured fields alongside Claude's - one wider
-    payload rather than a second event, since both describe the same
-    "what does this companion report as its account settings" moment
-    and the phone already re-fetches/re-renders this whole event on any
-    one change (the Codex fields read ctx.config.codex_* only, never
-    active_account/personal_oauth_token)."""
+    """Which login new sessions use. Never a token itself, only whether one is configured, so the phone can offer that
+    choice. Claude's and Codex's fields ride in one event because the phone shows them together."""
     event = {
         "session_id": "_account_settings",
         "event_id": 0,
@@ -223,14 +198,8 @@ async def handle_set_active_account(
 
 
 async def handle_clear_personal_account_token(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
-    """Design fix (user report): the mobile UI's own "Remove token"
-    affordance. Also resets active_account back to 'vscode' when the
-    token being cleared is the one currently in use - mirroring
-    handle_set_active_account's own "personal requires a token"
-    backstop, since leaving active_account='personal' with no token on
-    file would just make the *next* new session silently fall back to
-    whatever the CLI's own ambient auth resolves to, with no signal
-    anywhere that this Mac's chosen identity quietly stopped applying."""
+    """The phone's "Remove token". Also puts active_account back to "vscode" when it was the one in use: left at
+    "personal" with no token, new sessions would use another login than the one shown, and nothing would say so."""
     ctx.config.personal_oauth_token = None
     if ctx.config.active_account == "personal":
         ctx.config.active_account = "vscode"
@@ -241,12 +210,7 @@ async def handle_clear_personal_account_token(ctx, ws: "websockets.WebSocketClie
 async def handle_set_active_codex_account(
     ctx, ws: "websockets.WebSocketClientProtocol", codex_active_account: Optional[str]
 ) -> None:
-    """Mirrors handle_set_active_account exactly, one level over - rejects an
-    unknown value, and rejects switching to "personal" before a
-    codex_personal_api_key exists, same reject-outright-but-still-
-    confirm-back convention. Only ever reads/writes
-    ctx.config.codex_active_account - never Claude's own
-    active_account."""
+    """handle_set_active_account for Codex. Touches only Codex's own field."""
     if codex_active_account is None:
         logger.warning("set_active_codex_account action missing codex_active_account")
         await handle_get_account_settings(ctx, ws)
@@ -271,9 +235,7 @@ async def handle_set_active_codex_account(
 
 
 async def handle_clear_personal_codex_account_token(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
-    """Codex's own twin of handle_clear_personal_account_token - only
-    ever touches codex_personal_api_key/codex_active_account, never
-    Claude's own fields."""
+    """handle_clear_personal_account_token for Codex. Touches only Codex's own fields."""
     ctx.config.codex_personal_api_key = None
     if ctx.config.codex_active_account == "personal":
         ctx.config.codex_active_account = "vscode"

@@ -22,7 +22,7 @@ STARTED_REQUESTS_KEPT = 512
 
 
 async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
-    # "claude_code" is the default so a caller that sends no `agent` behaves as it always did.
+    # A caller that names no agent means Claude.
     agent = action.get("agent") or "claude_code"
     request_id = action.get("client_request_id")
     if isinstance(request_id, str) and request_id:
@@ -51,8 +51,8 @@ async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action
             model=action.get("model"),
             permission_mode=action.get("permission_mode"),
             sandbox=action.get("sandbox"),
-            # Echoed back on session_started so the requesting phone recognises its own new session without
-            # comparing cwd strings (realpath resolves through symlinks, which broke that matching).
+            # Echoed back on session_started, so the phone that asked knows its own new session. The folder would not
+            # do: its path comes back with symlinks resolved.
             client_request_id=action.get("client_request_id"),
         )
     except Exception as exc:
@@ -163,11 +163,8 @@ async def on_stop_task(ctx, adapter: Any, session_id: str, action: dict[str, Any
 
 
 async def handle_session_digest(ctx, adapter, session_id: str) -> None:
-    """On-demand "Catch me up": the same off-loop I/O + emit_custom shape as the git actions. No cwd means no
-    transcript to read; a missing transcript or a
-    fail-closed digest.generate_digest (no ANTHROPIC_API_KEY, timeout,
-    any other failure) both report available=False - never an
-    exception out of the dispatch."""
+    """On-demand "Catch me up". A session with no folder or transcript, or a digest that could not be made, is answered
+    with available=False, never an exception."""
     cwd = adapter.get_cwd(session_id)
     if cwd is None:
         adapter.emit_custom(session_id, "session_digest", available=False, text=None)
@@ -238,12 +235,8 @@ async def handle_compose_digest(
     ctx, ws: "websockets.WebSocketClientProtocol", session_summaries: Optional[list]
 ) -> None:
     """The written version of the catch-up list, made only when the user asks for it: the phone sends each listed
-    session's notes, from every paired computer, for one model call. Not
-    scoped to a single session_id, so this responds the same way
-    handle_get_account_settings does - a raw event on a sentinel
-    session_id, matching the existing "_account_settings"/
-    "_observe_settings" convention - rather than through an adapter's
-    emit_custom, which requires an already-connected real session."""
+    session's notes, from every paired computer, for one model call. It is about no single session, so the answer goes
+    out on a sentinel session id."""
     summaries = session_summaries or []
     api_client = digest.get_api_client() if ctx.config.digest_use_api else None
     text = await digest.compose_cross_session_digest(summaries, api_client=api_client, env=ctx._effective_cli_env())

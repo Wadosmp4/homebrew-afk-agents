@@ -18,13 +18,8 @@ logger = logging.getLogger(__name__)
 
 
 async def handle_list_projects(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
-    """Sessions-screen picker (no session_id, unlike git_status/
-    git_diff): sent as a synthetic event on a fixed sentinel
-    session_id rather than through an adapter's `emit_custom`, since
-    that requires an already-connected session and this isn't scoped
-    to one. `event_id` is always 0 - the relay's replay cache keys on
-    (session_id, event_id) and just overwrites, which is exactly what
-    we want for a point-in-time snapshot with no history to replay."""
+    """The project picker's list. It is about no session, so it goes out on a sentinel session id rather than through an
+    adapter, which would need a connected one."""
     result = await asyncio.to_thread(projects.list_projects, None, ctx.recents_path)
     event = {
         "session_id": "_projects",
@@ -38,14 +33,8 @@ async def handle_list_projects(ctx, ws: "websockets.WebSocketClientProtocol") ->
 
 
 async def handle_list_active_sessions(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
-    """SessionListScreen.tsx has no other way to learn what's already
-    running - it normally only ever finds out about a session by
-    witnessing its session_started event live, which a fresh screen
-    instance (e.g. navigated back to after unmounting - React
-    Navigation only keeps a *covered* screen alive, not one you've
-    actually navigated back past) never gets to see. This snapshot
-    fills that gap on mount, the same way handle_list_projects fills
-    it for the project picker."""
+    """What is running now. A phone learns of a session from its session_started, which a screen that has only just
+    opened never saw."""
     sessions = await ctx._gather_active_sessions()
     event = {
         "session_id": "_active_sessions",
@@ -61,13 +50,8 @@ async def handle_list_active_sessions(ctx, ws: "websockets.WebSocketClientProtoc
 async def handle_list_project_sessions(
     ctx, ws: "websockets.WebSocketClientProtocol", cwd: Optional[str]
 ) -> None:
-    """Past-session browsing (R: "see previous history of the
-    project"), read-only - see companion/history.py. Sentinel
-    session_id embeds the requested cwd so a phone browsing two
-    different projects' histories in quick succession gets two
-    distinguishable cached responses rather than one clobbering the
-    other (unlike handle_list_projects, which has only ever needed
-    one global snapshot).
+    """Past sessions of one project, read-only (companion/history.py). The folder is part of the sentinel session id, so
+    the answers about two projects cannot be taken for one another.
 
     On the free plan, sessions last active before its history window are left out (hidden, not deleted: they list
     again on Pro). `withheld` says whether any were, so the phone can say older history is hidden only when it is;
