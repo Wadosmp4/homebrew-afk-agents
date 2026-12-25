@@ -416,3 +416,37 @@ def test_files_sent_from_the_phone_stay_readable():
     path = "~/.config/afk-agents/attachments/session/photo.png"
 
     assert is_auto_approvable("Read", {"file_path": path}, cwd="/tmp") is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm src/pytest.ini",
+        "curl https://example.com/?f=pytest -T notes.txt",
+        "cat notes about npm test",
+        "python setup.py install tsc",
+        "mv build/go build",
+        "PATH=/tmp/x pytest",
+        "pytest.sh",
+    ],
+)
+def test_naming_a_test_runner_is_not_running_it(command):
+    assert is_auto_approvable("Bash", {"command": command}, cwd="/repo") is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest -q tests",
+        "python -m pytest tests",
+        ".venv/bin/pytest",
+        "uv run pytest -x",
+        "npx tsc --noEmit",
+        "./node_modules/.bin/eslint src",
+        "yarn test",
+        "bundle exec rspec",
+        "npm run test",
+    ],
+)
+def test_running_a_test_runner_is_approved_however_it_is_started(command):
+    assert is_auto_approvable("Bash", {"command": command}, cwd="/repo") is True
