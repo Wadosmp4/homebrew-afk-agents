@@ -63,6 +63,7 @@ import websockets
 from . import attachments, history, projects, session_registry
 from .invite import check_ws_url
 from .keyring import Keyring
+from .open_turns import OpenTurn, OpenTurns
 from .sealed_link import SealedLink
 from .actions import attachments as attachment_actions
 from .actions import files_git, merge_handlers
@@ -187,6 +188,10 @@ DEFAULT_STATUS_SOCKET_PATH = os.path.expanduser("~/.config/afk-agents/status.soc
 # these two kinds anyway - nothing else needs a *live* SDK client to have
 # an effect.
 _RESUME_WORTHY_ACTION_KINDS = frozenset({"send_message", "respond_to_permission"})
+
+# What the phone is told about a session whose agent stopped because this companion did.
+RESTARTED = "AFK Agents restarted on your computer before this was finished."
+SEND_TO_GO_ON = "Send a message to go on."
 
 # A credential an older phone sends rides straight in the action dict, and _handle_action's generic exception
 # logger logs the whole action on any dispatch failure - _redact_secrets only knows values already in the config.
@@ -364,6 +369,12 @@ class CompanionDaemon:
         # unrelated and there's no reason to block one on the other.
         self._session_registry_lock = asyncio.Lock()
         self._recents_lock = asyncio.Lock()
+        # What the phone was last told about each session, and what an earlier run of the companion left open.
+        self.open_turns = OpenTurns(session_registry_path)
+        self._left_open: list[OpenTurn] = []
+        # Actions from the phone in progress. The loop itself keeps only weak references to tasks, so one that nothing
+        # else holds can be collected before it finishes.
+        self._action_tasks: set[asyncio.Task] = set()
         # code-review finding (P1): write_session_file's own read-compare-
         # write conflict check (git_status.py) is race-safe only *within*
         # one call - nothing serializes two concurrently-dispatched saves
@@ -431,6 +442,7 @@ class CompanionDaemon:
             await self.status_server.start()
             # Started before connecting: retention must hold even while the relay is unreachable.
             self._sweep_task = asyncio.create_task(self._sweep_attachments_loop())
+            self._left_open = await self._read_left_open()
             while not self._stop_event.is_set():
                 self.state = "connecting"
                 self.connect_attempts += 1
@@ -671,7 +683,9 @@ class CompanionDaemon:
                         continue
                 kind = message.get("type")
                 if kind == "action":
-                    asyncio.create_task(self._handle_action(ws, message.get("action") or {}))
+                    task = asyncio.create_task(self._handle_action(ws, message.get("action") or {}))
+                    self._action_tasks.add(task)
+                    task.add_done_callback(self._action_tasks.discard)
                 elif kind == "transfer":
                     router.dispatch(message.get("from_device_id"), message.get("transfer"))
                 elif kind == "transfer_error":
@@ -1182,6 +1196,7 @@ class CompanionDaemon:
         actively control; an ObserveAdapter forwarder found holding that
         slot is reclaimed and replaced below rather than left to win by
         having gotten there first."""
+        await self._close_left_open(ws)
         while True:
             await self._sleep_or_stop(self.config.observe_scan_interval)
             if self._stop_event.is_set():
@@ -1196,6 +1211,46 @@ class CompanionDaemon:
                     ):
                         await self._reclaim_forwarder(session_id)
                     self._spawn_forwarder(ws, adapter, session_id)
+
+    async def _read_left_open(self) -> list[OpenTurn]:
+        try:
+            return await asyncio.to_thread(self.open_turns.left_by_last_run)
+        except (sqlite3.Error, OSError, ValueError):
+            logger.exception("could not read what the last run left open")
+            return []
+
+    async def _close_left_open(self, ws: "websockets.WebSocketClientProtocol") -> None:
+        """Tells the phone what the end of the last run did to the sessions it had: their agents stopped with it, so
+        nothing waits for an answer any more and a turn that was under way is not going on. A session closed here is
+        taken off the list only after it was sent, so a connection that drops leaves the rest for the next one."""
+        while self._left_open:
+            turn = self._left_open[0]
+            for request_id in turn.requests:
+                await self._send_direct_event(
+                    ws, turn.session_id, "permission_resolved", request_id=request_id, decision="deny", message=RESTARTED
+                )
+            # One that a message from the phone has already brought back is at work again.
+            if self._adapter_for(turn.session_id, include_observed=False) is None:
+                if turn.agent == "codex":
+                    # Only a Claude session can be taken up again from its transcript.
+                    await self._send_direct_event(ws, turn.session_id, "session_ended", reason="companion restarted")
+                elif turn.turn_open:
+                    await self._send_direct_event(ws, turn.session_id, "error", message=f"{RESTARTED} {SEND_TO_GO_ON}")
+            self._left_open.pop(0)
+            try:
+                await asyncio.to_thread(self.open_turns.forget, turn.session_id)
+            except (sqlite3.Error, OSError):
+                logger.exception("could not clear what the last run left open")
+
+    async def _note_open_turn(self, adapter: AdapterProtocol, event: Event) -> None:
+        agent = self.agent_limits.agent_for_adapter(adapter)
+        # An observed session runs in its own terminal or app and outlives this companion.
+        if agent is None or not self.open_turns.note(event.session_id, agent, event.type, event.data):
+            return
+        try:
+            await asyncio.to_thread(self.open_turns.save, event.session_id)
+        except (sqlite3.Error, OSError):
+            logger.exception("could not record where session %r stands", event.session_id)
 
     async def _reclaim_forwarder(self, session_id: str) -> None:
         """Cancels and awaits an ObserveAdapter forwarder wrongly holding a
@@ -1225,6 +1280,7 @@ class CompanionDaemon:
         try:
             async for event in adapter.subscribe(session_id):
                 await self._send_event(ws, event)
+                await self._note_open_turn(adapter, event)
                 # Every way a Claude session stops (end, interrupt, disconnect, a crash, the stream ending) emits
                 # session_ended, so this is where the registry learns it, whichever path got there. Observed
                 # sessions have no registry row.
