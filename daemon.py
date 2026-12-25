@@ -356,6 +356,8 @@ class CompanionDaemon:
         self._forwarding_adapter: dict[str, object] = {}
         # Claude sessions whose first message the registry already holds, so later messages skip the write.
         self._recorded_first_message: set[str] = set()
+        # Claude sessions that ended here for good, for a row that is only saved after its session did.
+        self._ended_sessions: set[str] = set()
         # _receive_loop dispatches every inbound action as its own
         # asyncio.create_task, unordered - so two actions that each read-
         # modify-write the same on-disk file (session_registry.py's
@@ -862,17 +864,32 @@ class CompanionDaemon:
             # resolves the cwd through ~/.claude/projects: a Codex session id can never match there, so its row
             # could never be resumed and would stay 'active' forever.
             if adapter is self.sdk_adapter:
-                async with self._session_registry_lock:
-                    await asyncio.to_thread(
-                        session_registry.upsert_session,
-                        session_id,
-                        cwd=resolved_cwd,
-                        model=model,
-                        permission_mode=permission_mode,
-                        has_messages=False,
-                        path=self.session_registry_path,
-                    )
+                await self._save_new_session(session_id, resolved_cwd, model, permission_mode)
         return session_id
+
+    async def _save_new_session(
+        self, session_id: str, cwd: str, model: Optional[str], permission_mode: Optional[str]
+    ) -> None:
+        """The phone may have known of the session for a while by now, on a computer slow to write. What has happened
+        to it since (a changed model or mode, a first message, its end) found no row to be written to, or made one:
+        it goes into this row instead of being overwritten by it."""
+        path = self.session_registry_path
+        async with self._session_registry_lock:
+            changed = await asyncio.to_thread(session_registry.get_session, session_id, path)
+            if changed is not None:
+                model = changed.model if changed.model is not None else model
+                permission_mode = changed.permission_mode if changed.permission_mode is not None else permission_mode
+            await asyncio.to_thread(
+                session_registry.upsert_session,
+                session_id,
+                cwd=cwd,
+                model=model,
+                permission_mode=permission_mode,
+                has_messages=session_id in self._recorded_first_message,
+                path=path,
+            )
+            if session_id in self._ended_sessions:
+                await asyncio.to_thread(session_registry.mark_session_ended, session_id, path)
 
     # -- session-scoped actions ------------------------------------------------------------------------------
 
@@ -1270,6 +1287,7 @@ class CompanionDaemon:
                     and event.type == "session_ended"
                     and event.data.get("reason") != "crashed"
                 ):
+                    self._ended_sessions.add(session_id)
                     async with self._session_registry_lock:
                         await asyncio.to_thread(
                             session_registry.mark_session_ended, session_id, self.session_registry_path
