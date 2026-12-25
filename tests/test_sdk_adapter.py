@@ -2276,14 +2276,34 @@ async def test_a_message_claude_takes_up_after_the_turn_it_was_sent_in_starts_a_
     client.push(_turn_opens())
     client.push(_result_message({}))
 
-    seen = [await _next_within(events) for _ in range(5)]
+    seen = [await _next_within(events) for _ in range(4)]
     assert [(e.type, e.data.get("phase")) for e in seen] == [
         ("user_message", None),
         ("user_message", None),
-        ("waiting_for_input", None),
         ("task_update", "turn_started"),
         ("waiting_for_input", None),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_message_claude_read_during_the_turn_does_not_hold_the_wait_for_good(adapter, monkeypatch):
+    monkeypatch.setattr("companion.adapters.sdk_adapter.CARRY_ON_SECONDS", 0.1)
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    await adapter.send_message("s1", "one")
+    client.push(_turn_opens())
+    await adapter.send_message("s1", "two")
+    client.push(_result_message({}))
+    assert await _types_until_quiet(events, 3) == ["user_message", "user_message", "waiting_for_input"]
+
+    # And it says nothing about the turns after it, whose wait is announced at once.
+    monkeypatch.setattr("companion.adapters.sdk_adapter.CARRY_ON_SECONDS", 60.0)
+    await adapter.send_message("s1", "three")
+    client.push(_turn_opens())
+    client.push(_result_message({}))
+    assert await _types_until_quiet(events, 2) == ["user_message", "waiting_for_input"]
 
 
 @pytest.mark.asyncio

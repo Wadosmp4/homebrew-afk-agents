@@ -149,7 +149,7 @@ def _parent_field(parent_tool_use_id: Optional[str]) -> dict[str, str]:
 STALE_TASK_SECONDS = 600.0
 
 # When a task it started ends, Claude usually goes on by itself, and the CLI opens that turn about a tenth of a second
-# later. A held-back "waiting for input" waits this long for it: announced in between, it would tell the user, and send
+# later; for a message it left for a turn of its own that takes about half a second. A held-back "waiting for input" waits this long for it: announced in between, it would tell the user, and send
 # a notification, that Claude is waiting for them while it is already at work again.
 CARRY_ON_SECONDS = 1.0
 
@@ -459,6 +459,7 @@ class SDKAdapter:
             content = await asyncio.to_thread(_message_content, text, attachments)
         # A new turn starts: whatever "waiting for input" was being held back for the previous one is moot.
         session.deferred_waiting = None
+        session.message_left = not session.turn_over
         session.turn_over = False
         if attachments:
             session.emit("user_message", text=text, attachments=[attachment_metadata(f) for f in attachments])
@@ -802,8 +803,8 @@ class _Session:
         # reports the dispatching turn as finished (ResultMessage) while such a subagent is still
         # running; "waiting for input" must not be announced until both are done.
         self.active_tasks: set[str] = set()
-        # The subtype of a finished turn whose "waiting_for_input" is being held back because
-        # `active_tasks` was not empty; emitted once the last task ends.
+        # The subtype of a finished turn whose "waiting_for_input" is being held back, until nothing is left running and
+        # Claude has not gone on by itself.
         self.deferred_waiting: Optional[str] = None
         # When the last report about a background task arrived, and the timer that looks at a held-back "waiting for
         # input" again: once the tasks have been silent for too long, or when Claude did not go on after the last.
@@ -811,6 +812,8 @@ class _Session:
         self._held_wait_timer: Optional[asyncio.TimerHandle] = None
         # The last turn is over as far as the phone knows, so it has to be told when Claude starts one by itself.
         self.turn_over = True
+        # A message arrived while a turn ran. Claude may have read it then, or have left it for a turn of its own.
+        self.message_left = False
         # Called once when a turn fails because the CLI under this session is too old, so the adapter can let go
         # of that process (see SDKAdapter._release_old_cli).
         self.on_cli_too_old: Optional[Callable[[], None]] = None
@@ -1076,14 +1079,18 @@ class _Session:
         )
 
     def _announce_turn_finished(self, subtype: str) -> None:
-        """A turn ended cleanly: "waiting for input" now, or - while a subagent it started is still
-        running - as soon as the last one finishes."""
+        """A turn ended cleanly: "waiting for input" now, or later when Claude may yet go on by itself. It does so
+        when a task it started ends, and for a message that it left for a turn of its own."""
         self.turn_over = True
+        message_left, self.message_left = self.message_left, False
         if self.active_tasks:
             self.deferred_waiting = subtype
             self._look_at_held_wait_in(STALE_TASK_SECONDS)
             # Without this the phone cannot tell Claude working on from everyone waiting for the task.
             self.emit("task_update", phase="turn_ended")
+        elif message_left:
+            self.deferred_waiting = subtype
+            self._look_at_held_wait_in(CARRY_ON_SECONDS)
         else:
             self.deferred_waiting = None
             self.emit("waiting_for_input", subtype=subtype)
