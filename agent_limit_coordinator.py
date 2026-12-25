@@ -13,6 +13,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from . import digest, git_status, history
 from .adapters.base import AdapterProtocol
+from .adapters.codex_adapter import HARD_LIMIT
 from .adapters.observe_adapter import ObserveAdapter
 from .config import CompanionConfig
 
@@ -63,6 +64,11 @@ class AgentLimitCoordinator:
         # (agent, rate_limit_type) -> "dismissed"/"accepted" once a phone has answered. No new offer for that key until
         # the window resets or is back to "allowed" (see _clear_agent_limit_offer).
         self._agent_limit_resolutions: dict[tuple[str, str], str] = {}
+        # (agent, rate_limit_type) -> the status of its latest reading.
+        self._latest_status: dict[tuple[str, str], str] = {}
+        # (agent, rate_limit_type) -> the last reset time that had passed when it was read. Later readings can still
+        # carry it, and only the first of them means that the window has started over.
+        self._passed_resets: dict[tuple[str, str], Any] = {}
         # Keys whose handoff is running. A second accept for one of them (a Retry tap) would start a second session.
         self._agent_limit_handoffs_in_progress: set[tuple[str, str]] = set()
 
@@ -127,15 +133,20 @@ class AgentLimitCoordinator:
         status = data.get("status")
         if not rate_limit_type or not status:
             return  # the CLI may leave either out
+        key = (agent, rate_limit_type)
+        self._latest_status[key] = status
         resets_at = data.get("resets_at")
-        if status == "allowed" or self._agent_limit_window_has_reset(resets_at):
+        has_reset = self._agent_limit_window_has_reset(resets_at) and self._passed_resets.get(key) != resets_at
+        if has_reset:
+            self._passed_resets[key] = resets_at
+        if status == "allowed" or has_reset:
             self._clear_agent_limit_offer(agent, rate_limit_type)
             if status == "allowed":
+                self._note_codex_works_again(agent)
                 return
             # The new window can be near its limit already, so this reading is still looked at below.
         if status not in ("allowed_warning", "rejected"):
             return  # an unrecognized/future status value - fail closed, no offer
-        key = (agent, rate_limit_type)
         if key in self._agent_limit_resolutions:
             return  # already dismissed/accepted for this window - suppressed until it resets
         current = self._agent_limit_offers.get(key)
@@ -144,6 +155,16 @@ class AgentLimitCoordinator:
             return
         self._agent_limit_offers[key] = status
         self._emit_agent_limit_offer(agent, rate_limit_type, status, data.get("utilization"), resets_at)
+
+    def _note_codex_works_again(self, agent: str) -> None:
+        """A refusal names no window (HARD_LIMIT), so no reading of its own ever says that it is over. It is when Codex
+        reports usage as allowed and no window as used up. Kept beyond that, it would hold back the offer for the next
+        refusal, days later."""
+        if agent != "codex":
+            return
+        windows = [status for (name, window), status in self._latest_status.items() if name == agent and window != HARD_LIMIT]
+        if "rejected" not in windows:
+            self._clear_agent_limit_offer(agent, HARD_LIMIT)
 
     async def resolve_agent_limit_offer(
         self, adapter, session_id: str, rate_limit_type: Optional[str], decision: Optional[str]
@@ -183,6 +204,8 @@ class AgentLimitCoordinator:
         """The diffs of all changed files, or only their names when together they are over _MAX_HANDOFF_DIFF_CHARS:
         half a diff would leave the other agent guessing."""
         status = await asyncio.to_thread(git_status.get_status, cwd)
+        if not status.is_git_repo:
+            return "Unknown: this folder is not under git."
         changed_paths = [*status.modified, *status.added, *status.deleted]
         if not changed_paths:
             return "No local changes (working tree is clean)."

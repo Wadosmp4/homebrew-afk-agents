@@ -544,3 +544,15 @@ def test_metadata_never_leaves_the_session_folder(store, tmp_path):
     )
     record = store.lookup_incoming(SESSION, "evil")
     assert record is None or record.path.parent == store.incoming_dir(SESSION)
+
+
+def test_the_echo_of_a_message_has_only_what_was_sent(tmp_path):
+    from companion.attachments import IncomingFile, message_echo
+
+    file = IncomingFile("t1", "s1", tmp_path / "shot.jpg", "shot.jpg", "image/jpeg", 4, "embed", "0" * 64)
+
+    assert message_echo("hi", (), None) == {"text": "hi"}
+    assert message_echo("hi", (), "ca-1") == {"text": "hi", "client_action_id": "ca-1"}
+    named = message_echo("look", (file,), "ca-2")
+    assert [a["id"] for a in named["attachments"]] == ["t1"] and named["client_action_id"] == "ca-2"
+    assert "client_action_id" not in message_echo("look", (file,), None)

@@ -23,6 +23,8 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Optional
 
+from . import file_save
+
 # Git's porcelain v1 status codes: X = index (staged), Y = worktree
 # (unstaged). '?' means untracked. See `git help status` --porcelain.
 _ADDED_CODES = {"A", "?"}
@@ -120,6 +122,10 @@ def _parse_porcelain_z(output: str, prefix: str) -> list[tuple[str, str]]:
 
 def _is_tracked(cwd: str, path: str) -> bool:
     return _run_git(cwd, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", path).returncode == 0
+
+
+def _has_commits(cwd: str) -> bool:
+    return _run_git(cwd, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0
 
 
 def _listed_files(cwd: str) -> list[str]:
@@ -332,9 +338,9 @@ def get_diff(cwd: str, path: str) -> GitDiff:
 
     # --literal-pathspecs: the phone names one file, never a glob or a `:(top)` pattern that reaches elsewhere.
     output = _run_git(cwd, "--literal-pathspecs", "diff", *_PLAIN_DIFF, "HEAD", "--", relative).stdout
-    if not output.strip() and not _is_tracked(cwd, relative):
-        # Not tracked, so a brand-new file: diff against nothing so it still gets a real unified diff. A TRACKED
-        # file with an empty diff is simply unchanged and must not be shown as entirely new.
+    if not output.strip() and not (_is_tracked(cwd, relative) and _has_commits(cwd)):
+        # Not tracked, or nothing committed yet, so a brand-new file: diff against nothing so it still gets a real
+        # unified diff. A TRACKED file with an empty diff is simply unchanged and must not be shown as entirely new.
         output = _run_git(cwd, "diff", *_PLAIN_DIFF, "--no-index", "--", "/dev/null", relative).stdout
 
     if _BINARY_FILE.search(output) or "\x00" in output:
@@ -387,7 +393,8 @@ def _validate_session_path(cwd: str, path: str, *, allow_deleted: bool = False) 
         return PathValidation(ok=False, reason="not_in_project")
 
     if _is_git_repo(cwd):
-        if _status_kind_for_path(cwd, relative) == "deleted":
+        # A file taken out of the index alone (`git rm --cached`) is "deleted" to git too, but is still there.
+        if _status_kind_for_path(cwd, relative) == "deleted" and not os.path.isfile(resolved_path):
             if not allow_deleted:
                 return PathValidation(ok=False, reason="deleted")
             # Gone from disk, so there is nothing left to resolve; git reporting it deleted shows it was tracked.
@@ -485,14 +492,17 @@ def _with_line_ends_of(original: str, text: str) -> str:
     for old, new in unchanged:
         if old < len(ends) and new < len(new_ends):
             new_ends[new] = ends[old]
+    for i in range(1, len(new_ends)):
+        if new_ends[i - 1] == "\r" and after[i] == "" and new_ends[i] == "\n":
+            new_ends[i] = "\r"  # side by side the two would read as one line end, and the empty line be gone
     return "".join(line + end for line, end in zip(after, [*new_ends, ""]))
 
 
 def write_session_file(cwd: str, path: str, previous_content: str, new_content: str) -> WriteFileResult:
     """Overwrites the file with `new_content` (the whole file, not a patch), once path containment and project
     membership both hold and the file's current on-disk content still matches `previous_content`: the text the client
-    fetched when editing began, not a hash. The compare and the write are back to back with no other I/O between them,
-    which narrows (it cannot remove) the race with a concurrent writer.
+    fetched when editing began, not a hash. `file_save` compares once more right before it writes, which narrows (it
+    cannot remove) the race with a concurrent writer.
 
     Line ends are the file's own business: the phone sends "\\n" whatever the file has, so they do not count as a
     difference and are put back as they were. Otherwise one edited word would change every line of the file."""
@@ -504,25 +514,37 @@ def write_session_file(cwd: str, path: str, previous_content: str, new_content: 
     if _looks_binary(validation.resolved_path):
         return WriteFileResult(ok=False, reason="binary")
     try:
-        with open(validation.resolved_path, "r", encoding="utf-8", newline="") as f:
-            current_content = f.read()
+        with open(validation.resolved_path, "rb") as f:
+            on_disk = f.read()
+        current_content = on_disk.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return WriteFileResult(ok=False, reason="read_failed")
     if _plain_line_ends(current_content) != _plain_line_ends(previous_content):
         return WriteFileResult(ok=False, reason="conflict")
     try:
-        # Encoded before the file is opened: opening it empties it, and text that cannot be encoded would leave it so.
         data = _with_line_ends_of(current_content, _plain_line_ends(new_content)).encode("utf-8")
     except UnicodeEncodeError:
         return WriteFileResult(ok=False, reason="write_failed")
     if len(data) > MAX_FILE_BYTES:
         return WriteFileResult(ok=False, reason="too_large")
     try:
-        with open(validation.resolved_path, "wb") as f:
-            f.write(data)
+        scratch_folder = _scratch_folder(cwd, validation.resolved_path)
+        file_save.save(validation.resolved_path, on_disk, data, scratch_folder=scratch_folder)
+    except file_save.ChangedMeanwhile:
+        return WriteFileResult(ok=False, reason="conflict")
     except OSError:
         return WriteFileResult(ok=False, reason="write_failed")
     return WriteFileResult(ok=True)
+
+
+def _scratch_folder(cwd: str, path: str) -> str:
+    """Where a file that is about to replace `path` is written. Inside `.git` when that is on the same disk: there
+    neither `git status` nor a program that watches the project sees it come and go."""
+    folder = os.path.dirname(path)
+    git_dir = _git_dir(cwd)
+    if git_dir is not None and os.stat(git_dir).st_dev == os.stat(folder).st_dev:
+        return git_dir
+    return folder
 
 
 @dataclass
@@ -747,14 +769,14 @@ _IN_PROGRESS_MARKERS = (
 )
 
 
-def _operation_in_progress(cwd: str) -> bool:
+def _git_dir(cwd: str) -> Optional[str]:
     result = _run_git(cwd, "rev-parse", "--git-dir")
-    if result.returncode != 0:
-        return False
-    git_dir = result.stdout.strip()
-    if not os.path.isabs(git_dir):
-        git_dir = os.path.join(cwd, git_dir)
-    return any(os.path.exists(os.path.join(git_dir, marker)) for marker in _IN_PROGRESS_MARKERS)
+    return os.path.join(cwd, result.stdout.strip()) if result.returncode == 0 else None
+
+
+def _operation_in_progress(cwd: str) -> bool:
+    git_dir = _git_dir(cwd)
+    return git_dir is not None and any(os.path.exists(os.path.join(git_dir, marker)) for marker in _IN_PROGRESS_MARKERS)
 
 
 def switch_branch(cwd: str, name: str, create: bool = False) -> SwitchResult:

@@ -37,21 +37,58 @@ def release_subscribers(session: Any) -> None:
 async def drain_session_events(session: Any) -> AsyncIterator[Event]:
     """The body of every adapter's `subscribe()`, for any `session` with an `.events` queue.
 
-    "session_ended" and "error" end the subscription, after what is already in the queue behind them: the daemon can
-    add an event in answer to one that came just before (an agent-limit offer after a rejected rate limit), and that
-    one would otherwise never be sent. Only what is there at that moment is taken, so this never waits."""
+    "session_ended" ends it, after what is already in the queue behind that: the daemon can add an event in answer to one
+    that came just before (an agent-limit offer after a rejected rate limit), and that one would otherwise never be
+    sent. Only what is there at that moment is taken, so this never waits. An "error" ends nothing: a turn failed, and
+    the session goes on."""
     while True:
         event = await session.events.get()
         if event is None:
             return  # see `release_subscribers`
+        if event.type == "session_ended":
+            session.end_taken = True
         yield event
-        if event.type in ("session_ended", "error"):
+        if event.type == "session_ended":
             while not session.events.empty():
                 queued = session.events.get_nowait()
                 if queued is None:
                     return
                 yield queued
             return
+
+
+class OwnSessions:
+    """The sessions of an adapter that runs them itself. A session that is ended is off the list at once, so that nothing
+    more is asked of it, but the phone must still hear that it ended, and between two connections (and for a moment after
+    each is made) nobody is subscribed. So it is kept aside until its `session_ended` has been taken."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, Any] = {}
+        self._leaving: dict[str, Any] = {}
+
+    def discover_sessions(self) -> list[str]:
+        return list(self._sessions)
+
+    def leaving_sessions(self) -> list[str]:
+        """Those no longer listed whose end nobody has taken yet."""
+        return [session_id for session_id in self._leaving if session_id not in self._sessions]
+
+    def _let_go(self, session_id: str) -> Optional[Any]:
+        """Takes a session off the list. The caller must see to it that `session_ended` is emitted."""
+        session = self._sessions.pop(session_id, None)
+        if session is not None and not session.end_taken:
+            self._leaving[session_id] = session
+        return session
+
+    async def subscribe(self, session_id: str) -> AsyncIterator[Event]:
+        """This session's events as they occur, until it ends."""
+        session = self._sessions.get(session_id) or self._leaving.get(session_id)
+        if session is None:
+            raise KeyError(f"no such session: {session_id}")
+        async for event in drain_session_events(session):
+            if session.end_taken and self._leaving.get(session_id) is session:
+                del self._leaving[session_id]
+            yield event
 
 
 async def cancel_and_wait(task: Optional[Any]) -> None:
@@ -69,7 +106,10 @@ class AdapterProtocol(Protocol):
     def discover_sessions(self) -> list[str]: ...
 
     # `attachments` holds resolved `companion.attachments.IncomingFile` records, in the order the phone sent them.
-    async def send_message(self, session_id: str, text: str, attachments: Sequence[Any] = ()) -> Any: ...
+    # `client_action_id` is the phone's own name for this message; its echo (`user_message`) carries it.
+    async def send_message(
+        self, session_id: str, text: str, attachments: Sequence[Any] = (), *, client_action_id: Optional[str] = None
+    ) -> Any: ...
 
     async def interrupt(self, session_id: str) -> Any: ...
 

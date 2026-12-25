@@ -119,7 +119,7 @@ def read_session_history(session_id: str, projects_dir: Optional[str] = None) ->
     events: list[dict] = []
     tool_started_at: dict[str, str] = {}
     try:
-        with open(transcript, encoding="utf-8") as f:
+        with open(transcript, encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -149,7 +149,7 @@ def _read_cwd(transcript: Path) -> Optional[str]:
                     entry = json.loads(line)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
-                cwd = entry.get("cwd")
+                cwd = entry.get("cwd") if isinstance(entry, dict) else None
                 if isinstance(cwd, str) and cwd:
                     return cwd
     except OSError:
@@ -160,7 +160,7 @@ def _read_cwd(transcript: Path) -> Optional[str]:
 def _summarize(transcript: Path) -> SessionSummary:
     preview = None
     try:
-        with open(transcript, encoding="utf-8") as f:
+        with open(transcript, encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
                     entry = json.loads(line)
@@ -218,7 +218,7 @@ def _read_last_timestamp(transcript: Path) -> Optional[float]:
             entry = json.loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError):
             continue
-        timestamp = entry.get("timestamp")
+        timestamp = entry.get("timestamp") if isinstance(entry, dict) else None
         if not isinstance(timestamp, str):
             continue
         try:

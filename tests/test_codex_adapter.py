@@ -39,6 +39,7 @@ from openai_codex.models import (
     ItemStartedNotification,
     Notification,
     TurnCompletedNotification,
+    TurnStartedNotification,
 )
 
 from openai_codex import Sandbox
@@ -65,6 +66,7 @@ class FakeTurnHandle:
 
     def __init__(self):
         self._notifications: asyncio.Queue = asyncio.Queue()
+        self.begun = False
         self.interrupted = False
         self.steered: list = []
         self.raise_on_steer: Exception | None = None
@@ -81,6 +83,11 @@ class FakeTurnHandle:
         self._notifications.put_nowait(_STOP)
 
     async def stream(self):
+        # As the engine does: it answers `thread.turn` first and begins the turn a few milliseconds later.
+        await asyncio.sleep(0)
+        self.begun = True
+        turn = Turn(id="turn-1", items=[], status=TurnStatus.in_progress)
+        yield Notification(method="turn/started", payload=TurnStartedNotification(threadId="t1", turn=turn))
         while True:
             notification = await self._notifications.get()
             if notification is _STOP:
@@ -88,6 +95,8 @@ class FakeTurnHandle:
             yield notification
 
     async def interrupt(self) -> None:
+        if not self.begun:
+            raise RuntimeError("no active turn to interrupt")
         self.interrupted = True
         self.stop()
 
@@ -500,9 +509,27 @@ async def test_interrupt_stops_the_underlying_turn(adapter):
     await events.__anext__()  # user_message
 
     turn_handle = adapter._test_clients["latest"].threads[0].turns[0]
+    await _begun(turn_handle)
     await adapter.interrupt("s1")
 
     assert turn_handle.interrupted is True
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_right_after_sending_still_stops_the_turn(adapter):
+    """The engine refuses to interrupt a turn it has not begun. The Cancel must wait for that, and never cost the turn
+    its reader: the session would read as working for ever."""
+    await adapter.connect("s1", cwd="/repo")
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+    await adapter.send_message("s1", "hello")
+    await events.__anext__()  # user_message
+
+    turn = adapter._test_clients["latest"].threads[0].turns[0]
+    assert not turn.begun
+    await adapter.interrupt("s1")
+
+    await _until(lambda: turn.interrupted)
 
 
 @pytest.mark.asyncio
@@ -686,6 +713,19 @@ def _gave_up(message: str, *, will_retry: bool) -> ErrorNotification:
     return ErrorNotification(error=TurnError(message=message), threadId="t1", turnId="turn-1", willRetry=will_retry)
 
 
+async def _until(happened) -> None:
+    for _ in range(200):
+        if happened():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("it did not happen in time")
+
+
+async def _begun(turn: FakeTurnHandle) -> None:
+    await _until(lambda: turn.begun)
+    await asyncio.sleep(0)  # and the adapter has read that it has
+
+
 async def _next(events):
     event = await asyncio.wait_for(events.__anext__(), timeout=1)
     return event.type, event.data
@@ -795,7 +835,33 @@ async def test_a_command_still_running_when_its_turn_ends_is_closed(adapter, sta
 
     kind, data = await _next(events)
     assert (kind, data["tool_use_id"], data["is_error"]) == ("tool_result", "command-1", True)
-    assert (await _next(events))[0] == "waiting_for_input"
+    assert (await _next(events))[0] == ("waiting_for_input" if status is TurnStatus.interrupted else "error")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_ends_with_its_error_and_nothing_after_it(adapter):
+    """Codex reports the error and then the end of the turn. "Waiting for input" for the second would show the session
+    as idle and notify the user twice."""
+    _events, _thread, turn = await _working_session(adapter)
+    session = adapter._sessions["s1"]
+
+    turn.push(_gave_up("Too much demand", will_retry=False))
+    turn.push(_turn_over(TurnStatus.failed))
+    turn.stop()
+    await asyncio.wait_for(asyncio.shield(session.stream_task), timeout=1)
+
+    sent = [session.events.get_nowait() for _ in range(session.events.qsize())]
+    assert [(e.type, e.data) for e in sent] == [("error", {"message": "Too much demand"})]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_without_an_error_of_its_own_still_says_why(adapter):
+    events, _thread, turn = await _working_session(adapter)
+    failed = Turn(id="turn-1", items=[], status=TurnStatus.failed, error=TurnError(message="bad request"))
+
+    turn.push(TurnCompletedNotification(threadId="t1", turn=failed))
+
+    assert await _next(events) == ("error", {"message": "bad request"})
 
 
 @pytest.mark.asyncio
@@ -1042,7 +1108,71 @@ async def test_a_cancel_arriving_while_a_turn_is_still_starting_is_not_missed(ad
     await asyncio.wait_for(send_task, timeout=1)
 
     turn_handle = thread.turns[0]
+    turn_handle.push(_turn_over(TurnStatus.interrupted))
+    session = adapter._sessions["s1"]
+    await asyncio.wait_for(asyncio.shield(session.stream_task), timeout=1)
     assert turn_handle.interrupted is True
+    kinds = [session.events.get_nowait().type for _ in range(session.events.qsize())]
+    assert kinds == ["session_started", "user_message", "waiting_for_input"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_for_a_turn_that_never_started_does_not_stop_the_next_one(adapter):
+    await adapter.connect("s1", cwd="/repo")
+    thread = adapter._test_clients["latest"].threads[0]
+    release = asyncio.Event()
+    real_turn = thread.turn
+
+    async def failing_turn(*args, **kwargs):
+        await release.wait()
+        raise RuntimeError("no network")
+
+    thread.turn = failing_turn
+    sending = asyncio.create_task(adapter.send_message("s1", "first"))
+    await asyncio.sleep(0.01)
+    await adapter.interrupt("s1")
+    release.set()
+    await asyncio.wait_for(sending, timeout=1)
+
+    thread.turn = real_turn
+    await adapter.send_message("s1", "second")
+    await _begun(thread.turns[0])
+    await asyncio.sleep(0.01)
+    assert thread.turns[0].interrupted is False
+
+
+@pytest.mark.asyncio
+async def test_ending_a_session_whose_turn_is_over_interrupts_nothing(adapter):
+    _events, _thread, turn = await _working_session(adapter)
+    turn.push(_turn_over(TurnStatus.completed))
+    turn.stop()
+    await asyncio.wait_for(asyncio.shield(adapter._sessions["s1"].stream_task), timeout=1)
+
+    await adapter.disconnect("s1")
+
+    assert turn.interrupted is False
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_starts_after_its_session_ended_gets_no_reader(adapter):
+    await adapter.connect("s1", cwd="/repo")
+    thread = adapter._test_clients["latest"].threads[0]
+    release = asyncio.Event()
+    real_turn = thread.turn
+
+    async def slow_turn(*args, **kwargs):
+        await release.wait()
+        return await real_turn(*args, **kwargs)
+
+    thread.turn = slow_turn
+    session = adapter._sessions["s1"]
+    sending = asyncio.create_task(adapter.send_message("s1", "hello"))
+    await asyncio.sleep(0.01)
+    await adapter.disconnect("s1")
+    release.set()
+    await asyncio.wait_for(sending, timeout=1)
+
+    assert session.stream_task is None
 
 
 @pytest.mark.asyncio
@@ -1098,6 +1228,7 @@ async def test_disconnect_all_cleans_up_multiple_sessions_including_one_with_an_
     # s2 has an in-flight turn (and therefore a live stream_task) at the
     # moment of shutdown.
     await a.send_message("s2", "hello")
+    await _begun(created_clients[1].threads[0].turns[0])
 
     assert set(a.discover_sessions()) == {"s1", "s2", "s3"}
 
@@ -1206,6 +1337,20 @@ async def test_used_percent_below_the_approaching_threshold_reports_allowed(adap
 
 
 @pytest.mark.asyncio
+async def test_a_usage_reading_is_sent_only_when_it_changes(adapter):
+    """Codex sends one with every answer, and what the relay keeps of a session is limited."""
+    await adapter.connect("s1", cwd="/repo")
+    session, stream = adapter._sessions["s1"], adapter._test_clients["latest"]._client
+    session.events.get_nowait()  # session_started
+    for used, resets_at in ((40, 1700000040), (40, 1700000040), (40, 1700000041), (41, 1700000041), (41, 1700018000)):
+        stream.push(_rate_limits_notification(primary_used_percent=used, resets_at=resets_at))
+    await asyncio.sleep(0.01)
+
+    sent = [session.events.get_nowait().data for _ in range(session.events.qsize())]
+    assert [(d["utilization"], d["resets_at"]) for d in sent] == [(0.4, 1700000040), (0.41, 1700000041), (0.41, 1700018000)]
+
+
+@pytest.mark.asyncio
 async def test_a_usage_limit_exceeded_error_notification_emits_both_rate_limit_and_error(adapter):
     """R1's hard usage/budget-rejection case: alongside the existing generic
     "error" event (not instead of it, per KTD1), a "rate_limit" event with
@@ -1306,45 +1451,62 @@ async def test_a_context_window_exceeded_error_notification_emits_no_rate_limit_
 
 
 @pytest.mark.asyncio
-async def test_subscribe_drains_any_already_queued_event_behind_a_terminating_error(adapter):
-    """Code-review fix (P2, follow-on): "error" (like "session_ended")
-    previously ended the subscription generator immediately, silently
-    orphaning anything already sitting in the queue behind it. This is not
-    theoretical - it's exactly what happened once the rate_limit_type=None
-    fix above made a Codex hard-rejection's ErrorNotification actually
-    raise an agent_limit_offer: that offer is emitted by the daemon
-    synchronously reacting to "rate_limit", which this same
-    ErrorNotification handling emits immediately before "error" - so the
-    offer event was already queued behind "error" by the time subscribe()
-    got to it, and was silently dropped. This isolates subscribe()'s own
-    drain fix directly, without the full ErrorNotification/daemon-reaction
-    path test_daemon.py's end-to-end test exercises."""
+async def test_a_subscription_outlives_an_error_and_ends_after_what_is_behind_the_end(adapter):
+    """An error is a failed turn, and the session goes on. The end of the session is the end of the subscription, but the
+    daemon may have added an event in answer to one just before it."""
     await adapter.connect("s1", cwd="/repo")
-    events = adapter.subscribe("s1")
-    await events.__anext__()  # session_started
-
     session = adapter._sessions["s1"]
     session.emit("error", message="boom")
-    # Simulates the daemon's own synchronous reaction to a preceding event -
-    # already queued by the time subscribe()'s post-"error" check runs.
-    session.emit(
-        "agent_limit_offer",
-        agent="codex",
-        offered_agent="claude_code",
-        rate_limit_type="usage_limit",
-        status="rejected",
-        utilization=None,
-        resets_at=None,
-    )
+    session.emit("waiting_for_input", subtype="test")
+    session.emit("session_ended", reason="completed")
+    session.emit("agent_limit_offer", rate_limit_type="usage_limit")
 
-    error_event = await asyncio.wait_for(events.__anext__(), timeout=1)
-    assert error_event.type == "error"
+    seen = await asyncio.wait_for(_types_until_the_end(adapter.subscribe("s1")), timeout=1)
 
-    offer_event = await asyncio.wait_for(events.__anext__(), timeout=1)
-    assert offer_event.type == "agent_limit_offer"
+    assert seen[-4:] == ["error", "waiting_for_input", "session_ended", "agent_limit_offer"]
 
-    with pytest.raises(StopAsyncIteration):
-        await asyncio.wait_for(events.__anext__(), timeout=1)
+
+async def _types_until_the_end(events) -> list[str]:
+    return [event.type async for event in events]
+
+
+@pytest.mark.asyncio
+async def test_the_echo_of_a_message_carries_the_phones_name_for_it(adapter):
+    await adapter.connect("s1", cwd="/repo")
+    await adapter.send_message("s1", "continue", client_action_id="ca-1")
+    await adapter.send_message("s1", "continue")
+
+    session = adapter._sessions["s1"]
+    sent = [session.events.get_nowait() for _ in range(session.events.qsize())]
+    assert [e.data for e in sent if e.type == "user_message"] == [
+        {"text": "continue", "client_action_id": "ca-1"},
+        {"text": "continue"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_end_of_a_session_waits_for_whoever_subscribes_next(adapter):
+    """Between two connections nobody is subscribed. The session is off the list at once, its last events are kept."""
+    await adapter.connect("s1", cwd="/repo")
+    await adapter.disconnect("s1")
+
+    assert adapter.discover_sessions() == []
+    assert adapter.leaving_sessions() == ["s1"]
+    assert (await _types_until_the_end(adapter.subscribe("s1")))[-1] == "session_ended"
+    assert adapter.leaving_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_end_was_already_sent_leaves_nothing_behind(adapter):
+    await adapter.connect("s1", cwd="/repo")
+    subscription = asyncio.create_task(_types_until_the_end(adapter.subscribe("s1")))
+    await asyncio.sleep(0)
+    adapter._sessions["s1"].end("completed")
+    assert (await asyncio.wait_for(subscription, timeout=1))[-1] == "session_ended"
+
+    await adapter.disconnect("s1")
+
+    assert adapter.leaving_sessions() == []
 
 
 @pytest.mark.asyncio

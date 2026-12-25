@@ -25,6 +25,9 @@ EVENT_TYPES = frozenset(
         "tool_call",
         "tool_result",
         "permission_request",
+        # What the user said: {text}, with `attachments` when files came along. For a message from a phone that named
+        # it, `client_action_id` is that name: the text alone does not tell two messages that both say "continue"
+        # apart. Only the live event has it. A transcript does not, so history does not either.
         "user_message",
         "session_started",
         "session_ended",

@@ -31,6 +31,7 @@ from uuid import uuid4
 
 from .. import auto_approve as approval_policy
 from .. import permission_rules, private_files
+from ..digest import is_machine_text
 from ..history import parse_time
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
@@ -66,6 +67,31 @@ DEFAULT_STALE_AFTER_SECONDS = 6 * 3600  # only watch transcripts touched recentl
 # its lines names a chosen one. None chosen means no filter.
 KNOWN_ENTRYPOINTS = ("claude-desktop", "claude-vscode", "sdk-py", "sdk-ts")
 _ENTRYPOINT_SCAN_BYTES = 65536
+
+
+# How the `openai-codex` package, through which this companion runs its Codex sessions, names itself in their
+# transcripts.
+_OWN_CODEX_ORIGINATOR = "codex_python_sdk"
+_CODEX_FIRST_LINE_BYTES = 1024 * 1024
+# A reason to pass over a transcript for now, not for good.
+_NOT_YET_KNOWN = "not yet known"
+
+
+def _is_own_codex_session(path: Path) -> Optional[bool]:
+    """Whether a Codex transcript was written by a session this companion runs, which codex_adapter.py already sends and
+    which has another id there. Its first line says so; None while that line is not complete."""
+    with open(path, "rb") as f:
+        line = f.readline(_CODEX_FIRST_LINE_BYTES)
+    if not line.endswith(b"\n") and len(line) < _CODEX_FIRST_LINE_BYTES:
+        return None
+    try:
+        return json.loads(line)["payload"]["originator"] == _OWN_CODEX_ORIGINATOR
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+# What Claude Code writes as a message of the user when they stop a turn in the terminal.
+_INTERRUPTED = "[Request interrupted by user"
 
 
 def _entrypoint_verdict(path: Path, required_entrypoints: frozenset[str]) -> str:
@@ -215,7 +241,9 @@ class ObserveAdapter:
         session.emit("session_auto_approve", auto_approve=session.auto_approve)
         return True
 
-    async def send_message(self, session_id: str, text: str, attachments: Sequence[Any] = ()) -> UnsupportedOperation:
+    async def send_message(
+        self, session_id: str, text: str, attachments: Sequence[Any] = (), *, client_action_id: Optional[str] = None
+    ) -> UnsupportedOperation:
         return UnsupportedOperation(operation="send_message", reason="not supported for observed sessions")
 
     async def interrupt(self, session_id: str) -> UnsupportedOperation:
@@ -346,7 +374,7 @@ class ObserveAdapter:
                     )
                     # A transcript that is skipped stays skipped (known) so a huge or stale projects_dir is not
                     # re-read on every poll; a young one that has not yet named its client is the exception.
-                    if skip_reason != "entrypoint-unknown":
+                    if skip_reason != _NOT_YET_KNOWN:
                         self._known_transcripts.add(path)
                     if skip_reason is not None:
                         continue
@@ -421,9 +449,16 @@ class ObserveAdapter:
         if agent == "claude" and self._required_entrypoints:
             verdict = _entrypoint_verdict(path, self._required_entrypoints)
             if verdict == "unknown":
-                return "entrypoint-unknown"  # looked at again on the next poll
+                return _NOT_YET_KNOWN
             if verdict == "mismatch":
                 return "entrypoint-mismatch"  # not written by a client the user chose to see
+        if agent == "codex":
+            try:
+                own = _is_own_codex_session(path)
+            except OSError:
+                return "unreadable"
+            if own is not False:
+                return "own" if own else _NOT_YET_KNOWN
         return None
 
     def _start_watching_transcript(
@@ -446,6 +481,11 @@ class ObserveAdapter:
         try:
             while True:
                 with open(path, "rb") as f:  # noqa: ASYNC230 - a local file, and only its newest part is read
+                    size = os.fstat(f.fileno()).st_size
+                    if size < offset:
+                        # Someone wrote it anew. What it holds now was there before; what comes next is news.
+                        offset = size
+                        pending.clear()
                     f.seek(offset)
                     chunk = f.read(TAIL_READ_BYTES)
                 offset += len(chunk)
@@ -505,27 +545,27 @@ class ObserveAdapter:
         if entry_type == "assistant":
             for block in content if isinstance(content, list) else []:
                 if block.get("type") == "text":
-                    session.turn_open = True
-                    session.announced_from_transcript = False
+                    session.open_turn()
                     session.emit("assistant_message", text=block["text"])
                 elif block.get("type") == "tool_use":
-                    session.turn_open = True
-                    session.announced_from_transcript = False
+                    session.open_turn()
                     if entry_timestamp:
                         session.tool_started_at[block["id"]] = entry_timestamp
                     session.emit("tool_call", tool_use_id=block["id"], tool=block["name"], input=shorten_tool_input(block.get("input")))
             # The transcript says when a turn is over: its last assistant entry carries stop_reason "end_turn".
             # Without this, a session watched without the Stop hook never reports the end of a turn, and the phone
-            # reads it as working for ever.
+            # reads it as working for ever. "max_tokens" is no end: Claude Code has Claude go on by itself.
             if entry.get("message", {}).get("stop_reason") == "end_turn" and session.turn_open:
-                session.turn_open = False
-                session.announced_from_transcript = True
+                session.close_turn()
                 session.emit("waiting_for_input", source="transcript")
+            elif entry.get("isApiErrorMessage") is True:
+                # The API refused, and Claude Code has given up on the turn.
+                self._turn_ended_otherwise(session)
+        elif entry_type == "user" and entry.get("isMeta") is True:
+            return  # Claude Code's own words to Claude
         elif entry_type == "user":
             if isinstance(content, str):
-                session.turn_open = True
-                session.announced_from_transcript = False
-                session.emit("user_message", text=content)
+                self._user_text(session, content)
             elif isinstance(content, list):
                 for block in content:
                     if block.get("type") == "tool_result":
@@ -539,14 +579,32 @@ class ObserveAdapter:
                             duration_ms=duration_ms,
                         )
                     elif block.get("type") == "text":
-                        session.turn_open = True
-                        session.announced_from_transcript = False
-                        session.emit("user_message", text=block["text"])
+                        self._user_text(session, block["text"])
+
+    def _user_text(self, session: "_ObserveSession", text: str) -> None:
+        if text.startswith(_INTERRUPTED):
+            self._turn_ended_otherwise(session)
+        elif not is_machine_text(text):
+            session.open_turn()
+            session.emit("user_message", text=text)
+
+    @staticmethod
+    def _turn_ended_otherwise(session: "_ObserveSession", error: Optional[str] = None) -> None:
+        """A turn was stopped at the computer or failed. Told only to someone who has opened the session: they saw the
+        turn begin. For everybody else it would be a notification about something that happened in front of its user."""
+        if not session.turn_open:
+            return
+        session.close_turn()
+        if not session.opened:
+            return
+        if error is not None:
+            session.emit("error", message=error)
+        else:
+            session.emit("waiting_for_input", source="transcript")
 
     def _normalize_codex_line(self, session: "_ObserveSession", entry: dict) -> None:
-        """A line of a Codex transcript as events. The messages were checked against a file written by Codex
-        0.147, the tool calls were not; a line that does not fit is skipped. Only messages and tool calls are read: a watched Codex session never
-        reports the end of a turn."""
+        """A line of a Codex transcript as events. The messages and the ends of turns were checked against files written
+        by Codex 0.147, the tool calls were not; a line that does not fit is skipped."""
         entry_type = entry.get("type")
 
         if entry_type == "session_meta":
@@ -556,10 +614,13 @@ class ObserveAdapter:
                 session.note_cwd_known()
             return
 
-        if entry_type != "response_item":
-            return
         payload = entry.get("payload") or {}
         item_type = payload.get("type")
+        if entry_type == "event_msg":
+            self._normalize_codex_event(session, item_type, payload)
+            return
+        if entry_type != "response_item":
+            return
         timestamp = entry.get("timestamp")
 
         if item_type == "message":
@@ -574,11 +635,13 @@ class ObserveAdapter:
             )
             if not text:
                 return
-            if role == "user":
-                session.emit("user_message", text=text)
-            elif role == "assistant":
+            # What the user typed is taken from `event_msg`. A message with their role here can also be Codex's own: the
+            # project's AGENTS.md, the environment, a note that the last turn was stopped.
+            if role == "assistant":
+                session.open_turn()
                 session.emit("assistant_message", text=text)
         elif item_type == "function_call":
+            session.open_turn()
             call_id = payload.get("call_id")
             if timestamp and call_id:
                 session.tool_started_at[call_id] = timestamp
@@ -599,6 +662,19 @@ class ObserveAdapter:
                 is_error=False,
                 duration_ms=duration_ms,
             )
+
+    def _normalize_codex_event(self, session: "_ObserveSession", kind: Optional[str], payload: dict) -> None:
+        if kind == "task_started":
+            session.open_turn()
+        elif kind == "user_message" and isinstance(payload.get("message"), str) and payload["message"]:
+            session.open_turn()
+            session.emit("user_message", text=payload["message"])
+        elif kind == "turn_aborted":
+            self._turn_ended_otherwise(session)
+        elif kind == "task_complete":
+            error = payload.get("error")
+            message = error.get("message") if isinstance(error, dict) else None
+            self._turn_ended_otherwise(session, message if isinstance(message, str) else None)
 
     @staticmethod
     def _duration_since(session: "_ObserveSession", tool_use_id: Optional[str], result_timestamp: Optional[str]) -> Optional[float]:
@@ -773,6 +849,7 @@ class _ObserveSession:
         self._cwd_announced = False
         self._started = False
         self._ended = False
+        self.end_taken = False  # set by drain_session_events
         # A copy of the default at the time it was found, so changing the default does not change a running session.
         self.auto_approve = auto_approve
 
@@ -781,6 +858,14 @@ class _ObserveSession:
         if self.opened or type_ in _ALWAYS_FORWARD_TYPES:
             self.events.put_nowait(event)
         return event
+
+    def open_turn(self) -> None:
+        self.turn_open = True
+        self.announced_from_transcript = False
+
+    def close_turn(self) -> None:
+        self.turn_open = False
+        self.announced_from_transcript = True
 
     def mark_opened(self) -> None:
         self.opened = True

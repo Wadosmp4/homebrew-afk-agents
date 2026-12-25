@@ -16,7 +16,7 @@ import os
 import re
 import stat
 import warnings
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -55,16 +55,16 @@ from ..attachments import (
     FileTooLarge,
     IncomingFile,
     attachment_kind,
-    attachment_metadata,
     format_attachment_note,
+    message_echo,
 )
 from ..auto_approve import is_ordinary_edit
 from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
 from ..session_registry import DEFAULT_SESSION_REGISTRY_PATH
-from .base import cancel_and_wait, drain_session_events, release_subscribers
+from .base import OwnSessions, cancel_and_wait, release_subscribers
 from .cli_support import THOUGHT_SUMMARY_ARGS, ThoughtSummarySupport, exited_before_answering
-from .events import Event, EventSequencer, truncate_tool_result_content
+from .events import Event, EventSequencer, shorten_tool_input, truncate_tool_result_content
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +177,7 @@ _SEND_TO_PHONE_DESCRIPTION = (
 )
 
 
-class SDKAdapter:
+class SDKAdapter(OwnSessions):
     """Manages the SDK-owned sessions this companion process started.
 
     `client_factory` defaults to the real `ClaudeSDKClient` and exists so
@@ -196,6 +196,7 @@ class SDKAdapter:
         attachments: Optional[AttachmentStore] = None,
         supports_thought_summaries: Optional[SummarySupportCheck] = None,
     ):
+        super().__init__()
         # A substituted client runs no CLI, so by default there is none whose version could be asked for.
         if supports_thought_summaries is None and client_factory is None:
             supports_thought_summaries = ThoughtSummarySupport()
@@ -214,14 +215,10 @@ class SDKAdapter:
         # Where `send_to_phone` keeps the copies it offers. None leaves the tool off: there would be nowhere to
         # keep them.
         self.attachments = attachments
-        self._sessions: dict[str, "_Session"] = {}
         # Held so a release in progress is not garbage-collected before it finishes.
         self._release_tasks: set[asyncio.Task] = set()
         # One for all sessions: they draw on the same account's limits.
         self._rate_limit_estimator = RateLimitEstimator()
-
-    def discover_sessions(self) -> list[str]:
-        return list(self._sessions)
 
     async def connect(
         self,
@@ -296,7 +293,7 @@ class SDKAdapter:
             extra_args=extra_args,
         )
         session.on_cli_too_old = lambda: self._release_old_cli(session)
-        session.on_crashed = lambda: self._in_background(self._stop_client(session))
+        session.on_stream_over = lambda: self._in_background(self._stop_client(session))
         session.resumed = resume is not None
 
         try:
@@ -306,11 +303,10 @@ class SDKAdapter:
             # connected.
             if self._sessions.get(session_id) is session:
                 if isinstance(exc, Exception):
-                    # Also what ends a subscription already waiting on this session, so that the next attempt gets a
-                    # new one.
                     session.emit("error", message=str(exc))
                 del self._sessions[session_id]
                 session.retire()
+                release_subscribers(session)
             raise
         # The phone can end the session while the client is still connecting (every action is a task of its own). It is
         # then gone from `_sessions`, and going on would leave a reader and a CLI nobody can stop.
@@ -334,9 +330,8 @@ class SDKAdapter:
         )
         session.reader_task = asyncio.create_task(session.read_loop())
         # One reading as soon as the session is up, so the phone's context meter shows before the first turn
-        # ends; a resumed session can already be far into its window. Its own task: the CLI answers this
-        # control request on its own time, and the conversation must not wait on it.
-        session.context_task = asyncio.create_task(session._emit_context_usage())
+        # ends; a resumed session can already be far into its window.
+        session.read_context_usage()
 
     async def _thought_summary_args(
         self, cli_path: Optional[str], cli_env: dict[str, str], cwd: Optional[str]
@@ -382,7 +377,14 @@ class SDKAdapter:
         session.client = self._client_factory(replace(options, extra_args={}))
         await session.client.connect(session.prompt_stream())
 
-    async def send_message(self, session_id: str, text: str, attachments: Sequence[IncomingFile] = ()) -> None:
+    async def send_message(
+        self,
+        session_id: str,
+        text: str,
+        attachments: Sequence[IncomingFile] = (),
+        *,
+        client_action_id: Optional[str] = None,
+    ) -> None:
         session = self._get(session_id)
         content: Any = text
         if attachments:
@@ -393,10 +395,7 @@ class SDKAdapter:
         session.deferred_waiting = None
         session.message_left = not session.turn_over
         session.turn_over = False
-        if attachments:
-            session.emit("user_message", text=text, attachments=[attachment_metadata(f) for f in attachments])
-        else:
-            session.emit("user_message", text=text)
+        session.emit("user_message", **message_echo(text, attachments, client_action_id))
         await session.outbound.put(content)
 
     async def interrupt(self, session_id: str) -> None:
@@ -409,6 +408,7 @@ class SDKAdapter:
         # as failed (error_during_execution) instead of cancelled. So those are denied first.
         for request_id in list(session.pending):
             session.resolve_permission(request_id, "deny", "Session interrupted before this was answered")
+        session.cancel_requested = not session.turn_over
         await session.client.interrupt()
 
     async def compact(self, session_id: str) -> None:
@@ -499,7 +499,7 @@ class SDKAdapter:
         return [rid for session in self._sessions.values() for rid in session.pending]
 
     async def disconnect(self, session_id: str) -> None:
-        session = self._sessions.pop(session_id, None)
+        session = self._let_go(session_id)
         if session is None:
             return
         # Told to the phone as well, or one that replays this session would show the request as still waiting.
@@ -565,12 +565,6 @@ class SDKAdapter:
         """Lets the daemon put something of its own (a git status, a digest) on this session's stream."""
         self._get(session_id).emit(type_, **data)
 
-    async def subscribe(self, session_id: str) -> AsyncIterator[Event]:
-        """This session's events as they occur, until it ends or a turn fails (see `drain_session_events`)."""
-        session = self._get(session_id)
-        async for event in drain_session_events(session):
-            yield event
-
     def _get(self, session_id: str) -> "_Session":
         try:
             return self._sessions[session_id]
@@ -596,6 +590,18 @@ def cli_too_old_message(text: Optional[str]) -> Optional[str]:
         f"Claude Code on your computer ({have}) is too old for this model; {need} or newer is needed. "
         "Run `claude update` in a terminal on that computer, then send your message again."
     )
+
+
+# How the CLI says that a turn ended because it was cancelled.
+_CANCELLED_REASONS = frozenset({"aborted_streaming", "aborted_tools"})
+# What the CLI notes about its own state beside the errors of a turn.
+_CLI_DIAGNOSTIC = "[ede_diagnostic]"
+
+
+def _why_it_failed(result: ResultMessage) -> str:
+    """The API's refusal is in `result`; what stopped the CLI itself is in `errors`."""
+    errors = [e for e in getattr(result, "errors", None) or [] if not e.startswith(_CLI_DIAGNOSTIC)]
+    return result.result or "; ".join(errors) or f"turn ended with error: {result.subtype}"
 
 
 def _tool_error(text: str) -> dict:
@@ -648,8 +654,11 @@ class _Session:
         self.client: Any = None
         self.reader_task: Optional[asyncio.Task] = None
         self.context_task: Optional[asyncio.Task] = None
+        # The context window has changed since it was last read.
+        self.context_outdated = False
         self.cwd: Optional[str] = None
         self._ended = False
+        self.end_taken = False  # see OwnSessions
         # Subagents (the "Task" tool) that have started and not yet reported a terminal state. The CLI
         # reports the dispatching turn as finished (ResultMessage) while such a subagent is still
         # running; "waiting for input" must not be announced until both are done.
@@ -663,13 +672,16 @@ class _Session:
         self._held_wait_timer: Optional[asyncio.TimerHandle] = None
         # The last turn is over as far as the phone knows, so it has to be told when Claude starts one by itself.
         self.turn_over = True
+        # The user cancelled the turn that is running.
+        self.cancel_requested = False
         # A message arrived while a turn ran. Claude may have read it then, or have left it for a turn of its own.
         self.message_left = False
         # Called once when a turn fails because the CLI under this session is too old, so the adapter can let go
         # of that process (see SDKAdapter._release_old_cli).
         self.on_cli_too_old: Optional[Callable[[], None]] = None
-        # Called when reading from the CLI failed, so the adapter can stop a process that may still be running.
-        self.on_crashed: Optional[Callable[[], None]] = None
+        # Called when there is nothing more to read from the CLI, so the adapter can stop a process that may still be
+        # running.
+        self.on_stream_over: Optional[Callable[[], None]] = None
         # Whether this process took over an earlier conversation: its token totals then start from that one's.
         self.resumed = False
         # The whole percents last sent as estimates, by window.
@@ -869,12 +881,13 @@ class _Session:
                 self.resolve_permission(request_id, "allow")
 
     def resolve_permission(self, request_id: str, decision: str, message: str = "") -> None:
-        future = self.pending.pop(request_id, None)
-        self.pending_details.pop(request_id, None)
+        future = self.pending.get(request_id)
         if future is None:
             raise KeyError(f"no pending permission request: {request_id}")
         if future.done():
-            return  # taken back a moment ago; `_ask` says so
+            return  # taken back a moment ago; `_ask`, about to run, takes it off the list and says so
+        del self.pending[request_id]
+        self.pending_details.pop(request_id, None)
         future.set_result((decision, message))
         # Every way a request is settled passes here, so each of them is recorded for a phone that replays the session.
         self.emit("permission_resolved", request_id=request_id, decision=decision, message=message)
@@ -884,20 +897,37 @@ class _Session:
             async for message in self.client.receive_messages():
                 self._handle_message(message)
                 if isinstance(message, ResultMessage):
-                    await self._emit_context_usage()
+                    self.read_context_usage()
+            self._deny_what_waits()
             self.end("completed")
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # SDK/subprocess crash - surface, don't go quiet
             logger.warning("SDK-owned session %s crashed: %s", self.session_id, exc)
-            for request_id in list(self.pending):
-                self.resolve_permission(request_id, "deny", "Claude Code stopped before this was answered")
+            self._deny_what_waits()
             self.emit("error", message=str(exc))
             # Marks the session as over, so that a new process may take over its id. "crashed" keeps the registry from
             # counting it as ended: the next message resumes it.
             self.end("crashed")
-            if self.on_crashed is not None:
-                self.on_crashed()
+        if self.on_stream_over is not None:
+            self.on_stream_over()
+
+    def _deny_what_waits(self) -> None:
+        for request_id in list(self.pending):
+            self.resolve_permission(request_id, "deny", "Claude Code stopped before this was answered")
+
+    def read_context_usage(self) -> None:
+        """Has the context meter brought up to date, in a task of its own. The CLI answers by asking the API, which can
+        take seconds. Waited for, everything Claude does meanwhile would reach the phone late, and Claude going on by
+        itself would be read after CARRY_ON_SECONDS and be taken for waiting."""
+        self.context_outdated = True
+        if self.context_task is None or self.context_task.done():
+            self.context_task = asyncio.create_task(self._keep_context_usage_current())
+
+    async def _keep_context_usage_current(self) -> None:
+        while self.context_outdated:
+            self.context_outdated = False
+            await self._emit_context_usage()
 
     async def _emit_context_usage(self) -> None:
         """Polled once when the session connects and once per completed turn (ResultMessage), not on every
@@ -911,6 +941,8 @@ class _Session:
             usage = await self.client.get_context_usage()
         except Exception as exc:
             logger.debug("context usage poll failed for %s: %s", self.session_id, exc)
+            return
+        if self._ended:
             return
         self.emit(
             "context_usage",
@@ -1033,7 +1065,7 @@ class _Session:
                         "tool_call",
                         tool_use_id=block.id,
                         tool=block.name,
-                        input=block.input,
+                        input=shorten_tool_input(block.input),
                         **_parent_field(message.parent_tool_use_id),
                     )
                 elif isinstance(block, ToolResultBlock):
@@ -1046,10 +1078,15 @@ class _Session:
                     if isinstance(block, ToolResultBlock):
                         self._handle_tool_result(block, message.parent_tool_use_id)
         elif isinstance(message, ResultMessage):
-            if message.is_error:
+            # The CLI reports a cancelled turn as a failed one. An older one does not say why.
+            cancelled = getattr(message, "terminal_reason", None) in _CANCELLED_REASONS or (
+                self.cancel_requested and message.subtype == "error_during_execution"
+            )
+            self.cancel_requested = False
+            if message.is_error and not cancelled:
                 self.turn_over = True
                 too_old = cli_too_old_message(message.result)
-                self.emit("error", message=too_old or message.result or f"turn ended with error: {message.subtype}")
+                self.emit("error", message=too_old or _why_it_failed(message))
                 if too_old is not None and self.on_cli_too_old is not None:
                     self.on_cli_too_old()
             else:

@@ -58,7 +58,7 @@ from .actions.common import _redact_secrets
 from .agent_limit_coordinator import AgentLimitCoordinator
 from .adapters.base import AdapterProtocol, cancel_and_wait
 from .adapters.codex_adapter import CodexAdapter
-from .adapters.events import Event
+from .adapters.events import TRANSIENT_EVENT_TYPES, Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
@@ -824,8 +824,9 @@ class CompanionDaemon:
 
     async def _report_session_unavailable(self, ws: "websockets.WebSocketClientProtocol", session_id: str) -> None:
         """Tell the phone no adapter owns this session (e.g. after the computer rebooted mid-session), so a tap on
-        "End session" or "Catch me up" does not silently do nothing."""
-        await self._send_direct_event(ws, session_id, "session_unavailable")
+        "End session" or "Catch me up" does not silently do nothing. Only for a phone that is looking now: kept by the
+        relay, it would tell one that catches up later that a session is lost which has been brought back since."""
+        await self._send_direct_event(ws, session_id, "session_unavailable", transient=True)
 
     def _connection_for(self, ws: Any) -> Any:
         """The connection to use now for something that began on `ws`: the one that replaced it, or None between two."""
@@ -834,7 +835,13 @@ class CompanionDaemon:
         return None if isinstance(ws, SealedLink) and ws.is_over else ws
 
     async def _send_direct_event(
-        self, ws: "websockets.WebSocketClientProtocol", session_id: str, type_: str, **data: Any
+        self,
+        ws: "websockets.WebSocketClientProtocol",
+        session_id: str,
+        type_: str,
+        *,
+        transient: bool = False,
+        **data: Any,
     ) -> None:
         """An event for a session no adapter has: it goes straight out on `ws`, outside any session's stream."""
         event = {
@@ -844,6 +851,8 @@ class CompanionDaemon:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "data": data,
         }
+        if transient or type_ in TRANSIENT_EVENT_TYPES:
+            event["transient"] = True
         await (self._connection_for(ws) or ws).send(
             json.dumps({"token": self.config.device_token, "type": "event", "event": event})
         )
@@ -1057,6 +1066,9 @@ class CompanionDaemon:
                             continue
                         if self._forwarding_adapter.get(session_id) is self.observe_adapter:
                             await self._reclaim_forwarder(session_id)
+                    self._spawn_forwarder(ws, adapter, session_id)
+            for adapter in (self.sdk_adapter, self.codex_adapter):
+                for session_id in adapter.leaving_sessions():
                     self._spawn_forwarder(ws, adapter, session_id)
 
     async def _read_left_open(self) -> list[OpenTurn]:

@@ -152,16 +152,33 @@ def test_list_projects_pins_recents_first_then_other_known_projects(tmp_path):
     assert result[1]["recent"] is False
 
 
-def test_list_projects_includes_a_recent_path_claude_code_has_no_record_of(tmp_path):
-    """A path started from the app is still surfaced even if it has
-    since fallen out of (or never had) a ~/.claude/projects transcript -
-    unlike discover_projects, the recents list is never existence-checked
-    (it's a plain "you were just here" breadcrumb, not a claim Claude Code
-    itself vouches for)."""
-    projects_dir = tmp_path / "claude-projects"
+def test_a_folder_started_in_from_the_app_is_listed_without_any_transcript(tmp_path):
     recents_path = str(tmp_path / "recent_projects.json")
-    record_recent("/Users/x/gone", recents_path)
+    project = tmp_path / "new-project"
+    project.mkdir()
+    record_recent(str(project), recents_path)
 
-    result = list_projects(str(projects_dir), recents_path)
+    result = list_projects(str(tmp_path / "claude-projects"), recents_path)
 
-    assert result == [{"path": "/Users/x/gone", "last_used_at": None, "recent": True}]
+    assert result == [{"path": str(project), "last_used_at": None, "recent": True}]
+
+
+def test_a_recent_folder_that_is_gone_is_not_offered(tmp_path):
+    """Nothing can be started in a worktree that was cleaned up. It is remembered, and offered again if it comes back."""
+    recents_path = str(tmp_path / "recent_projects.json")
+    project = tmp_path / "worktree"
+    record_recent(str(project), recents_path)
+
+    assert list_projects(str(tmp_path / "claude-projects"), recents_path) == []
+    project.mkdir()
+    assert [p["path"] for p in list_projects(str(tmp_path / "claude-projects"), recents_path)] == [str(project)]
+
+
+def test_a_transcript_with_an_odd_first_line_does_not_cost_the_whole_list(tmp_path):
+    project = tmp_path / "app"
+    project.mkdir()
+    folder = tmp_path / "claude-projects" / "-app"
+    folder.mkdir(parents=True)
+    (folder / "s.jsonl").write_text('["not", "an", "object"]\n' + json.dumps({"cwd": str(project)}) + "\n")
+
+    assert [p.path for p in discover_projects(str(tmp_path / "claude-projects"))] == [str(project)]

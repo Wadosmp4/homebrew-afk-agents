@@ -18,10 +18,12 @@ from companion.attachments import AttachmentStore
 class _RecordingAdapter:
     def __init__(self):
         self.sent: list[tuple] = []
+        self.named: list = []
         self.custom: list[tuple] = []
 
-    async def send_message(self, session_id, text, attachments=()):
+    async def send_message(self, session_id, text, attachments=(), *, client_action_id=None):
         self.sent.append((session_id, text, attachments))
+        self.named.append(client_action_id)
 
     def emit_custom(self, session_id, type_, **data):
         self.custom.append((session_id, type_, data))
@@ -30,7 +32,7 @@ class _RecordingAdapter:
 class _TextOnlyAdapter(_RecordingAdapter):
     """An adapter whose `send_message` predates attachments: a text-only message must still reach it."""
 
-    async def send_message(self, session_id, text):
+    async def send_message(self, session_id, text, *, client_action_id=None):
         self.sent.append((session_id, text))
 
 
@@ -139,6 +141,19 @@ async def test_a_text_only_message_is_sent_exactly_as_before(store):
     assert adapter.custom == []
 
 
+async def test_the_adapter_is_told_the_phones_name_for_each_message(store):
+    """Its echo carries it, so that the phone need not go by the text: an older "continue" is not proof of a new one."""
+    _finished(store, "s1", "t1", "shot.jpg", "image/jpeg", "embed")
+    adapter = _RecordingAdapter()
+
+    await _send(store, adapter, {"kind": "send_message", "text": "continue", "client_action_id": "ca-1"})
+    await _send(store, adapter, {"kind": "send_message", "text": "look", "attachments": ["t1"], "client_action_id": "ca-2"})
+    await _send(store, adapter, {"kind": "send_message", "text": "from an older phone"})
+    await _send(store, adapter, {"kind": "send_message", "text": "malformed", "client_action_id": 7})
+
+    assert adapter.named == ["ca-1", "ca-2", None, None]
+
+
 @pytest.mark.asyncio
 async def test_a_message_sent_again_with_the_same_action_id_is_not_delivered_twice(store):
     _finished(store, "s1", "t1", "shot.jpg", "image/jpeg", "embed")
@@ -173,11 +188,11 @@ async def test_a_message_that_failed_to_send_can_be_sent_again(store):
     class _FailsOnce(_RecordingAdapter):
         failed = False
 
-        async def send_message(self, session_id, text, attachments=()):
+        async def send_message(self, session_id, text, attachments=(), **named):
             if not self.failed:
                 self.failed = True
                 raise RuntimeError("agent gone")
-            await super().send_message(session_id, text, attachments)
+            await super().send_message(session_id, text, attachments, **named)
 
     adapter = _FailsOnce()
     ctx = _ctx(store)

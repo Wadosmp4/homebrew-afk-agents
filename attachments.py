@@ -112,6 +112,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Protocol
@@ -307,6 +308,16 @@ def attachment_metadata(file: IncomingFile) -> dict:
         # Lets the phone show a picture once: its `embed` copy in the album and the `original` behind it for saving.
         "role": file.role,
     }
+
+
+def message_echo(text: str, attachments: Sequence[IncomingFile], client_action_id: Optional[str]) -> dict[str, Any]:
+    """The data of the `user_message` that tells the phone its message arrived. What was not sent has no key."""
+    echo: dict[str, Any] = {"text": text}
+    if attachments:
+        echo["attachments"] = [attachment_metadata(file) for file in attachments]
+    if client_action_id is not None:
+        echo["client_action_id"] = client_action_id
+    return echo
 
 
 def format_attachment_note(files: "list[IncomingFile] | tuple[IncomingFile, ...]") -> str:

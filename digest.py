@@ -146,6 +146,10 @@ _MACHINE_TEXT_PREFIXES = (
 )
 
 
+def is_machine_text(text: str) -> bool:
+    return text.lstrip().startswith(_MACHINE_TEXT_PREFIXES)
+
+
 def _activity_line(event: dict[str, Any], *, answered: bool) -> Optional[str]:
     """One event as a note, or None. `answered` is whether a tool call has its result: a call without one is
     still running, or is waiting for the person, and the overview has to tell that apart from finished work."""
@@ -154,7 +158,7 @@ def _activity_line(event: dict[str, Any], *, answered: bool) -> Optional[str]:
     if kind in ("assistant_message", "user_message"):
         who = "agent" if kind == "assistant_message" else "person"
         text = str(data.get("text") or "")
-        if kind == "user_message" and text.lstrip().startswith(_MACHINE_TEXT_PREFIXES):
+        if kind == "user_message" and is_machine_text(text):
             return None
     elif kind == "tool_call":
         tool = str(data.get("tool") or "")
@@ -206,7 +210,7 @@ def last_request(transcript_events: list[dict[str, Any]], *, max_chars: int) -> 
     """What the person last asked for, in their own words; both ends of it when it is longer than `max_chars`."""
     for event in reversed(transcript_events):
         text = str((event.get("data") or {}).get("text") or "").strip()
-        if event.get("type") == "user_message" and text and not text.startswith(_MACHINE_TEXT_PREFIXES):
+        if event.get("type") == "user_message" and text and not is_machine_text(text):
             return _clip(text, max_chars)
     return None
 
@@ -217,9 +221,7 @@ def waiting_on_person(transcript_events: list[dict[str, Any]]) -> Optional[str]:
     finished = {(e.get("data") or {}).get("tool_use_id") for e in transcript_events if e.get("type") == "tool_result"}
     for event in reversed(transcript_events):
         data = event.get("data") or {}
-        if event.get("type") == "user_message" and not str(data.get("text") or "").lstrip().startswith(
-            _MACHINE_TEXT_PREFIXES
-        ):
+        if event.get("type") == "user_message" and not is_machine_text(str(data.get("text") or "")):
             return None  # the person has spoken since
         if event.get("type") != "tool_call" or data.get("tool") not in ("AskUserQuestion", "ExitPlanMode"):
             continue

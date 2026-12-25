@@ -16,12 +16,12 @@ import asyncio
 import contextlib
 import logging
 import os
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from ..attachments import attachment_metadata, format_attachment_note
-from .base import UnsupportedOperation
-from .base import cancel_and_wait, drain_session_events
+from ..attachments import format_attachment_note, message_echo
+from .base import OwnSessions, UnsupportedOperation, cancel_and_wait
 from .events import Event, EventSequencer, shorten_tool_input, truncate_tool_result_content
 
 logger = logging.getLogger(__name__)
@@ -46,7 +46,10 @@ _DRAIN_RETRY_MAX_DELAY_SECONDS = 30.0
 _DRAIN_MAX_CONSECUTIVE_FAILURES = 5
 
 # The window name for a hard usage or budget refusal: the error that carries it names no window.
-_HARD_LIMIT_ERROR_RATE_LIMIT_TYPE = "usage_limit"
+HARD_LIMIT = "usage_limit"
+
+# Shown when Codex gives no reason.
+_TURN_FAILED = "Codex turn failed"
 
 
 # Logging in with a key replaces the login stored in the user's own Codex folder, which their terminal uses too. With
@@ -178,16 +181,13 @@ def _tool_result_for_item(item: Any) -> tuple[str, bool]:
     return "", is_error
 
 
-class CodexAdapter:
+class CodexAdapter(OwnSessions):
     """Owns every Codex session this companion starts."""
 
     def __init__(self, client_factory: Optional[ClientFactory] = None, *, cwd: Optional[str] = None):
-        self._sessions: dict[str, "_CodexSession"] = {}
+        super().__init__()
         self._client_factory = client_factory
         self._cwd = cwd
-
-    def discover_sessions(self) -> list[str]:
-        return list(self._sessions)
 
     async def connect(
         self,
@@ -246,16 +246,14 @@ class CodexAdapter:
         # is running.
         session.notification_task = asyncio.create_task(self._drain_account_notifications(session))
 
-    async def send_message(self, session_id: str, text: str, attachments: Sequence[Any] = ()) -> None:
+    async def send_message(
+        self, session_id: str, text: str, attachments: Sequence[Any] = (), *, client_action_id: Optional[str] = None
+    ) -> None:
         from openai_codex import TextInput
 
         session = self._get(session_id)
-        if attachments:
-            turn_input: Any = _turn_input(text, attachments)
-            session.emit("user_message", text=text, attachments=[attachment_metadata(f) for f in attachments])
-        else:
-            turn_input = TextInput(text=text)
-            session.emit("user_message", text=text)
+        turn_input: Any = _turn_input(text, attachments) if attachments else TextInput(text=text)
+        session.emit("user_message", **message_echo(text, attachments, client_action_id))
         # One at a time and in the order they arrived: the daemon runs every action from the phone as its own task.
         async with session.send_lock:
             added = await self._add_to_running_turn(session, turn_input)
@@ -269,7 +267,7 @@ class CodexAdapter:
         another turn instead would not work: the engine folds the message into the running one all the same, and the
         new turn it names never reports anything. False once no turn is running."""
         running = session.stream_task
-        if running is None or running.done():
+        if running is None or not session.turn_is_running():
             return False
         try:
             await session.current_turn.steer(turn_input)
@@ -281,9 +279,10 @@ class CodexAdapter:
         return False
 
     async def _start_turn(self, session: "_CodexSession", turn_input: Any) -> None:
-        # `current_turn` points at the new turn only once `thread.turn` returns. A Cancel in between (its own task,
-        # like every action) sees `turn_starting` and leaves a request, rather than reaching for the previous turn.
+        # A Cancel that comes from here on (its own task, like every action) leaves a request, which `_drive_turn` acts
+        # on: `current_turn` is still the turn before, and the engine refuses to interrupt one it has not begun yet.
         session.turn_starting = True
+        session.interrupt_requested = False
         try:
             turn_handle = await session.thread.turn(
                 turn_input, model=session.model, sandbox=session.sandbox
@@ -293,11 +292,9 @@ class CodexAdapter:
             logger.warning("Codex turn failed to start for session %s: %s", session.session_id, exc)
             session.emit("error", message=str(exc))
             return
+        if self._sessions.get(session.session_id) is not session:
+            return  # ended while the turn was starting; nobody would stop its task any more
         session.current_turn = turn_handle
-        session.turn_starting = False
-        if session.interrupt_requested:
-            session.interrupt_requested = False
-            await turn_handle.interrupt()
         session.stream_task = asyncio.create_task(self._drive_turn(session, turn_handle))
 
     async def interrupt(self, session_id: str) -> None:
@@ -306,11 +303,17 @@ class CodexAdapter:
         if session is None:
             return
         if session.turn_starting:
-            # `current_turn` is still the one before. `_start_turn` acts on the request once it has the new one.
             session.interrupt_requested = True
-            return
-        if session.current_turn is not None:
+        elif session.turn_is_running():
+            await self._interrupt_turn(session)
+
+    @staticmethod
+    async def _interrupt_turn(session: "_CodexSession") -> None:
+        try:
             await session.current_turn.interrupt()
+        except Exception as exc:
+            # It ended a moment ago, which its own last notification says.
+            logger.info("Codex session %s: the turn was not interrupted: %s", session.session_id, exc)
 
     async def compact(self, session_id: str) -> None:
         session = self._get(session_id)
@@ -321,21 +324,17 @@ class CodexAdapter:
             session.emit("error", message=str(exc))
 
     async def disconnect(self, session_id: str) -> None:
-        session = self._sessions.pop(session_id, None)
+        session = self._let_go(session_id)
         if session is None:
             return
-        if session.current_turn is not None:
+        if session.turn_is_running():
             try:
-                await asyncio.wait_for(
-                    session.current_turn.interrupt(), timeout=_DISCONNECT_CALL_TIMEOUT_SECONDS
-                )
+                await asyncio.wait_for(self._interrupt_turn(session), timeout=_DISCONNECT_CALL_TIMEOUT_SECONDS)
             except asyncio.TimeoutError:
                 logger.warning(
                     "interrupting Codex turn on disconnect timed out for session_id=%r - giving up and proceeding with cleanup",
                     session_id,
                 )
-            except Exception:
-                logger.exception("failed to interrupt Codex turn on disconnect for session_id=%r", session_id)
         await cancel_and_wait(session.stream_task)
         await cancel_and_wait(session.notification_task)
         # Whatever closing does, `session.end` below must run: nobody else can tell the phone that the session is over.
@@ -402,12 +401,6 @@ class CodexAdapter:
     def emit_custom(self, session_id: str, type_: str, **data: Any) -> None:
         self._get(session_id).emit(type_, **data)
 
-    async def subscribe(self, session_id: str) -> AsyncIterator[Event]:
-        """This session's events as they occur, until it ends or a turn fails (see `drain_session_events`)."""
-        session = self._get(session_id)
-        async for event in drain_session_events(session):
-            yield event
-
     def _get(self, session_id: str) -> "_CodexSession":
         session = self._sessions.get(session_id)
         if session is None:
@@ -417,24 +410,27 @@ class CodexAdapter:
     async def _drive_turn(self, session: "_CodexSession", turn_handle: Any) -> None:
         """Turns the notifications of one turn into events until it is over. A task of its own, so that `send_message`
         returns when the turn has started."""
-        seen_item_ids: set[str] = set()
-        # Calls started and not reported as finished. If the turn ends first nothing else closes them, and they would go
-        # on spinning on the phone.
-        open_item_ids: set[str] = set()
+        progress = _TurnProgress()
         try:
             async for raw_notification in turn_handle.stream():
                 # The SDK wraps each one as Notification(method, payload).
                 notification = (
                     raw_notification.payload if hasattr(raw_notification, "payload") else raw_notification
                 )
-                await self._handle_notification(session, notification, seen_item_ids, open_item_ids)
+                # The first one means that the engine has begun the turn.
+                session.turn_starting = False
+                if session.interrupt_requested:
+                    session.interrupt_requested = False
+                    await self._interrupt_turn(session)
+                await self._handle_notification(session, notification, progress)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("Codex turn stream crashed for session %s: %s", session.session_id, exc)
-            # Before "error", which ends the subscription.
-            self._emit_synthetic_errors_for_open_items(session, open_item_ids)
+            self._close_open_items(session, progress)
             session.emit("error", message=str(exc))
+        finally:
+            session.turn_starting = False
 
     async def _drain_account_notifications(self, session: "_CodexSession") -> None:
         """Reads the client's global notifications for as long as the session lives, for the usage readings among them.
@@ -495,10 +491,18 @@ class CodexAdapter:
         for rate_limit_type, window in (("primary", snapshot.primary), ("secondary", snapshot.secondary)):
             if window is None:
                 continue
+            status = _status_from_used_percent(window.used_percent, snapshot.rate_limit_reached_type)
+            # Codex sends these with every answer. Each one stored pushes something of the conversation out of what the
+            # relay keeps, so only a change is sent. The reset time can be off by a second between two of them.
+            minute = None if window.resets_at is None else round(window.resets_at / 60)
+            reading = (status, window.used_percent, minute)
+            if session.sent_rate_limits.get(rate_limit_type) == reading:
+                continue
+            session.sent_rate_limits[rate_limit_type] = reading
             session.emit(
                 "rate_limit",
                 rate_limit_type=rate_limit_type,
-                status=_status_from_used_percent(window.used_percent, snapshot.rate_limit_reached_type),
+                status=status,
                 utilization=window.used_percent / 100.0,
                 resets_at=window.resets_at,
                 overage_status=None,
@@ -507,16 +511,16 @@ class CodexAdapter:
             )
 
     @staticmethod
-    def _emit_synthetic_errors_for_open_items(session: "_CodexSession", open_item_ids: set[str]) -> None:
-        """Closes every call still open with a failed result (see `open_item_ids` in `_drive_turn`)."""
-        for item_id in sorted(open_item_ids):
+    def _close_open_items(session: "_CodexSession", progress: "_TurnProgress") -> None:
+        """Closes every call still open with a failed result."""
+        for item_id in sorted(progress.open_item_ids):
             session.emit(
                 "tool_result", tool_use_id=item_id, content="Turn ended before this finished", is_error=True
             )
-        open_item_ids.clear()
+        progress.open_item_ids.clear()
 
     async def _handle_notification(
-        self, session: "_CodexSession", notification: Any, seen_item_ids: set[str], open_item_ids: set[str]
+        self, session: "_CodexSession", notification: Any, progress: "_TurnProgress"
     ) -> None:
         from openai_codex.models import (
             ErrorNotification,
@@ -524,11 +528,18 @@ class CodexAdapter:
             ItemStartedNotification,
             TurnCompletedNotification,
         )
+        from openai_codex.generated.v2_all import TurnStatus
 
         if isinstance(notification, TurnCompletedNotification):
             # The last message of a turn, whether it completed, failed or was interrupted. A command that was running
             # when it was stopped is never reported as finished, and would go on spinning on the phone.
-            self._emit_synthetic_errors_for_open_items(session, open_item_ids)
+            self._close_open_items(session, progress)
+            if notification.turn.status is TurnStatus.failed:
+                # The error is the end of this turn, and has usually been reported already. "Waiting for input" on top
+                # would show the session as fine and notify the user twice.
+                if not progress.failed:
+                    session.emit("error", message=getattr(notification.turn.error, "message", None) or _TURN_FAILED)
+                return
             # What tells the phone that the agent is done and it is the user's turn, as SDKAdapter does.
             session.emit("waiting_for_input", subtype="codex_turn_completed")
             return
@@ -537,10 +548,10 @@ class CodexAdapter:
             item = notification.item.root if hasattr(notification.item, "root") else notification.item
             item_type = getattr(item, "type", None)
             item_id = getattr(item, "id", None)
-            if (item_type in _TOOL_ITEM_TYPES or _is_spawn_subagent_call(item)) and item_id not in seen_item_ids:
-                seen_item_ids.add(item_id)
+            if (item_type in _TOOL_ITEM_TYPES or _is_spawn_subagent_call(item)) and item_id not in progress.seen_item_ids:
+                progress.seen_item_ids.add(item_id)
                 if item_id is not None:
-                    open_item_ids.add(item_id)
+                    progress.open_item_ids.add(item_id)
                 session.emit(
                     "tool_call",
                     tool_use_id=item_id,
@@ -554,7 +565,7 @@ class CodexAdapter:
             item_type = getattr(item, "type", None)
             item_id = getattr(item, "id", None)
             if item_type in _TOOL_ITEM_TYPES or _is_spawn_subagent_call(item):
-                open_item_ids.discard(item_id)
+                progress.open_item_ids.discard(item_id)
                 content, is_error = _tool_result_for_item(item)
                 session.emit(
                     "tool_result",
@@ -572,8 +583,7 @@ class CodexAdapter:
                 # one follows that says so.
                 logger.info("Codex session %s: %s", session.session_id, notification.error.message)
                 return
-            # Before "error", which ends the subscription.
-            self._emit_synthetic_errors_for_open_items(session, open_item_ids)
+            self._close_open_items(session, progress)
             # A hard usage or budget refusal is also a reading of the usage limits, and what an offer to go on with
             # Claude is made from. A full context window is not one. `root` can also be a richer model, which equals
             # neither.
@@ -587,7 +597,7 @@ class CodexAdapter:
                 ):
                     session.emit(
                         "rate_limit",
-                        rate_limit_type=_HARD_LIMIT_ERROR_RATE_LIMIT_TYPE,
+                        rate_limit_type=HARD_LIMIT,
                         status="rejected",
                         utilization=None,
                         resets_at=None,
@@ -595,8 +605,21 @@ class CodexAdapter:
                         overage_resets_at=None,
                         raw=None,
                     )
-            session.emit("error", message=getattr(notification.error, "message", "Codex turn failed"))
+            progress.failed = True
+            session.emit("error", message=getattr(notification.error, "message", _TURN_FAILED))
             return
+
+
+@dataclass
+class _TurnProgress:
+    """What `_drive_turn` keeps while it reads one turn."""
+
+    seen_item_ids: set[str] = field(default_factory=set)
+    # Calls started and not reported as finished. If the turn ends first nothing else closes them, and they would go on
+    # spinning on the phone.
+    open_item_ids: set[str] = field(default_factory=set)
+    # The phone has been told that this turn failed.
+    failed: bool = False
 
 
 class _CodexSession:
@@ -609,15 +632,22 @@ class _CodexSession:
         self.cwd: Optional[str] = None
         self.model: Optional[str] = None
         self.sandbox: Optional[Any] = None
+        # The last reading sent for each usage window.
+        self.sent_rate_limits: dict[str, tuple] = {}
         self.current_turn: Optional[Any] = None
         self.stream_task: Optional[asyncio.Task] = None
         self.notification_task: Optional[asyncio.Task] = None
-        # Between asking for a turn and having its handle. A Cancel that comes then is kept in `interrupt_requested`.
+        # From asking for a turn until its first notification. A Cancel that comes then is kept in
+        # `interrupt_requested`.
         self.turn_starting = False
         self.interrupt_requested = False
         # Held while a message is handed over, so that a second one cannot start a turn beside the first.
         self.send_lock = asyncio.Lock()
         self._ended = False
+        self.end_taken = False  # see OwnSessions
+
+    def turn_is_running(self) -> bool:
+        return self.stream_task is not None and not self.stream_task.done()
 
     def emit(self, type_: str, **data: Any) -> Event:
         event = self.sequencer.emit(type_, **data)

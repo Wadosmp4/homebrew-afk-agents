@@ -1149,6 +1149,13 @@ def test_what_is_saved_does_not_depend_on_the_line_ends_the_phone_sends(repo, se
     assert (repo / "committed.txt").read_bytes() == b"one\r\nTWO\r\n"
 
 
+def test_an_empty_line_added_after_an_old_mac_line_end_is_not_lost(repo):
+    """A lone "\\r" followed by an empty line that ends in "\\n" would read as one "\\r\\n"."""
+    after = _edit(repo, "committed.txt", b"a\nb\rc\nd\n", lambda t: t.replace("b\n", "b\n\n"))
+
+    assert after.replace(b"\r\n", b"\n").replace(b"\r", b"\n") == b"a\nb\n\nc\nd\n"
+
+
 def test_text_that_cannot_be_written_leaves_the_file_as_it_was(repo):
     """Half of an emoji is a valid string for the phone and no valid text for a file."""
     result = write_session_file(str(repo), "committed.txt", "original\n", "original \ud83d\n")
@@ -1252,3 +1259,24 @@ async def test_an_answer_about_a_file_names_the_request_it_is_for(repo, kind, fi
     # An app that sends no id gets none back.
     [(_, data)] = await _answers(repo, kind, {**fields, "path": path})
     assert "client_action_id" not in data
+
+
+# --- files git sees in an unusual state ----------------------------------------------------------------------
+
+
+def test_a_file_taken_out_of_git_alone_can_still_be_read_and_saved(repo):
+    (repo / "committed.txt").write_text("original\n")
+    _git(repo, "rm", "-q", "--cached", "committed.txt")
+
+    assert get_file_content(str(repo), "committed.txt").content == "original\n"
+    assert write_session_file(str(repo), "committed.txt", "original\n", "edited\n").ok is True
+
+
+def test_a_staged_file_in_a_repository_without_commits_has_a_diff(tmp_path):
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "first.txt").write_text("hello\n")
+    _git(tmp_path, "add", "first.txt")
+
+    diff = get_diff(str(tmp_path), "first.txt").diff
+
+    assert diff is not None and "+hello" in diff

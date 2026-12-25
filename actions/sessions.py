@@ -311,9 +311,9 @@ async def on_send_message(ctx, adapter, session_id: str, action: dict[str, Any])
         # The phone missed the echo and sent it again; it takes this answer as the echo.
         adapter.emit_custom(session_id, "action_rejected", reason="already_sent", client_action_id=client_action_id)
         return
+    named = {} if key is None else {"client_action_id": client_action_id}
     if not ids:
-        # Text-only messages keep the two-argument call, so an adapter without attachment support still works.
-        await _deliver(ctx, key, adapter.send_message(session_id, text))
+        await _deliver(ctx, key, adapter.send_message(session_id, text, **named))
         return
     resolved = []
     missing: list[Any] = []
@@ -335,7 +335,7 @@ async def on_send_message(ctx, adapter, session_id: str, action: dict[str, Any])
             client_action_id=client_action_id,
         )
         return
-    await _deliver(ctx, key, adapter.send_message(session_id, text, attachments=tuple(resolved)))
+    await _deliver(ctx, key, adapter.send_message(session_id, text, attachments=tuple(resolved), **named))
 
 
 async def _deliver(ctx, key: Optional[tuple[str, str]], send: Awaitable[None]) -> None:

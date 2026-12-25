@@ -1887,38 +1887,62 @@ async def test_interrupt_is_a_clean_noop_when_end_session_already_won_the_race(a
 
 
 @pytest.mark.asyncio
-async def test_subscribe_drains_any_already_queued_event_behind_a_terminating_error(adapter):
-    """Code-review fix (whole-codebase SOLID/DRY audit): subscribe() used to
-    return the instant it yielded a terminal "session_ended"/"error" event,
-    silently orphaning anything already sitting in the queue behind it. This
-    is a live bug, not theoretical: daemon.py's _forward_events reacts to a
-    "rate_limit" event by synchronously calling emit_custom(session_id,
-    "agent_limit_offer", ...) on this SAME session - if the SDK subprocess
-    then crashes immediately after (emitting "error" then "session_ended"
-    synchronously, before the daemon has drained the rate_limit reading),
-    both the crash's own session_ended AND the just-raised agent_limit_offer
-    would be silently dropped forever. This was already fixed once in
-    CodexAdapter.subscribe() for its own trigger scenario and is now shared
-    via drain_session_events (companion/adapters/base.py) so both adapters
-    get it - this test proves SDKAdapter's copy actually uses it."""
+async def test_a_subscription_outlives_an_error_and_ends_after_what_is_behind_the_end(adapter):
+    """An error is a failed turn, and the session goes on. The end of the session is the end of the subscription, but the
+    daemon may have added an event in answer to one just before it."""
     await adapter.connect("s1")
-    events = adapter.subscribe("s1")
-    await events.__anext__()  # session_started
-
     session = adapter._sessions["s1"]
     session.emit("error", message="boom")
-    # Simulates the daemon's own synchronous reaction to a preceding event -
-    # already queued by the time subscribe()'s post-"error" check runs.
     session.emit("waiting_for_input", subtype="test")
+    session.emit("session_ended", reason="completed")
+    session.emit("agent_limit_offer", rate_limit_type="usage_limit")
 
-    error_event = await asyncio.wait_for(events.__anext__(), timeout=1)
-    assert error_event.type == "error"
+    seen = await asyncio.wait_for(_types_until_the_end(adapter.subscribe("s1")), timeout=1)
 
-    drained_event = await asyncio.wait_for(events.__anext__(), timeout=1)
-    assert drained_event.type == "waiting_for_input"
+    assert seen[-4:] == ["error", "waiting_for_input", "session_ended", "agent_limit_offer"]
 
-    with pytest.raises(StopAsyncIteration):
-        await asyncio.wait_for(events.__anext__(), timeout=1)
+
+async def _types_until_the_end(events) -> list[str]:
+    return [event.type async for event in events]
+
+
+@pytest.mark.asyncio
+async def test_the_echo_of_a_message_carries_the_phones_name_for_it(adapter):
+    await adapter.connect("s1")
+    await adapter.send_message("s1", "continue", client_action_id="ca-1")
+    await adapter.send_message("s1", "continue")
+
+    session = adapter._sessions["s1"]
+    sent = [session.events.get_nowait() for _ in range(session.events.qsize())]
+    assert [e.data for e in sent if e.type == "user_message"] == [
+        {"text": "continue", "client_action_id": "ca-1"},
+        {"text": "continue"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_end_of_a_session_waits_for_whoever_subscribes_next(adapter):
+    """Between two connections nobody is subscribed. The session is off the list at once, its last events are kept."""
+    await adapter.connect("s1")
+    await adapter.disconnect("s1")
+
+    assert adapter.discover_sessions() == []
+    assert adapter.leaving_sessions() == ["s1"]
+    assert (await _types_until_the_end(adapter.subscribe("s1")))[-1] == "session_ended"
+    assert adapter.leaving_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_end_was_already_sent_leaves_nothing_behind(adapter):
+    await adapter.connect("s1")
+    subscription = asyncio.create_task(_types_until_the_end(adapter.subscribe("s1")))
+    await asyncio.sleep(0)
+    adapter._sessions["s1"].end("completed")
+    assert (await asyncio.wait_for(subscription, timeout=1))[-1] == "session_ended"
+
+    await adapter.disconnect("s1")
+
+    assert adapter.leaving_sessions() == []
 
 
 @pytest.mark.asyncio
@@ -2774,6 +2798,10 @@ async def test_answering_a_question_at_the_moment_claude_takes_it_back_does_not_
     with pytest.raises(asyncio.CancelledError):
         await asking
 
+    # The card still has to leave the phone.
+    assert [e.data["decision"] for e in _drain(session) if e.type == "permission_resolved"] == ["deny"]
+    assert adapter.pending_request_ids() == []
+
 
 async def test_a_crash_answers_what_was_waiting_and_stops_the_process(adapter):
     await adapter.connect("s1")
@@ -2786,6 +2814,149 @@ async def test_a_crash_answers_what_was_waiting_and_stops_the_process(adapter):
     result = await asking
     assert "stopped" in result.message
     assert [e.type for e in _drain(session)][-3:] == ["permission_resolved", "error", "session_ended"]
+
+
+async def test_a_process_that_exits_by_itself_also_answers_what_was_waiting(adapter):
+    await adapter.connect("s1")
+    session, asking = await _ask_in_background(adapter)
+    client = adapter._test_clients["latest"]
+    client.push(_STOP)
+
+    result = await asyncio.wait_for(asking, timeout=1)
+    assert "stopped" in result.message
+    await asyncio.sleep(0.01)
+    assert client.disconnected
+    assert [e.type for e in _drain(session)][-2:] == ["permission_resolved", "session_ended"]
+
+
+# What the CLI (2.1.358) sends when a turn is cancelled.
+_CANCELLED_RESULT = {
+    "subtype": "error_during_execution",
+    "is_error": True,
+    "errors": ["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"],
+    "terminal_reason": "aborted_streaming",
+}
+
+
+def _ended(**fields) -> ResultMessage:
+    return ResultMessage(
+        **{"subtype": "success", "duration_ms": 1, "duration_api_ms": 1, "is_error": False, "num_turns": 1,
+           "session_id": "s1", **fields}
+    )
+
+
+@pytest.mark.parametrize("terminal_reason", ["aborted_streaming", "aborted_tools", None])
+async def test_a_cancelled_turn_ends_as_any_other_and_not_as_a_failure(adapter, terminal_reason):
+    """None is an older CLI, which does not give a reason."""
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    await adapter.send_message("s1", "go")
+    await adapter.interrupt("s1")
+    client.push(_ended(**{**_CANCELLED_RESULT, "terminal_reason": terminal_reason}))
+    await asyncio.sleep(0.01)
+
+    assert [e.type for e in _drain(adapter._sessions["s1"])] == ["session_started", "user_message", "waiting_for_input"]
+
+
+async def test_a_failure_after_a_cancel_with_nothing_running_is_still_a_failure(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    await adapter.interrupt("s1")
+    await adapter.send_message("s1", "go")
+    client.push(_ended(subtype="error_during_execution", is_error=True))
+    await asyncio.sleep(0.01)
+
+    assert _drain(adapter._sessions["s1"])[-1].type == "error"
+
+
+@pytest.mark.parametrize(
+    "fields, shown",
+    [
+        ({"result": "API Error: 400 no", "errors": None}, "API Error: 400 no"),
+        (
+            {"subtype": "error_during_execution", "errors": ["[ede_diagnostic] result_type=user", "No conversation found"]},
+            "No conversation found",
+        ),
+        ({"subtype": "error_max_turns", "errors": ["[ede_diagnostic] x"]}, "turn ended with error: error_max_turns"),
+        ({"subtype": "error_max_turns", "errors": None}, "turn ended with error: error_max_turns"),
+    ],
+)
+async def test_a_failed_turn_says_why(adapter, fields, shown):
+    await adapter.connect("s1")
+    adapter._test_clients["latest"].push(_ended(is_error=True, **fields))
+    await asyncio.sleep(0.01)
+
+    assert _drain(adapter._sessions["s1"])[-1].data == {"message": shown}
+
+
+async def test_what_claude_does_next_does_not_wait_for_the_context_reading(adapter, monkeypatch):
+    """The CLI asks the API for it, which can take longer than a held-back "waiting for input" is held."""
+    monkeypatch.setattr("companion.adapters.sdk_adapter.CARRY_ON_SECONDS", 0.05)
+    await adapter.connect("s1")
+    session, client = adapter._sessions["s1"], adapter._test_clients["latest"]
+    answered = asyncio.Event()
+
+    async def slow_reading():
+        await answered.wait()
+        return {"percentage": 40}
+
+    client.get_context_usage = slow_reading
+    await adapter.send_message("s1", "one")
+    client.push(_turn_opens())
+    await asyncio.sleep(0)
+    await adapter.send_message("s1", "two")
+    client.push(_ended())
+    client.push(_turn_opens())
+    client.push(AssistantMessage(content=[TextBlock(text="on it")], model="claude"))
+    await asyncio.sleep(0.15)
+
+    seen = [(e.type, e.data.get("phase")) for e in _drain(session)]
+    assert seen[-2:] == [("task_update", "turn_started"), ("assistant_message", None)]
+    assert "waiting_for_input" not in [kind for kind, _ in seen]
+    answered.set()
+    await asyncio.sleep(0.01)
+    assert {e.type for e in _drain(session)} == {"context_usage"}
+
+
+async def test_a_turn_that_ends_during_a_context_reading_gets_its_own(adapter):
+    await adapter.connect("s1")
+    session, client = adapter._sessions["s1"], adapter._test_clients["latest"]
+    await asyncio.sleep(0)
+    answers = asyncio.Queue()
+
+    async def reading():
+        return {"percentage": await answers.get()}
+
+    client.get_context_usage = reading
+    client.push(_ended())
+    await asyncio.sleep(0.01)
+    client.push(_ended())
+    client.push(_ended())
+    await asyncio.sleep(0.01)
+    answers.put_nowait(10)  # read before the later turns
+    answers.put_nowait(30)
+    await asyncio.sleep(0.01)
+
+    assert [e.data["percentage"] for e in _drain(session) if e.type == "context_usage"] == [10, 30]
+
+
+async def test_a_long_input_is_shortened_in_the_feed_and_whole_in_the_question(adapter):
+    await adapter.connect("s1")
+    session, client = adapter._sessions["s1"], adapter._test_clients["latest"]
+    whole = {"file_path": "a.txt", "content": "x" * 300_000}
+    client.push(AssistantMessage(content=[ToolUseBlock(id="w1", name="Write", input=whole)], model="claude"))
+    await asyncio.sleep(0.01)
+    call = [e for e in _drain(session) if e.type == "tool_call"][0]
+    assert len(call.data["input"]["content"]) < 10_000
+    assert call.data["input"]["file_path"] == "a.txt"
+
+    context = type("Context", (), {"tool_use_id": "w1"})()
+    asking = asyncio.create_task(session.can_use_tool("Write", whole, context))
+    while "w1" not in session.pending:
+        await asyncio.sleep(0)
+    assert [e.data["input"] for e in _drain(session) if e.type == "permission_request"] == [whole]
+    session.resolve_permission("w1", "deny")
+    await asking
 
 
 async def test_an_estimate_is_sent_only_when_the_shown_percent_changes(adapter):

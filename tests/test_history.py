@@ -30,6 +30,24 @@ _ODD_LINES = [
 ]
 
 
+def test_a_damaged_transcript_costs_neither_the_list_nor_its_own_other_lines(tmp_path):
+    """A line cut off in the middle of a letter, as a crash of the computer leaves it, is not valid text."""
+    project = tmp_path / "project"
+    project.mkdir()
+    cwd = {"type": "system", "cwd": str(project)}
+    said = {"type": "user", "cwd": str(project), "message": {"content": "hello"}}
+    _write_transcript(tmp_path / "all" / "-p" / "good.jsonl", [cwd, said])
+    damaged = tmp_path / "all" / "-p" / "damaged.jsonl"
+    _write_transcript(damaged, [["not", "an", "object"], cwd])
+    with open(damaged, "ab") as f:
+        f.write(b'{"type": "user", "message": {"content": "\xd0\n' + json.dumps(said).encode() + b"\n[]\n")
+
+    listed = list_project_sessions(str(project), str(tmp_path / "all"))
+
+    assert {(s.session_id, s.preview) for s in listed} == {("good", "hello"), ("damaged", "hello")}
+    assert [e["data"]["text"] for e in read_session_history("damaged", str(tmp_path / "all"))] == ["hello"]
+
+
 def test_one_odd_line_does_not_cost_the_rest_of_the_session(tmp_path):
     said = {"type": "assistant", "cwd": "/x", "message": {"content": [{"type": "text", "text": "still here"}]}}
     _write_transcript(tmp_path / "-x" / "s1.jsonl", [*_ODD_LINES, said])

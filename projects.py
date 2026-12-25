@@ -61,11 +61,10 @@ def _read_cwd(project_dir: Path) -> Optional[tuple[str, float]]:
     mtime (used as this project's "last touched" time) - every JSONL line
     Claude Code writes carries the session's cwd, so the first of the
     first `_CWD_SCAN_MAX_LINES` lines that has one is enough."""
-    transcripts = sorted(project_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not transcripts:
-        return None
-    newest = transcripts[0]
     try:
+        newest = max(project_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, default=None)
+        if newest is None:
+            return None
         with open(newest, "rb") as f:
             for _ in range(_CWD_SCAN_MAX_LINES):
                 line = f.readline()
@@ -75,7 +74,7 @@ def _read_cwd(project_dir: Path) -> Optional[tuple[str, float]]:
                     entry = json.loads(line)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
-                cwd = entry.get("cwd")
+                cwd = entry.get("cwd") if isinstance(entry, dict) else None
                 if isinstance(cwd, str) and cwd:
                     return cwd, newest.stat().st_mtime
     except OSError:
@@ -119,6 +118,8 @@ def list_projects(projects_dir: Optional[str] = None, recents_path: Optional[str
     result: list[dict] = []
     seen: set[str] = set()
     for path in recents:
+        if not os.path.isdir(path):
+            continue  # nothing can be started there; it is back in the list if the folder is
         seen.add(path)
         known = discovered.get(path)
         result.append({"path": path, "last_used_at": known.last_used_at if known else None, "recent": True})

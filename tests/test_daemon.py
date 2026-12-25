@@ -740,6 +740,9 @@ class _FakeReclaimAdapter:
     def discover_sessions(self) -> list[str]:
         return list(self.session_ids)
 
+    def leaving_sessions(self) -> list[str]:
+        return []
+
     def get_cwd(self, session_id):
         return "/tmp"
 
@@ -749,7 +752,7 @@ class _FakeReclaimAdapter:
     def emit_custom(self, session_id, type_, **data):
         pass
 
-    async def send_message(self, session_id, text):
+    async def send_message(self, session_id, text, attachments=(), *, client_action_id=None):
         raise NotImplementedError
 
     async def interrupt(self, session_id):
@@ -3206,9 +3209,10 @@ async def test_a_session_that_runs_is_not_reported_as_failed_when_noting_it_fail
         # The next thing the phone hears is about its message, not that the start failed.
         await phone.send_action({"kind": "send_message", "session_id": started["session_id"], "text": "hello"})
         assert (await phone.next_event())["type"] == "user_message"
-        # And the session can still be resumed after a restart.
-        record = session_registry.get_session(started["session_id"], daemon.session_registry_path)
-        assert record is not None
+        # And the session can still be resumed after a restart. That is noted beside the events the phone gets.
+        await _wait_until(
+            lambda: session_registry.get_session(started["session_id"], daemon.session_registry_path) is not None
+        )
     finally:
         await phone.close()
 
@@ -3295,7 +3299,8 @@ async def test_list_active_sessions_labels_an_observed_codex_session_correctly(
     today = datetime.now().date()
     day_dir = codex_sessions_dir / today.strftime("%Y") / today.strftime("%m") / today.strftime("%d")
     day_dir.mkdir(parents=True)
-    (day_dir / "rollout-observed-codex.jsonl").touch()
+    first_line = {"type": "session_meta", "payload": {"originator": "some_client"}}
+    (day_dir / "rollout-observed-codex.jsonl").write_text(json.dumps(first_line) + "\n")
 
     observe_adapter = ObserveAdapter(
         projects_dir=str(projects_dir),
@@ -4754,7 +4759,7 @@ async def test_set_session_auto_approve_overrides_just_that_one_observed_session
         response = await _send_hook_async(
             daemon.observe_adapter.socket_path,
             "PermissionRequest",
-            {"session_id": "session-live", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "pytest"}},
+            {"session_id": "session-live", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "git status"}},
         )
         assert response == {"permissionDecision": "allow", "permissionDecisionReason": ""}
 

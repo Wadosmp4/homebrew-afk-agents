@@ -319,38 +319,26 @@ async def test_the_end_of_a_turn_is_announced_from_the_transcript_once(adapter, 
 
 
 @pytest.mark.asyncio
-async def test_subscribe_drains_any_already_queued_event_behind_a_terminating_error(adapter, tmp_path):
-    """Code-review fix (whole-codebase SOLID/DRY audit): subscribe() used to
-    return the instant it yielded a terminal "session_ended"/"error" event,
-    silently orphaning anything already sitting in the queue behind it -
-    the same live bug already found and fixed in CodexAdapter (for its own
-    trigger scenario) and SDKAdapter, now shared via drain_session_events
-    (companion/adapters/base.py). This proves ObserveAdapter's copy uses it
-    too."""
+async def test_a_subscription_outlives_an_error_and_ends_after_what_is_behind_the_end(adapter, tmp_path):
+    """An error is a failed turn, and the session goes on. The end of the session is the end of the subscription, but the
+    daemon may have added an event in answer to one just before it."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
-    transcript = project_dir / "session-abc.jsonl"
-    transcript.touch()
+    (project_dir / "session-abc.jsonl").touch()
     await _wait_until(lambda: "session-abc" in adapter.discover_sessions())
-
-    events = adapter.subscribe("session-abc")
-    await events.__anext__()  # session_started
-
     session = adapter._sessions["session-abc"]
     session.emit("error", message="boom")
-    # Simulates a reactive handler's own synchronous append to this same
-    # session's queue - already queued by the time subscribe()'s
-    # post-"error" check runs.
     session.emit("waiting_for_input", subtype="test")
+    session.emit("session_ended", reason="completed")
+    session.emit("session_digest", available=False)
 
-    error_event = await asyncio.wait_for(events.__anext__(), timeout=1)
-    assert error_event.type == "error"
+    seen = await asyncio.wait_for(_types_until_the_end(adapter.subscribe("session-abc")), timeout=1)
 
-    drained_event = await asyncio.wait_for(events.__anext__(), timeout=1)
-    assert drained_event.type == "waiting_for_input"
+    assert seen[-4:] == ["error", "waiting_for_input", "session_ended", "session_digest"]
 
-    with pytest.raises(StopAsyncIteration):
-        await asyncio.wait_for(events.__anext__(), timeout=1)
+
+async def _types_until_the_end(events) -> list[str]:
+    return [event.type async for event in events]
 
 
 @pytest.mark.asyncio
@@ -393,6 +381,164 @@ async def test_tool_result_duration_computed_from_entry_timestamps(adapter, tmp_
     result_event = await events.__anext__()
 
     assert result_event.data["duration_ms"] == pytest.approx(2500, abs=1)
+
+
+def _user(content, **fields) -> dict:
+    return {"type": "user", "message": {"role": "user", "content": content}, **fields}
+
+
+def _assistant(text, stop_reason=None, **fields) -> dict:
+    content = [{"type": "text", "text": text}]
+    return {"type": "assistant", "message": {"role": "assistant", "stop_reason": stop_reason, "content": content}, **fields}
+
+
+async def _seen_in(tmp_path, agent, lines, *, opened=True) -> list[tuple[str, str]]:
+    """What a watched session sends for these lines, as (type, text)."""
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    adapter = ObserveAdapter(
+        projects_dir=str(tmp_path / "p"), codex_sessions_dir=str(tmp_path / "c"), socket_path=_short_socket_path(),
+        tail_poll_interval=FAST_POLL,
+    )
+    session = adapter._get_or_create("s1", agent=agent)
+    if opened:
+        session.mark_opened()
+    tail = asyncio.create_task(adapter._tail_file(transcript, session))
+    await asyncio.sleep(FAST_POLL * 3)
+    tail.cancel()
+    sent = [session.events.get_nowait() for _ in range(session.events.qsize())]
+    return [(e.type, e.data.get("text") or e.data.get("message")) for e in sent]
+
+
+# The lines below have the shapes Claude Code 2.1.358 and Codex 0.147 write.
+
+
+async def test_a_turn_stopped_in_the_terminal_is_over(tmp_path):
+    stopped = _user([{"type": "text", "text": "[Request interrupted by user]"}])
+
+    seen = await _seen_in(tmp_path, "claude", [_user("go"), _assistant("On it"), stopped])
+
+    assert seen == [("user_message", "go"), ("assistant_message", "On it"), ("waiting_for_input", None)]
+
+
+async def test_a_turn_the_api_refused_is_over(tmp_path):
+    refused = _assistant("API Error: 400 no", "stop_sequence", isApiErrorMessage=True, error="unknown")
+
+    seen = await _seen_in(tmp_path, "claude", [_user("go"), refused])
+
+    assert seen == [("user_message", "go"), ("assistant_message", "API Error: 400 no"), ("waiting_for_input", None)]
+
+
+async def test_an_answer_cut_at_the_token_limit_is_not_the_end_of_the_turn(tmp_path):
+    """Claude Code tells Claude to go on, in words of its own that the user never typed."""
+    go_on = _user("Output token limit hit. Resume directly", isMeta=True)
+    lines = [_user("go"), _assistant("part one", "max_tokens"), go_on, _assistant("part two", "end_turn")]
+
+    seen = await _seen_in(tmp_path, "claude", lines)
+
+    assert seen == [
+        ("user_message", "go"), ("assistant_message", "part one"), ("assistant_message", "part two"),
+        ("waiting_for_input", None),
+    ]
+
+
+async def test_a_command_claude_code_carries_out_itself_starts_no_turn(tmp_path):
+    lines = [
+        _user("<local-command-caveat>The command below was run directly</local-command-caveat>", isMeta=True),
+        _user("<command-name>/usage</command-name>\n<command-args></command-args>"),
+        _user("<local-command-stdout>Set model</local-command-stdout>"),
+    ]
+
+    assert await _seen_in(tmp_path, "claude", lines) == []
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+async def test_a_turn_stopped_at_the_computer_is_not_reported_to_someone_who_never_opened_the_session(tmp_path, agent):
+    lines = {
+        "claude": [_user("go"), _user([{"type": "text", "text": "[Request interrupted by user for tool use]"}])],
+        "codex": [_codex_event("user_message", message="go"), _codex_event("turn_aborted", reason="interrupted")],
+    }[agent]
+
+    assert await _seen_in(tmp_path, agent, lines, opened=False) == []
+
+
+def _codex_event(kind, **fields) -> dict:
+    return {"type": "event_msg", "payload": {"type": kind, **fields}}
+
+
+def _codex_message(role, text) -> dict:
+    kind = "output_text" if role == "assistant" else "input_text"
+    return {"type": "response_item", "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}}
+
+
+@pytest.mark.parametrize(
+    "end, reported",
+    [
+        (_codex_event("task_complete", last_agent_message="done"), ("waiting_for_input", None)),
+        (_codex_event("turn_aborted", reason="interrupted"), ("waiting_for_input", None)),
+        (_codex_event("task_complete", error={"message": "bad request", "codex_error_info": "other"}), ("error", "bad request")),
+    ],
+)
+async def test_a_watched_codex_turn_ends_and_shows_only_what_the_user_typed(tmp_path, end, reported):
+    lines = [
+        _codex_event("task_started", turn_id="t1"),
+        _codex_message("developer", "<permissions instructions>"),
+        _codex_message("user", "# AGENTS.md instructions for /repo"),
+        _codex_message("user", "<environment_context>"),
+        _codex_message("user", "fix it"),
+        _codex_event("user_message", message="fix it", images=[]),
+        _codex_event("agent_message", message="done"),
+        _codex_message("assistant", "done"),
+        end,
+    ]
+
+    seen = await _seen_in(tmp_path, "codex", lines)
+
+    assert seen == [("user_message", "fix it"), ("assistant_message", "done"), reported]
+
+
+@pytest.mark.parametrize("originator, watched", [("codex_python_sdk", False), ("codex-tui", True)])
+async def test_a_codex_session_this_companion_runs_is_not_watched_as_well(tmp_path, originator, watched):
+    codex_sessions_dir = tmp_path / "codex-sessions"
+    day_dir, ts = _today_codex_day_dir(codex_sessions_dir)
+    day_dir.mkdir(parents=True)
+    adapter = ObserveAdapter(
+        projects_dir=str(tmp_path / "p"), codex_sessions_dir=str(codex_sessions_dir), socket_path=_short_socket_path(),
+        watch_poll_interval=FAST_POLL, tail_poll_interval=FAST_POLL,
+    )
+    await adapter.start()
+    try:
+        transcript = day_dir / f"rollout-{ts}-0199.jsonl"
+        transcript.touch()  # its first line can come a moment after the file
+        await asyncio.sleep(FAST_POLL * 5)
+        assert adapter.discover_sessions() == []
+        _begin_codex_transcript(transcript, originator)
+        await asyncio.sleep(FAST_POLL * 10)
+        assert adapter.discover_sessions() == ([transcript.stem] if watched else [])
+    finally:
+        await adapter.stop()
+
+
+async def test_a_transcript_that_was_written_anew_and_shorter_is_followed_on(tmp_path):
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_text(json.dumps(_user("a long first message " * 20)) + "\n")
+    adapter = ObserveAdapter(
+        projects_dir=str(tmp_path / "p"), codex_sessions_dir=str(tmp_path / "c"), socket_path=_short_socket_path(),
+        tail_poll_interval=FAST_POLL,
+    )
+    session = adapter._get_or_create("s1")
+    session.mark_opened()
+    tail = asyncio.create_task(adapter._tail_file(transcript, session, transcript.stat().st_size))
+    try:
+        await asyncio.sleep(FAST_POLL * 3)
+        transcript.write_text(json.dumps(_user("kept")) + "\n")
+        await asyncio.sleep(FAST_POLL * 5)
+        _write_line(transcript, _user("next"))
+        event = await asyncio.wait_for(session.events.get(), timeout=2)
+    finally:
+        tail.cancel()
+
+    assert event.data["text"] == "next"
 
 
 @pytest.mark.asyncio
@@ -626,7 +772,7 @@ async def test_auto_approve_policy_allows_an_allowlisted_command_without_a_phone
         response = await _send_hook_async(
             a.socket_path,
             "PermissionRequest",
-            {"session_id": "session-auto", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "pytest"}},
+            {"session_id": "session-auto", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "git status"}},
         )
         assert response == {"permissionDecision": "allow", "permissionDecisionReason": ""}
 
@@ -1234,6 +1380,11 @@ async def test_set_session_auto_approve_emits_a_confirmation_event_once_opened(a
 # projects_dir tests above, via the new codex_sessions_dir constructor param.
 
 
+def _begin_codex_transcript(path, originator="some_client") -> None:
+    """The first line of every Codex transcript, which names the program that ran the session."""
+    _write_line(path, {"type": "session_meta", "payload": {"originator": originator}})
+
+
 def _today_codex_day_dir(codex_sessions_dir):
     """Code-review fix: _codex_candidate_date_dirs() (observe_adapter.py)
     only globs a trailing window from *today* - a hardcoded past-dated
@@ -1261,7 +1412,7 @@ async def test_discovers_a_codex_rollout_transcript_and_tags_it_agent_codex(tmp_
     day_dir, ts = _today_codex_day_dir(codex_sessions_dir)
     day_dir.mkdir(parents=True)
     transcript = day_dir / f"rollout-{ts}-abc123.jsonl"
-    transcript.touch()
+    _begin_codex_transcript(transcript)
 
     a = ObserveAdapter(
         projects_dir=str(projects_dir),
@@ -1286,19 +1437,13 @@ async def test_discovers_a_codex_rollout_transcript_and_tags_it_agent_codex(tmp_
 
 @pytest.mark.asyncio
 async def test_codex_session_content_normalizes_user_and_assistant_messages(tmp_path):
-    """Best-effort parsing of a rollout line's response_item wrapping
-    (session's own comment on _normalize_codex_line explains this mapping
-    is not hands-on verified against a real Codex install - none was
-    available in this dev environment). This test pins down the shape this
-    adapter expects so a future correction against a real transcript has a
-    regression test to update alongside the parser."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     codex_sessions_dir = tmp_path / "codex-sessions"
     day_dir, ts = _today_codex_day_dir(codex_sessions_dir)
     day_dir.mkdir(parents=True)
     transcript = day_dir / f"rollout-{ts}-def456.jsonl"
-    transcript.touch()
+    _begin_codex_transcript(transcript)
 
     a = ObserveAdapter(
         projects_dir=str(projects_dir),
@@ -1325,7 +1470,7 @@ async def test_codex_session_content_normalizes_user_and_assistant_messages(tmp_
 
         _write_line(
             transcript,
-            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "hi"}},
         )
         user_event = await events.__anext__()
         assert user_event.type == "user_message"
@@ -1377,7 +1522,7 @@ async def test_claude_code_and_codex_discovery_coexist_without_interfering(tmp_p
     day_dir, ts = _today_codex_day_dir(codex_sessions_dir)
     day_dir.mkdir(parents=True)
     codex_transcript = day_dir / f"rollout-{ts}-ghi789.jsonl"
-    codex_transcript.touch()
+    _begin_codex_transcript(codex_transcript)
 
     a = ObserveAdapter(
         projects_dir=str(projects_dir),
@@ -1437,7 +1582,7 @@ async def test_a_codex_transcript_from_yesterday_is_still_discovered(tmp_path):
     day_dir.mkdir(parents=True)
     ts = yesterday.strftime("%Y-%m-%dT23-59-00")
     transcript = day_dir / f"rollout-{ts}-jkl012.jsonl"
-    transcript.touch()
+    _begin_codex_transcript(transcript)
 
     a = ObserveAdapter(
         projects_dir=str(projects_dir),
@@ -1477,7 +1622,7 @@ async def test_a_full_claude_budget_does_not_starve_codex_discovery(tmp_path):
     codex_sessions_dir = tmp_path / "codex-sessions"
     day_dir, ts = _today_codex_day_dir(codex_sessions_dir)
     day_dir.mkdir(parents=True)
-    (day_dir / f"rollout-{ts}-mno345.jsonl").touch()
+    _begin_codex_transcript(day_dir / f"rollout-{ts}-mno345.jsonl")
 
     a = ObserveAdapter(
         projects_dir=str(projects_dir),
