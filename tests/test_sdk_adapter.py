@@ -1350,6 +1350,7 @@ async def test_what_a_subagent_thinks_and_says_is_not_sent_as_claudes_own(adapte
 
     call = await _next_within(events)
     assert (call.type, call.data["tool_use_id"]) == ("tool_call", "toolu-inner")  # what it does still shows
+    assert call.data["parent_tool_use_id"] == "toolu-parent"  # and is known to be its own
     thought = await _next_within(events)
     assert (thought.type, thought.data["text"]) == ("thought", "top level")
     reply = await _next_within(events)
@@ -1468,6 +1469,23 @@ def test_a_status_event_arriving_mid_thought_does_not_shorten_it(clock, type_):
     session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
 
     assert _drain(session)[-1].data["duration_ms"] == pytest.approx(40_000)
+
+
+def test_what_a_subagent_does_meanwhile_does_not_shorten_a_thought(clock):
+    session = _bare_session()
+    clock.now = 2000.0
+    session.emit("user_message", text="go")
+    clock.now = 2030.0
+    inner = ToolUseBlock(id="inner", name="Bash", input={"command": "ls"})
+    session._handle_message(AssistantMessage(content=[inner], model="claude", parent_tool_use_id="toolu-parent"))
+    clock.now = 2050.0
+    result = ToolResultBlock(tool_use_id="inner", content="ok", is_error=False)
+    session._handle_message(UserMessage(content=[result], parent_tool_use_id="toolu-parent"))
+    clock.now = 2060.0
+
+    session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
+
+    assert _drain(session)[-1].data["duration_ms"] == pytest.approx(60_000)
 
 
 def test_a_second_thought_in_one_message_measures_from_the_first(clock):
@@ -2125,14 +2143,90 @@ async def _assert_nothing_more(adapter) -> None:
     """Nothing further has been emitted (looks at the session's queue: timing out a read on the event
     generator would end it)."""
     await asyncio.sleep(0.2)
-    assert adapter._sessions["s1"].events.empty()
+    assert [e for e in _drain(adapter._sessions["s1"]) if not _only_tasks_left(e)] == []
+
+
+def _only_tasks_left(event) -> bool:
+    """The quiet word to the phone that a turn is over but for its tasks; it has a test of its own."""
+    return event.type == "task_update" and event.data["phase"] == "turn_ended"
+
+
+async def _next_report(events):
+    while _only_tasks_left(event := await asyncio.wait_for(events.__anext__(), timeout=2)):
+        pass
+    return event
 
 
 async def _types_until_quiet(events, count: int) -> list[str]:
-    seen = []
-    for _ in range(count):
-        seen.append((await asyncio.wait_for(events.__anext__(), timeout=2)).type)
-    return seen
+    return [(await _next_report(events)).type for _ in range(count)]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_ends_with_a_task_running_says_so_while_the_wait_is_held(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(_task_started("t1"))
+    client.push(AssistantMessage(content=[TextBlock(text="It is running.")], model="claude"))
+    client.push(_result_message({}))
+
+    seen = [await _next_within(events) for _ in range(3)]
+    assert [(e.type, e.data.get("phase")) for e in seen] == [
+        ("task_update", "started"), ("assistant_message", None), ("task_update", "turn_ended"),
+    ]
+    assert "task_id" not in seen[-1].data
+
+
+@pytest.mark.asyncio
+async def test_a_turn_claude_starts_itself_is_not_ended_by_the_wait_of_the_turn_before(adapter):
+    """Claude goes on by itself when one of its tasks finishes. The phone takes "waiting for input" as proof that a
+    question was dealt with, so the held one of the earlier turn must not go out while this turn asks something."""
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    client.push(_task_started("t1"))
+    client.push(_task_started("t2"))
+    client.push(_result_message({}))
+    client.push(_task_done("t1"))
+    await _types_until_quiet(events, 3)
+
+    ask = ToolUseBlock(id="q1", name="AskUserQuestion", input={"questions": []})
+    client.push(AssistantMessage(content=[ask], model="claude"))
+    client.push(_task_done("t2"))
+    assert await _types_until_quiet(events, 2) == ["tool_call", "task_update"]
+    await _assert_nothing_more(adapter)
+
+    client.push(_result_message({}))
+    assert await _types_until_quiet(events, 1) == ["waiting_for_input"]
+
+
+def test_only_a_subagents_calls_and_results_name_the_call_that_started_it():
+    session = _bare_session()
+    for parent in ("toolu-parent", None):
+        call = ToolUseBlock(id="c1", name="Bash", input={"command": "ls"})
+        result = ToolResultBlock(tool_use_id="c1", content="ok", is_error=False)
+        session._handle_message(AssistantMessage(content=[call], model="claude", parent_tool_use_id=parent))
+        session._handle_message(UserMessage(content=[result], parent_tool_use_id=parent))
+    parents = [event.data.get("parent_tool_use_id", "absent") for event in _drain(session)]
+    assert parents == ["toolu-parent", "toolu-parent", "absent", "absent"]
+
+
+@pytest.mark.asyncio
+async def test_a_subagents_own_message_does_not_drop_the_held_wait(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    client.push(_task_started("t1"))
+    client.push(_result_message({}))
+    inner = ToolUseBlock(id="inner", name="Bash", input={"command": "ls"})
+    client.push(AssistantMessage(content=[inner], model="claude", parent_tool_use_id="tool-t1"))
+    client.push(_task_done("t1"))
+
+    assert await _types_until_quiet(events, 4) == ["task_update", "tool_call", "task_update", "waiting_for_input"]
 
 
 @pytest.mark.asyncio
@@ -2185,7 +2279,7 @@ async def test_a_task_that_never_reports_its_end_does_not_hold_waiting_for_input
     assert await _types_until_quiet(events, 1) == ["task_update"]
 
     # Silence from the task: it is written off, the phone is told it is over, and the turn's end is announced.
-    expired = await asyncio.wait_for(events.__anext__(), timeout=2)
+    expired = await _next_report(events)
     assert (expired.type, expired.data["task_id"], expired.data["phase"], expired.data["status"]) == (
         "task_update", "t1", "notification", "expired",
     )

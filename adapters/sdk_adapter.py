@@ -139,6 +139,11 @@ def trim_thought_text(text: str) -> str:
     return head.rstrip() + THOUGHT_TRIMMED_MARK
 
 
+def _parent_field(parent_tool_use_id: Optional[str]) -> dict[str, str]:
+    """Marks what a subagent did with the call that started it, so the phone can tell it from Claude's own steps."""
+    return {} if parent_tool_use_id is None else {"parent_tool_use_id": parent_tool_use_id}
+
+
 # How long background tasks may stay silent before a held-back "waiting for input" is announced anyway.
 STALE_TASK_SECONDS = 600.0
 
@@ -1069,6 +1074,8 @@ class _Session:
         if self.active_tasks:
             self.deferred_waiting = subtype
             self._arm_stale_timer(STALE_TASK_SECONDS)
+            # Without this the phone cannot tell Claude working on from everyone waiting for the task.
+            self.emit("task_update", phase="turn_ended")
         else:
             self.deferred_waiting = None
             self.emit("waiting_for_input", subtype=subtype)
@@ -1119,10 +1126,24 @@ class _Session:
         self.release_deferred_waiting()
 
     def _handle_message(self, message: Any) -> None:
+        if getattr(message, "parent_tool_use_id", None) is None:
+            self._forward_message(message)
+            return
+        # What a subagent does goes on beside Claude's own thinking, so it does not start the next thought's time over.
+        last_step_at = self.last_step_at
+        self._forward_message(message)
+        self.last_step_at = last_step_at
+
+    def _forward_message(self, message: Any) -> None:
         if isinstance(message, AssistantMessage):
             # A subagent answers Claude, not the user. Sent on, its words would read as Claude's own, and the phone
             # takes a reply as proof that a question still waiting for the user was answered.
             is_claudes_own = message.parent_tool_use_id is None
+            if is_claudes_own:
+                # Claude goes on by itself when a task it started finishes. That turn announces its own end, and the
+                # one held back for the turn before would be taken as the end of this one.
+                self.deferred_waiting = None
+                self._cancel_stale_timer()
             for block in message.content:
                 if isinstance(block, ThinkingBlock):
                     if is_claudes_own:
@@ -1137,16 +1158,22 @@ class _Session:
                         self.emit("assistant_message", text=block.text)
                 elif isinstance(block, ToolUseBlock):
                     self.tool_started_at[block.id] = monotonic()
-                    self.emit("tool_call", tool_use_id=block.id, tool=block.name, input=block.input)
+                    self.emit(
+                        "tool_call",
+                        tool_use_id=block.id,
+                        tool=block.name,
+                        input=block.input,
+                        **_parent_field(message.parent_tool_use_id),
+                    )
                 elif isinstance(block, ToolResultBlock):
-                    self._handle_tool_result(block)
+                    self._handle_tool_result(block, message.parent_tool_use_id)
         elif isinstance(message, UserMessage):
             # The SDK parses a tool's result into a user-type message, so this is where results reach us. A
             # plain-text user message (an echoed prompt) is a string and carries no result blocks.
             if isinstance(message.content, list):
                 for block in message.content:
                     if isinstance(block, ToolResultBlock):
-                        self._handle_tool_result(block)
+                        self._handle_tool_result(block, message.parent_tool_use_id)
         elif isinstance(message, ResultMessage):
             if message.is_error:
                 too_old = cli_too_old_message(message.result)
@@ -1283,7 +1310,7 @@ class _Session:
         if info.rate_limit_type is not None:
             self.rate_limit_estimator.record_real_reading(info.rate_limit_type, info.utilization)
 
-    def _handle_tool_result(self, block: ToolResultBlock) -> None:
+    def _handle_tool_result(self, block: ToolResultBlock, parent_tool_use_id: Optional[str] = None) -> None:
         started_at = self.tool_started_at.pop(block.tool_use_id, None)
         duration_ms = (monotonic() - started_at) * 1000 if started_at is not None else None
         self.emit(
@@ -1292,4 +1319,5 @@ class _Session:
             content=truncate_tool_result_content(block.content),
             is_error=bool(block.is_error),
             duration_ms=duration_ms,
+            **_parent_field(parent_tool_use_id),
         )
