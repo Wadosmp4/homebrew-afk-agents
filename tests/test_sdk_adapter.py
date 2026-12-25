@@ -12,12 +12,18 @@ real contract.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import sys
+import threading
 
 import pytest
 from claude_agent_sdk import (
     AssistantMessage,
+    SystemMessage,
     CLIConnectionError,
+    CLINotFoundError,
+    ProcessError,
     RateLimitEvent,
     RateLimitInfo,
     ResultMessage,
@@ -26,11 +32,21 @@ from claude_agent_sdk import (
     TaskStartedMessage,
     TaskUpdatedMessage,
     TextBlock,
+    ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
 )
 
-from companion.adapters.sdk_adapter import SDKAdapter, cli_too_old_message, context_reading_is_free
+from companion.adapters import sdk_adapter as sdk_adapter_module
+from companion.adapters.sdk_adapter import (
+    MAX_THOUGHT_TEXT_CHARS,
+    SDKAdapter,
+    _Session,
+    cli_too_old_message,
+    context_reading_is_free,
+)
+from companion.rate_limit_estimator import RateLimitEstimator
 
 
 class FakeSDKClient:
@@ -885,6 +901,104 @@ async def test_task_started_message_produces_a_task_update_event(adapter):
 
 
 @pytest.mark.asyncio
+async def test_task_started_forwards_the_task_type_when_the_sdk_reports_one(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    client.push(
+        TaskStartedMessage(
+            subtype="task_started",
+            data={},
+            task_id="task-1",
+            description="npm test",
+            uuid="u1",
+            session_id="s1",
+            tool_use_id="tool-1",
+            task_type="local_bash",
+        )
+    )
+    event = await events.__anext__()
+    assert event.data["task_type"] == "local_bash"
+    # The fields an older phone reads are unchanged.
+    assert event.data["phase"] == "started"
+    assert event.data["task_id"] == "task-1"
+    assert event.data["description"] == "npm test"
+    assert event.data["tool_use_id"] == "tool-1"
+
+
+@pytest.mark.asyncio
+async def test_task_started_without_a_task_type_sends_no_task_type_key(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    client.push(_task_started("task-1"))
+    event = await events.__anext__()
+    assert event.data["phase"] == "started"
+    assert "task_type" not in event.data
+
+
+@pytest.mark.asyncio
+async def test_task_started_from_an_sdk_whose_message_lacks_task_type_does_not_raise(adapter):
+    """claude-agent-sdk is allowed from 0.2.0, whose task-start message has no task_type attribute at all."""
+
+    class OldSdkTaskStarted(TaskStartedMessage):
+        def __getattribute__(self, name):
+            if name == "task_type":
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    client.push(
+        OldSdkTaskStarted(
+            subtype="task_started", data={}, task_id="task-1", description="Reviewing", uuid="u1",
+            session_id="s1", tool_use_id="tool-1",
+        )
+    )
+    event = await events.__anext__()
+    assert event.data["phase"] == "started"
+    assert event.data["task_id"] == "task-1"
+    assert "task_type" not in event.data
+
+
+@pytest.mark.asyncio
+async def test_task_progress_still_feeds_the_rate_limit_estimator_after_a_typed_start(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    recorded = []
+    adapter._rate_limit_estimator.record_task_usage = lambda task_id, usage: recorded.append((task_id, usage))
+
+    client.push(
+        TaskStartedMessage(
+            subtype="task_started", data={}, task_id="task-1", description="Reviewing", uuid="u1",
+            session_id="s1", tool_use_id="tool-1", task_type="local_agent",
+        )
+    )
+    client.push(
+        TaskProgressMessage(
+            subtype="task_progress", data={}, task_id="task-1", description="Still reviewing",
+            usage={"total_tokens": 100, "tool_uses": 3, "duration_ms": 5000}, uuid="u2",
+            session_id="s1", tool_use_id="tool-1",
+        )
+    )
+    started = await events.__anext__()
+    progress = await events.__anext__()
+    assert started.data["task_type"] == "local_agent"
+    assert "task_type" not in progress.data
+    assert recorded == [("task-1", {"total_tokens": 100, "tool_uses": 3, "duration_ms": 5000})]
+
+
+@pytest.mark.asyncio
 async def test_task_progress_message_produces_a_task_update_event(adapter):
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
@@ -1008,12 +1122,17 @@ async def test_stop_task_returns_false_when_a_racing_end_session_already_disconn
         assert await adapter.stop_task("s1", "task-1") is False
 
 
+async def _next_within(events):
+    """The next event, or a failure instead of a hang when none arrives."""
+    return await asyncio.wait_for(events.__anext__(), timeout=3)
+
+
 @pytest.mark.asyncio
 async def test_tool_call_and_result_produce_events_with_duration(adapter):
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
-    await events.__anext__()  # session_started
+    await _next_within(events)  # session_started
 
     client.push(
         AssistantMessage(
@@ -1021,22 +1140,114 @@ async def test_tool_call_and_result_produce_events_with_duration(adapter):
             model="claude",
         )
     )
-    call_event = await events.__anext__()
+    call_event = await _next_within(events)
     assert call_event.type == "tool_call"
     assert call_event.data["tool"] == "Read"
     assert call_event.data["tool_use_id"] == "tool-1"
 
+    # The SDK delivers a tool's result as a user-type message, not inside an assistant message.
+    client.push(
+        UserMessage(content=[ToolResultBlock(tool_use_id="tool-1", content="file contents", is_error=False)])
+    )
+    result_event = await _next_within(events)
+    assert result_event.type == "tool_result"
+    assert result_event.data["tool_use_id"] == "tool-1"
+    assert result_event.data["content"] == "file contents"
+    assert result_event.data["is_error"] is False
+    assert result_event.data["duration_ms"] is not None
+    assert result_event.data["duration_ms"] >= 0
+    assert "tool-1" not in adapter._sessions["s1"].tool_started_at
+
+
+@pytest.mark.asyncio
+async def test_error_result_in_a_user_message_keeps_the_error_flag(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(UserMessage(content=[ToolResultBlock(tool_use_id="tool-1", content="boom", is_error=True)]))
+    result_event = await _next_within(events)
+    assert result_event.type == "tool_result"
+    assert result_event.data["is_error"] is True
+
+
+@pytest.mark.asyncio
+async def test_result_for_an_unseen_call_has_no_duration(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(UserMessage(content=[ToolResultBlock(tool_use_id="never-seen", content="late", is_error=False)]))
+    result_event = await _next_within(events)
+    assert result_event.type == "tool_result"
+    assert result_event.data["tool_use_id"] == "never-seen"
+    assert result_event.data["duration_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_user_message_with_plain_text_emits_nothing(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(UserMessage(content="an echoed prompt"))
+    client.push(AssistantMessage(content=[TextBlock(text="after")], model="claude"))
+    next_event = await _next_within(events)
+    assert next_event.type == "assistant_message"
+    assert next_event.data["text"] == "after"
+
+
+@pytest.mark.asyncio
+async def test_results_in_a_user_message_each_emit_in_order(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
     client.push(
         AssistantMessage(
-            content=[ToolResultBlock(tool_use_id="tool-1", content="file contents", is_error=False)],
+            content=[
+                ToolUseBlock(id="a", name="Read", input={}),
+                ToolUseBlock(id="b", name="Read", input={}),
+            ],
             model="claude",
         )
     )
-    result_event = await events.__anext__()
+    await _next_within(events)
+    await _next_within(events)
+    client.push(
+        UserMessage(
+            content=[
+                ToolResultBlock(tool_use_id="b", content="two", is_error=False),
+                ToolResultBlock(tool_use_id="a", content="one", is_error=False),
+            ]
+        )
+    )
+    first = await _next_within(events)
+    second = await _next_within(events)
+    assert [first.data["tool_use_id"], second.data["tool_use_id"]] == ["b", "a"]
+    assert adapter._sessions["s1"].tool_started_at == {}
+
+
+@pytest.mark.asyncio
+async def test_result_inside_an_assistant_message_still_emits(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(
+        AssistantMessage(
+            content=[ToolResultBlock(tool_use_id="tool-2", content="inline", is_error=False)],
+            model="claude",
+        )
+    )
+    result_event = await _next_within(events)
     assert result_event.type == "tool_result"
-    assert result_event.data["tool_use_id"] == "tool-1"
-    assert result_event.data["duration_ms"] is not None
-    assert result_event.data["duration_ms"] >= 0
+    assert result_event.data["tool_use_id"] == "tool-2"
 
 
 @pytest.mark.asyncio
@@ -1047,25 +1258,262 @@ async def test_large_tool_result_content_is_truncated(adapter):
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
-    await events.__anext__()  # session_started
+    await _next_within(events)  # session_started
 
     client.push(
         AssistantMessage(
             content=[ToolUseBlock(id="tool-1", name="Bash", input={"command": "pytest"})], model="claude"
         )
     )
-    await events.__anext__()  # tool_call
+    await _next_within(events)  # tool_call
 
     huge_output = "PASS\n" * 5000  # well over the truncation threshold
-    client.push(
-        AssistantMessage(
-            content=[ToolResultBlock(tool_use_id="tool-1", content=huge_output, is_error=False)], model="claude"
-        )
-    )
-    result_event = await events.__anext__()
+    client.push(UserMessage(content=[ToolResultBlock(tool_use_id="tool-1", content=huge_output, is_error=False)]))
+    result_event = await _next_within(events)
 
     assert len(result_event.data["content"]) < len(huge_output)
     assert "truncated" in result_event.data["content"]
+
+
+def _thinking(text: str = "Let me look at the config.") -> ThinkingBlock:
+    return ThinkingBlock(thinking=text, signature="sig-never-sent")
+
+
+@pytest.mark.asyncio
+async def test_a_thinking_block_is_emitted_before_the_tool_call_of_the_same_message(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(
+        AssistantMessage(
+            content=[_thinking(), ToolUseBlock(id="t1", name="Read", input={})],
+            model="claude",
+        )
+    )
+    thought = await _next_within(events)
+    call = await _next_within(events)
+
+    assert (thought.type, call.type) == ("thought", "tool_call")
+    assert thought.data["text"] == "Let me look at the config."
+    assert set(thought.data) == {"text", "duration_ms"}  # the signature is never sent
+
+
+@pytest.mark.asyncio
+async def test_a_thinking_block_with_empty_text_still_emits_a_thought(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(AssistantMessage(content=[_thinking("")], model="claude"))
+    thought = await _next_within(events)
+
+    assert thought.type == "thought"
+    assert thought.data["text"] == ""
+    assert thought.data["duration_ms"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_two_thinking_blocks_in_one_message_emit_two_thoughts_and_the_second_is_near_instant(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(AssistantMessage(content=[_thinking("first"), _thinking("second")], model="claude"))
+    first = await _next_within(events)
+    second = await _next_within(events)
+
+    assert [first.data["text"], second.data["text"]] == ["first", "second"]
+    assert second.data["duration_ms"] < 100
+
+
+@pytest.mark.asyncio
+async def test_what_a_subagent_thinks_and_says_is_not_sent_as_claudes_own(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(
+        AssistantMessage(
+            content=[
+                _thinking("inside the subagent"),
+                TextBlock(text="subagent says hi"),
+                ToolUseBlock(id="toolu-inner", name="Bash", input={"command": "ls"}),
+            ],
+            model="claude",
+            parent_tool_use_id="toolu-parent",
+        )
+    )
+    client.push(AssistantMessage(content=[_thinking("top level"), TextBlock(text="Claude says hi")], model="claude"))
+
+    call = await _next_within(events)
+    assert (call.type, call.data["tool_use_id"]) == ("tool_call", "toolu-inner")  # what it does still shows
+    assert call.data["parent_tool_use_id"] == "toolu-parent"  # and is known to be its own
+    thought = await _next_within(events)
+    assert (thought.type, thought.data["text"]) == ("thought", "top level")
+    reply = await _next_within(events)
+    assert (reply.type, reply.data["text"]) == ("assistant_message", "Claude says hi")
+
+
+def test_thought_text_over_the_cap_is_trimmed_at_a_word_boundary_and_marked():
+    words = ("alpha " * 600).strip()  # well over the cap, every word 5 letters
+
+    event = _thought_from(words)
+
+    text = event.data["text"]
+    assert text.endswith("…")
+    assert len(text) <= MAX_THOUGHT_TEXT_CHARS
+    assert text[:-1].split(" ")[-1] == "alpha"  # never cut mid-word
+    assert words.startswith(text[:-1])
+
+
+def test_thought_text_with_no_spaces_over_the_cap_is_cut_at_the_cap_and_marked():
+    event = _thought_from("x" * (MAX_THOUGHT_TEXT_CHARS + 50))
+
+    assert event.data["text"] == "x" * (MAX_THOUGHT_TEXT_CHARS - 1) + "…"
+
+
+def test_thought_text_exactly_at_the_cap_is_untouched():
+    text = ("word " * 400)[:MAX_THOUGHT_TEXT_CHARS]
+    assert len(text) == MAX_THOUGHT_TEXT_CHARS
+
+    assert _thought_from(text).data["text"] == text
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _thought_from(text: str):
+    """Runs one assistant message holding one thinking block through a session and returns the thought emitted."""
+    session = _bare_session()
+    session._handle_message(AssistantMessage(content=[_thinking(text)], model="claude"))
+    return session.events.get_nowait()
+
+
+def _bare_session() -> _Session:
+    return _Session("s1", rate_limit_estimator=RateLimitEstimator())
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = _Clock()
+    monkeypatch.setattr("companion.adapters.sdk_adapter.monotonic", fake)
+    return fake
+
+
+def _drain(session) -> list:
+    out = []
+    while not session.events.empty():
+        out.append(session.events.get_nowait())
+    return out
+
+
+def test_a_first_thought_of_a_turn_measures_from_the_user_message(clock):
+    session = _bare_session()
+    clock.now = 2000.0
+    session.emit("user_message", text="go")
+    clock.now = 2003.5
+
+    session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
+
+    thought = _drain(session)[-1]
+    assert thought.type == "thought"
+    assert thought.data["duration_ms"] == pytest.approx(3500)
+
+
+def test_a_thought_after_a_tool_result_measures_from_that_result_not_the_call(clock):
+    session = _bare_session()
+    clock.now = 2000.0
+    session._handle_message(AssistantMessage(content=[ToolUseBlock(id="t1", name="Bash", input={})], model="claude"))
+    clock.now = 2010.0  # a ten second command
+    session._handle_message(UserMessage(content=[ToolResultBlock(tool_use_id="t1", content="ok", is_error=False)]))
+    clock.now = 2012.0
+
+    session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
+
+    thought = _drain(session)[-1]
+    assert thought.type == "thought"
+    assert thought.data["duration_ms"] == pytest.approx(2000)
+
+
+@pytest.mark.parametrize(
+    "type_",
+    [
+        "task_update",
+        "context_usage",
+        "rate_limit",
+        "rate_limit_estimate",
+        "session_model",
+        "session_permission_mode",
+        # Answers to what the phone asked for while Claude was thinking.
+        "git_status",
+        "project_files",
+        "session_digest",
+    ],
+)
+def test_a_status_event_arriving_mid_thought_does_not_shorten_it(clock, type_):
+    session = _bare_session()
+    clock.now = 2000.0
+    session.emit("user_message", text="go")
+    clock.now = 2039.0
+    session.emit(type_)
+    clock.now = 2040.0
+
+    session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
+
+    assert _drain(session)[-1].data["duration_ms"] == pytest.approx(40_000)
+
+
+def test_what_a_subagent_does_meanwhile_does_not_shorten_a_thought(clock):
+    session = _bare_session()
+    clock.now = 2000.0
+    session.emit("user_message", text="go")
+    clock.now = 2030.0
+    inner = ToolUseBlock(id="inner", name="Bash", input={"command": "ls"})
+    session._handle_message(AssistantMessage(content=[inner], model="claude", parent_tool_use_id="toolu-parent"))
+    clock.now = 2050.0
+    result = ToolResultBlock(tool_use_id="inner", content="ok", is_error=False)
+    session._handle_message(UserMessage(content=[result], parent_tool_use_id="toolu-parent"))
+    clock.now = 2060.0
+
+    session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
+
+    assert _drain(session)[-1].data["duration_ms"] == pytest.approx(60_000)
+
+
+def test_the_wait_for_a_task_is_no_part_of_the_thought_after_it(clock):
+    session = _bare_session()
+    clock.now = 2000.0
+    session.emit("assistant_message", text="A subagent is on it.")
+    clock.now = 2300.0
+    session._handle_message(_turn_opens())
+    clock.now = 2304.0
+
+    session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
+
+    assert _drain(session)[-1].data["duration_ms"] == pytest.approx(4_000)
+
+
+def test_a_second_thought_in_one_message_measures_from_the_first(clock):
+    session = _bare_session()
+    clock.now = 2000.0
+    session.emit("user_message", text="go")
+    clock.now = 2004.0
+
+    session._handle_message(AssistantMessage(content=[_thinking("a"), _thinking("b")], model="claude"))
+
+    first, second = _drain(session)[-2:]
+    assert first.data["duration_ms"] == pytest.approx(4000)
+    assert second.data["duration_ms"] == pytest.approx(0)
 
 
 @pytest.mark.asyncio
@@ -1710,14 +2158,186 @@ async def _assert_nothing_more(adapter) -> None:
     """Nothing further has been emitted (looks at the session's queue: timing out a read on the event
     generator would end it)."""
     await asyncio.sleep(0.2)
-    assert adapter._sessions["s1"].events.empty()
+    assert [e for e in _drain(adapter._sessions["s1"]) if not _only_tasks_left(e)] == []
+
+
+def _only_tasks_left(event) -> bool:
+    """The word to the phone that a turn is over but for its tasks, which has a test of its own."""
+    return event.type == "task_update" and event.data["phase"] == "turn_ended"
+
+
+async def _next_report(events):
+    while _only_tasks_left(event := await asyncio.wait_for(events.__anext__(), timeout=2)):
+        pass
+    return event
 
 
 async def _types_until_quiet(events, count: int) -> list[str]:
-    seen = []
-    for _ in range(count):
-        seen.append((await asyncio.wait_for(events.__anext__(), timeout=2)).type)
-    return seen
+    return [(await _next_report(events)).type for _ in range(count)]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_ends_with_a_task_running_says_so_while_the_wait_is_held(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(_task_started("t1"))
+    client.push(AssistantMessage(content=[TextBlock(text="It is running.")], model="claude"))
+    client.push(_result_message({}))
+
+    seen = [await _next_within(events) for _ in range(3)]
+    assert [(e.type, e.data.get("phase")) for e in seen] == [
+        ("task_update", "started"), ("assistant_message", None), ("task_update", "turn_ended"),
+    ]
+    assert "task_id" not in seen[-1].data
+
+
+@pytest.mark.asyncio
+async def test_a_turn_claude_starts_itself_is_not_ended_by_the_wait_of_the_turn_before(adapter):
+    """Claude goes on by itself when one of its tasks finishes. The phone takes "waiting for input" as proof that a
+    question was dealt with, so the held one of the earlier turn must not go out while this turn asks something."""
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    client.push(_task_started("t1"))
+    client.push(_task_started("t2"))
+    client.push(_result_message({}))
+    client.push(_task_done("t1"))
+    await _types_until_quiet(events, 3)
+
+    ask = ToolUseBlock(id="q1", name="AskUserQuestion", input={"questions": []})
+    client.push(AssistantMessage(content=[ask], model="claude"))
+    client.push(_task_done("t2"))
+    assert await _types_until_quiet(events, 2) == ["tool_call", "task_update"]
+    await _assert_nothing_more(adapter)
+
+    client.push(_result_message({}))
+    assert await _types_until_quiet(events, 1) == ["waiting_for_input"]
+
+
+def test_only_a_subagents_calls_and_results_name_the_call_that_started_it():
+    session = _bare_session()
+    for parent in ("toolu-parent", None):
+        call = ToolUseBlock(id="c1", name="Bash", input={"command": "ls"})
+        result = ToolResultBlock(tool_use_id="c1", content="ok", is_error=False)
+        session._handle_message(AssistantMessage(content=[call], model="claude", parent_tool_use_id=parent))
+        session._handle_message(UserMessage(content=[result], parent_tool_use_id=parent))
+    parents = [event.data.get("parent_tool_use_id", "absent") for event in _drain(session)]
+    assert parents == ["toolu-parent", "toolu-parent", "absent", "absent"]
+
+
+# The CLI opens every turn, whoever starts it, with this message.
+def _turn_opens():
+    return SystemMessage(subtype="init", data={"type": "system", "subtype": "init"})
+
+
+@pytest.mark.asyncio
+async def test_claude_going_on_when_its_task_is_done_never_reads_as_waiting(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    await adapter.send_message("s1", "review it")
+    client.push(_turn_opens())
+    client.push(_task_started("t1"))
+    client.push(_result_message({}))
+    client.push(_task_done("t1"))
+    await asyncio.sleep(0.1)
+    client.push(_turn_opens())
+    client.push(AssistantMessage(content=[TextBlock(text="It is fine.")], model="claude"))
+    client.push(_result_message({}))
+
+    seen = [await _next_within(events) for _ in range(7)]
+    assert [(e.type, e.data.get("phase")) for e in seen] == [
+        ("user_message", None),
+        ("task_update", "started"),
+        ("task_update", "turn_ended"),
+        ("task_update", "notification"),
+        ("task_update", "turn_started"),
+        ("assistant_message", None),
+        ("waiting_for_input", None),
+    ]
+    await asyncio.sleep(1.2)  # the wait held for the first turn is gone for good
+    assert _drain(adapter._sessions["s1"]) == []
+
+
+@pytest.mark.asyncio
+async def test_a_message_claude_takes_up_after_the_turn_it_was_sent_in_starts_a_turn(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    await adapter.send_message("s1", "one")
+    client.push(_turn_opens())
+    await adapter.send_message("s1", "two")
+    client.push(_result_message({}))
+    client.push(_turn_opens())
+    client.push(_result_message({}))
+
+    seen = [await _next_within(events) for _ in range(4)]
+    assert [(e.type, e.data.get("phase")) for e in seen] == [
+        ("user_message", None),
+        ("user_message", None),
+        ("task_update", "turn_started"),
+        ("waiting_for_input", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_message_claude_read_during_the_turn_does_not_hold_the_wait_for_good(adapter, monkeypatch):
+    monkeypatch.setattr("companion.adapters.sdk_adapter.CARRY_ON_SECONDS", 0.1)
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    await adapter.send_message("s1", "one")
+    client.push(_turn_opens())
+    await adapter.send_message("s1", "two")
+    client.push(_result_message({}))
+    assert await _types_until_quiet(events, 3) == ["user_message", "user_message", "waiting_for_input"]
+
+    # And it says nothing about the turns after it, whose wait is announced at once.
+    monkeypatch.setattr("companion.adapters.sdk_adapter.CARRY_ON_SECONDS", 60.0)
+    await adapter.send_message("s1", "three")
+    client.push(_turn_opens())
+    client.push(_result_message({}))
+    assert await _types_until_quiet(events, 2) == ["user_message", "waiting_for_input"]
+
+
+@pytest.mark.asyncio
+async def test_a_task_started_just_after_the_last_one_ended_holds_the_wait_again(adapter, monkeypatch):
+    monkeypatch.setattr("companion.adapters.sdk_adapter.CARRY_ON_SECONDS", 0.1)
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    client.push(_task_started("t1"))
+    client.push(_result_message({}))
+    client.push(_task_done("t1"))
+    client.push(_task_started("t2"))
+    assert await _types_until_quiet(events, 3) == ["task_update"] * 3
+    await _assert_nothing_more(adapter)
+
+    client.push(_task_done("t2"))
+    assert await _types_until_quiet(events, 2) == ["task_update", "waiting_for_input"]
+
+
+@pytest.mark.asyncio
+async def test_a_subagents_own_message_does_not_drop_the_held_wait(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    client.push(_task_started("t1"))
+    client.push(_result_message({}))
+    inner = ToolUseBlock(id="inner", name="Bash", input={"command": "ls"})
+    client.push(AssistantMessage(content=[inner], model="claude", parent_tool_use_id="tool-t1"))
+    client.push(_task_done("t1"))
+
+    assert await _types_until_quiet(events, 4) == ["task_update", "tool_call", "task_update", "waiting_for_input"]
 
 
 @pytest.mark.asyncio
@@ -1770,7 +2390,7 @@ async def test_a_task_that_never_reports_its_end_does_not_hold_waiting_for_input
     assert await _types_until_quiet(events, 1) == ["task_update"]
 
     # Silence from the task: it is written off, the phone is told it is over, and the turn's end is announced.
-    expired = await asyncio.wait_for(events.__anext__(), timeout=2)
+    expired = await _next_report(events)
     assert (expired.type, expired.data["task_id"], expired.data["phase"], expired.data["status"]) == (
         "task_update", "t1", "notification", "expired",
     )
@@ -2172,3 +2792,320 @@ async def test_a_subscription_to_a_crashed_session_ends_when_the_session_is_brou
 
     assert await asyncio.wait_for(waiting, timeout=1) == []
     assert (await adapter.subscribe("s1").__anext__()).type == "session_started"
+
+
+# Thought summaries: asked for with a CLI option only new enough versions know, and never at the cost of the session.
+
+_SUMMARY_ARGS = {"thinking-display": "summarized"}
+
+# Speaks just enough of the CLI's protocol for the real SDK client to connect, and notes every start's arguments.
+_STUB_CLI = """#!{python}
+import json, sys
+args = sys.argv[1:]
+if args in (["-v"], ["--version"]):
+    print({version!r})
+    sys.exit(0)
+with open({log!r}, "a") as f:
+    f.write(json.dumps(args) + "\\n")
+if {rejects!r} and "--thinking-display" in args:
+    sys.stderr.write("error: unknown option '--thinking-display'\\n")
+    sys.exit(1)
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("type") == "control_request":
+        response = {{"subtype": "success", "request_id": message["request_id"], "response": {{}}}}
+        print(json.dumps({{"type": "control_response", "response": response}}), flush=True)
+"""
+
+
+class _StubCli:
+    def __init__(self, folder, version="2.1.226 (Claude Code)", rejects=False):
+        self._log = folder / "starts.log"
+        self.path = str(folder / "claude")
+        with open(self.path, "w") as f:
+            f.write(_STUB_CLI.format(python=sys.executable, version=version, log=str(self._log), rejects=rejects))
+        (folder / "claude").chmod(0o755)
+
+    @property
+    def starts(self) -> list[list[str]]:
+        return [json.loads(line) for line in self._log.read_text().splitlines()]
+
+
+def _option(args: list[str], name: str):
+    """The value given as `--name value` or `--name=value`; the SDK uses both forms."""
+    for arg in args:
+        if arg.startswith(f"{name}="):
+            return arg.split("=", 1)[1]
+    return args[args.index(name) + 1] if name in args else None
+
+
+@pytest.fixture
+async def real_client_adapter():
+    """Drives the real SDK client; every test passes `cli_path`, so only its stub is ever run."""
+    a = SDKAdapter()
+    yield a
+    await a.disconnect_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [None, "s1"])
+async def test_a_new_enough_cli_is_asked_for_thought_summaries(real_client_adapter, tmp_path, resume):
+    cli = _StubCli(tmp_path)
+    await real_client_adapter.connect("s1", cli_path=cli.path, resume=resume)
+
+    (args,) = cli.starts
+    assert _option(args, "--thinking-display") == "summarized"
+    assert _option(args, "--resume") == resume
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2.1.225 (Claude Code)", "no version here"])
+async def test_an_old_or_unreadable_cli_starts_without_the_option(real_client_adapter, tmp_path, version):
+    cli = _StubCli(tmp_path, version=version, rejects=True)
+    await real_client_adapter.connect("s1", cli_path=cli.path)
+
+    (args,) = cli.starts
+    assert "--thinking-display" not in args
+    assert real_client_adapter.is_active("s1") is True
+
+
+@pytest.mark.asyncio
+async def test_asking_for_summaries_leaves_model_mode_and_thinking_alone(real_client_adapter, tmp_path):
+    cli = _StubCli(tmp_path)
+    await real_client_adapter.connect("s1", cli_path=cli.path, model="claude-opus-5", permission_mode="plan")
+    await real_client_adapter.connect("s2", cli_path=cli.path)
+
+    chosen, defaults = cli.starts
+    assert (_option(chosen, "--model"), _option(chosen, "--permission-mode")) == ("claude-opus-5", "plan")
+    assert "--model" not in defaults and "--permission-mode" not in defaults
+    for args in cli.starts:
+        assert "--thinking" not in args and "--max-thinking-tokens" not in args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [None, "s1"])
+async def test_a_cli_that_rejects_the_option_is_started_again_without_it(
+    real_client_adapter, tmp_path, caplog, resume
+):
+    cli = _StubCli(tmp_path, rejects=True)
+    with caplog.at_level(logging.WARNING, logger="companion.adapters.sdk_adapter"):
+        await real_client_adapter.connect("s1", cli_path=cli.path, model="claude-opus-5", resume=resume)
+
+    first, second = cli.starts
+    assert "--thinking-display" in first and "--thinking-display" not in second
+    assert _option(second, "--model") == "claude-opus-5"
+    assert _option(second, "--resume") == resume
+    assert real_client_adapter.is_active("s1") is True
+    event, _gen = await _next_event(real_client_adapter, "s1")
+    assert event.type == "session_started"
+    assert "without thought summaries" in caplog.text
+
+
+def _failing_adapter(*errors, supported=True):
+    """An adapter whose Nth client fails to connect with the Nth error (None connects)."""
+    clients: list[FakeSDKClient] = []
+
+    class Client(FakeSDKClient):
+        async def connect(self, prompt=None) -> None:
+            error = errors[clients.index(self)]
+            if error is not None:
+                raise error
+            await super().connect(prompt)
+
+    def factory(options):
+        clients.append(Client(options))
+        return clients[-1]
+
+    return SDKAdapter(client_factory=factory, supports_thought_summaries=lambda *_: supported), clients
+
+
+def _exited() -> ProcessError:
+    return ProcessError("Command failed with exit code 1", exit_code=1)
+
+
+@pytest.mark.asyncio
+async def test_the_retry_lets_go_of_the_failed_client_and_keeps_what_was_sent_meanwhile():
+    a, clients = _failing_adapter(_exited(), None)
+    connecting = asyncio.create_task(a.connect("s1"))
+    await asyncio.sleep(0)
+    await a.send_message("s1", "hello")
+    await asyncio.wait_for(connecting, timeout=1)
+
+    assert [c.options.extra_args for c in clients] == [_SUMMARY_ARGS, {}]
+    assert [c.disconnected for c in clients] == [True, False]
+    sent = await asyncio.wait_for(clients[1].connected_prompt.__anext__(), timeout=1)
+    assert sent["message"]["content"] == "hello"
+    await a.disconnect_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        Exception("Control request timeout: initialize"),
+        CLINotFoundError("Claude Code not found at: /x"),
+        CLIConnectionError("Working directory does not exist: /x"),
+    ],
+)
+async def test_a_start_that_fails_for_another_reason_is_not_retried(error):
+    a, clients = _failing_adapter(error, None)
+    with pytest.raises(type(error), match=str(error)):
+        await a.connect("s1")
+    assert len(clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cli_that_exits_only_after_a_long_wait_is_not_retried(monkeypatch):
+    monkeypatch.setattr(sdk_adapter_module, "_IMMEDIATE_EXIT_SECONDS", 0.0)
+    a, clients = _failing_adapter(_exited(), None)
+    with pytest.raises(ProcessError):
+        await a.connect("s1")
+    assert len(clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_exit_without_the_option_is_not_retried():
+    a, clients = _failing_adapter(_exited(), None, supported=False)
+    with pytest.raises(ProcessError):
+        await a.connect("s1")
+    assert len(clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_second_exit_is_final():
+    a, clients = _failing_adapter(_exited(), _exited(), None)
+    with pytest.raises(ProcessError):
+        await a.connect("s1")
+    assert len(clients) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_while_its_first_start_fails_is_not_started_again():
+    clients = []
+
+    class EndedMeanwhile(FakeSDKClient):
+        async def connect(self, prompt=None) -> None:
+            await a.disconnect("s1")
+            raise _exited()
+
+    def factory(options):
+        clients.append(EndedMeanwhile(options))
+        return clients[-1]
+
+    a = SDKAdapter(client_factory=factory, supports_thought_summaries=lambda *_: True)
+    with pytest.raises(ProcessError):
+        await a.connect("s1")
+    assert len(clients) == 1
+    assert a.discover_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_while_the_cli_version_is_read_never_starts_a_cli():
+    """Also shows the read leaves the event loop free: the end is handled while it is still going on."""
+    reading, finish = threading.Event(), threading.Event()
+    clients = []
+
+    def slow_check(*_):
+        reading.set()
+        finish.wait(timeout=5)
+        return True
+
+    def factory(options):
+        clients.append(FakeSDKClient(options))
+        return clients[-1]
+
+    a = SDKAdapter(client_factory=factory, supports_thought_summaries=slow_check)
+    connecting = asyncio.create_task(a.connect("s1"))
+    try:
+        assert await asyncio.to_thread(reading.wait, 2)
+        await a.disconnect("s1")
+    finally:
+        finish.set()
+    await asyncio.wait_for(connecting, timeout=1)
+    assert clients == []
+    assert a.discover_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_a_version_check_that_raises_does_not_fail_the_session():
+    def broken(*_):
+        raise RuntimeError("no idea")
+
+    clients = []
+
+    def factory(options):
+        clients.append(FakeSDKClient(options))
+        return clients[-1]
+
+    a = SDKAdapter(client_factory=factory, supports_thought_summaries=broken)
+    await a.connect("s1")
+    assert clients[0].options.extra_args == {}
+    await a.disconnect_all()
+
+
+@pytest.mark.asyncio
+async def test_a_substituted_client_never_has_the_installed_cli_asked_for_its_version(adapter, monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("ran the installed claude")
+
+    monkeypatch.setattr("companion.adapters.cli_support.subprocess.run", forbidden)
+    await adapter.connect("s1")
+    assert adapter._test_clients["latest"].options.extra_args == {}
+
+
+# Claude Code tidies its own memory in a background task the user neither asked for nor waits on.
+@pytest.mark.asyncio
+async def test_a_housekeeping_task_is_neither_reported_nor_waited_for(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    started = _task_started("dream-1")
+    started.task_type = "dream"
+    client.push(started)
+    client.push(_task_progress("dream-1"))
+    client.push(_result_message({}))
+    client.push(_task_done("dream-1"))
+    client.push(_task_started("t1"))  # an ordinary task after it is still reported
+
+    assert (await _next_within(events)).type == "waiting_for_input"
+    reported = await _next_within(events)
+    assert (reported.type, reported.data["task_id"]) == ("task_update", "t1")
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_claude_could_not_start_can_be_started_again():
+    clients = []
+    starting, watching = asyncio.Event(), asyncio.Event()
+
+    def factory(options):
+        client = FakeSDKClient(options)
+        if not clients:
+
+            async def refuse(prompt=None):
+                starting.set()
+                await watching.wait()
+                raise CLINotFoundError("Claude Code not found")
+
+            client.connect = refuse
+        clients.append(client)
+        return client
+
+    adapter = SDKAdapter(client_factory=factory)
+    failing = asyncio.create_task(adapter.connect("s1"))
+    await asyncio.wait_for(starting.wait(), 3)
+    watched = adapter.subscribe("s1")  # someone may already be following it
+    told = asyncio.create_task(_next_within(watched))
+    await asyncio.sleep(0)
+    watching.set()
+    with pytest.raises(CLINotFoundError):
+        await failing
+    assert (await told).type == "error"
+    with pytest.raises(StopAsyncIteration):
+        await _next_within(watched)
+    assert not adapter.is_active("s1")
+
+    await adapter.connect("s1")
+    assert adapter.is_active("s1")
+    await adapter.disconnect("s1")

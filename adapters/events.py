@@ -99,20 +99,15 @@ EVENT_TYPES = frozenset(
         # own memory. Mirrors "permission_request"'s own auto_approved=True
         # self-documenting shape for the manual/interrupt-denied path.
         "permission_resolved",
-        # Bug fix (user report): a background subagent dispatched via the
-        # "Task" tool keeps running after the SDK's own turn ends
-        # (waiting_for_input fires the moment the dispatching turn itself
-        # completes, independent of the subagent it just kicked off) - the
-        # phone was showing "Waiting for your input" and disabling Cancel
-        # while a subagent it dispatched was still actively working.
-        # SDK-owned only (SDKAdapter._handle_message, claude_agent_sdk's
-        # TaskStartedMessage/TaskProgressMessage/TaskUpdatedMessage/
-        # TaskNotificationMessage) - `phase` discriminates which of those
-        # four this came from; `status` (when present) is one of
-        # claude_agent_sdk's own pending/running/paused/completed/failed/
-        # killed/stopped values. ObserveAdapter/CodexAdapter never emit
-        # this - neither drives a session through a client with its own
-        # stop_task() control request to report on.
+        # What a subagent or background command is doing. It keeps running after the turn that started it has ended, so
+        # the phone needs its own word on it to show it and to offer Stop. SDK-owned only (SDKAdapter._handle_message):
+        # `phase` says which of the SDK's four task messages this came from, and `status`, when present, is one of its
+        # own pending/running/paused/completed/failed/killed/stopped values. The "started" phase also carries
+        # `task_type` (the SDK's own kind string for the task) when the SDK reports one; the key is absent otherwise,
+        # never null. Two more phases name no task and speak of Claude's own turn: "turn_ended" when only its tasks are
+        # left ("waiting_for_input" is held back until they finish), and "turn_started" when Claude goes on without a
+        # new message from the user. ObserveAdapter/CodexAdapter never emit this: neither drives a session through a
+        # client that can stop a task.
         "task_update",
         # Bug fix (user report): a calibrated guess at a rate-limit
         # window's current utilization, filling the gap between real
@@ -172,6 +167,11 @@ EVENT_TYPES = frozenset(
         # A file the agent sent to the phone (`send_to_phone`): {offer_id, name, mime, size, sha256, kind, caption}.
         # No bytes and no path; the phone downloads it with `fetch_file`. Stored, so it survives replay.
         "file_offer",
+        # One block of Claude's reasoning (SDK-owned only): {text, duration_ms}. `text` is the model's thinking
+        # summary, possibly empty and capped; `duration_ms` is the time since the conversation last moved (status
+        # readings aside), so it spans the thinking itself. Stored and replayed like the conversation, unlike the transient answers
+        # below. A subagent's thinking is not sent. ObserveAdapter/CodexAdapter never emit it.
+        "thought",
     }
 )
 

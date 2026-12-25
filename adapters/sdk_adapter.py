@@ -21,6 +21,7 @@ import re
 import stat
 import warnings
 from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from typing import Any, Optional
@@ -36,14 +37,17 @@ from claude_agent_sdk import (
     PermissionResultDeny,
     RateLimitEvent,
     ResultMessage,
+    SystemMessage,
     TaskNotificationMessage,
     TaskProgressMessage,
     TaskStartedMessage,
     TaskUpdatedMessage,
     TERMINAL_TASK_STATUSES,
     TextBlock,
+    ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
     create_sdk_mcp_server,
     tool,
 )
@@ -62,11 +66,15 @@ from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
 from ..session_registry import DEFAULT_SESSION_REGISTRY_PATH
 from .base import cancel_and_wait, drain_session_events, release_subscribers
+from .cli_support import THOUGHT_SUMMARY_ARGS, ThoughtSummarySupport, exited_before_answering
 from .events import Event, EventSequencer, truncate_tool_result_content
 
 logger = logging.getLogger(__name__)
 
 ClientFactory = Callable[[ClaudeAgentOptions], Any]
+# (cli_path, the session's environment, its working directory) -> whether that CLI takes THOUGHT_SUMMARY_ARGS. Called
+# from a thread.
+SummarySupportCheck = Callable[[Optional[str], dict[str, str], Optional[str]], bool]
 
 # code-review finding: set_session_permission_mode/set_session_model's own
 # control-request awaits had no bound - an unresponsive CLI subprocess would
@@ -79,6 +87,10 @@ ClientFactory = Callable[[ClaudeAgentOptions], Any]
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 _LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS = 10.0
 
+# A CLI that does not know an option exits while reading its arguments. One that ran longer than this before exiting
+# failed for another reason, and starting it again would only double the wait.
+_IMMEDIATE_EXIT_SECONDS = 10.0
+
 # The in-process MCP server every session gets, and the name the CLI knows its one tool by. Listed in
 # `allowed_tools` so the CLI runs it without asking: the tool asks itself, through the session's own permission
 # request, before it sends anything from outside the project.
@@ -86,8 +98,60 @@ AFK_SERVER = "afk"
 SEND_TO_PHONE = "send_to_phone"
 SEND_TO_PHONE_TOOL = f"mcp__{AFK_SERVER}__{SEND_TO_PHONE}"
 
+# A thought's text is a summary the phone shows a line or two of; this keeps one long reasoning block from
+# bloating the relay's stored events. Longer text is cut at a word boundary and ends with THOUGHT_TRIMMED_MARK.
+MAX_THOUGHT_TEXT_CHARS = 1500
+THOUGHT_TRIMMED_MARK = "…"
+
+# What moves the conversation on, and so starts the stretch the next thought is measured over. Everything else can
+# arrive while Claude is still thinking (a subagent's progress, a usage reading, the answer to a phone opening Files),
+# and would cut a minute's thought down to a second.
+_CONVERSATION_EVENT_TYPES = frozenset(
+    {
+        "session_started",
+        "user_message",
+        "thought",
+        "assistant_message",
+        "tool_call",
+        "tool_result",
+        "permission_request",
+        "permission_resolved",
+        "waiting_for_input",
+        "error",
+    }
+)
+
+# Task types Claude Code runs for its own upkeep (`dream` tidies its memory). Nobody waits on them, so they are not
+# reported and do not hold back the end of a turn.
+_HOUSEKEEPING_TASK_TYPES = frozenset({"dream"})
+
+
+def trim_thought_text(text: str) -> str:
+    """`text` as is when it fits the cap, else its start cut at a word boundary (a hard cut when the cap holds no
+    whitespace), marked as trimmed and no longer than the cap."""
+    if len(text) <= MAX_THOUGHT_TEXT_CHARS:
+        return text
+    budget = MAX_THOUGHT_TEXT_CHARS - len(THOUGHT_TRIMMED_MARK)
+    head = text[:budget]
+    if not text[budget].isspace():
+        boundary = max(head.rfind(" "), head.rfind("\n"), head.rfind("\t"))
+        if boundary > 0:
+            head = head[:boundary]
+    return head.rstrip() + THOUGHT_TRIMMED_MARK
+
+
+def _parent_field(parent_tool_use_id: Optional[str]) -> dict[str, str]:
+    """Marks what a subagent did with the call that started it, so the phone can tell it from Claude's own steps."""
+    return {} if parent_tool_use_id is None else {"parent_tool_use_id": parent_tool_use_id}
+
+
 # How long background tasks may stay silent before a held-back "waiting for input" is announced anyway.
 STALE_TASK_SECONDS = 600.0
+
+# When a task it started ends, Claude usually goes on by itself, and the CLI opens that turn about a tenth of a second
+# later; for a message it left for a turn of its own that takes about half a second. A held-back "waiting for input" waits this long for it: announced in between, it would tell the user, and send
+# a notification, that Claude is waiting for them while it is already at work again.
+CARRY_ON_SECONDS = 1.0
 
 # Settings that point the CLI at a provider other than Anthropic's own API. Such a provider may have no
 # token-counting endpoint, and then the CLI answers a context reading by sending real requests carrying every
@@ -137,7 +201,12 @@ class SDKAdapter:
         permission_rules_path: Optional[str] = None,
         session_attachments_dir: Optional[Callable[[str], Path]] = None,
         attachments: Optional[AttachmentStore] = None,
+        supports_thought_summaries: Optional[SummarySupportCheck] = None,
     ):
+        # A substituted client runs no CLI, so by default there is none whose version could be asked for.
+        if supports_thought_summaries is None and client_factory is None:
+            supports_thought_summaries = ThoughtSummarySupport()
+        self._supports_thought_summaries = supports_thought_summaries
         self._client_factory: ClientFactory = client_factory or (lambda options: ClaudeSDKClient(options))
         self._default_cwd = os.path.realpath(cwd) if cwd else None
         # Where "always allow in this project" rules are kept. None turns rule matching off (tests that don't
@@ -251,6 +320,10 @@ class SDKAdapter:
         if self.attachments is not None:
             mcp_servers[AFK_SERVER] = session.afk_server()
             allowed_tools.append(SEND_TO_PHONE_TOOL)
+        extra_args = await self._thought_summary_args(cli_path, cli_env, session.cwd)
+        if self._sessions.get(session_id) is not session:
+            logger.info("session %s was ended before its CLI was started", session_id)
+            return
         options = ClaudeAgentOptions(
             cwd=session.cwd,
             add_dirs=add_dirs,
@@ -275,13 +348,25 @@ class SDKAdapter:
             session_id=session_id if resume is None else None,
             cli_path=cli_path,
             env=cli_env,
+            extra_args=extra_args,
         )
-        session.client = self._client_factory(options)
         session.on_cli_too_old = lambda: self._release_old_cli(session)
         session.on_crashed = lambda: self._in_background(self._stop_client(session))
         session.resumed = resume is not None
 
-        await session.client.connect(session.prompt_stream())
+        try:
+            await self._start_client(session, options)
+        except BaseException as exc:
+            # Left registered, a session that never started would refuse every later attempt under its id as already
+            # connected.
+            if self._sessions.get(session_id) is session:
+                if isinstance(exc, Exception):
+                    # Also what ends a subscription already waiting on this session, so that the next attempt gets a
+                    # new one.
+                    session.emit("error", message=str(exc))
+                del self._sessions[session_id]
+                session.retire()
+            raise
         # Code-review fix (P3, narrow race): a concurrently-dispatched
         # disconnect() (daemon.py dispatches every phone action as its own
         # unordered asyncio.create_task, same race set_session_permission_
@@ -325,6 +410,50 @@ class SDKAdapter:
         # control request on its own time, and the conversation must not wait on it.
         session.context_task = asyncio.create_task(session._emit_context_usage())
 
+    async def _thought_summary_args(
+        self, cli_path: Optional[str], cli_env: dict[str, str], cwd: Optional[str]
+    ) -> dict[str, Optional[str]]:
+        if self._supports_thought_summaries is None:
+            return {}
+        try:
+            supported = await asyncio.to_thread(self._supports_thought_summaries, cli_path, cli_env, cwd)
+        except Exception:
+            logger.warning("could not check whether claude supports thought summaries", exc_info=True)
+            return {}
+        return dict(THOUGHT_SUMMARY_ARGS) if supported else {}
+
+    async def _start_client(self, session: "_Session", options: ClaudeAgentOptions) -> None:
+        """Connects `session` to a new CLI process. One that exits at once when asked for thought summaries is started
+        again without them: a version number is only a good guess at what a CLI accepts, and a session must not fail
+        over an extra.
+
+        The session stays registered in between, so a message sent meanwhile waits in its queue for the second
+        process instead of being lost."""
+        session.client = self._client_factory(options)
+        started_at = monotonic()
+        try:
+            await session.client.connect(session.prompt_stream())
+            return
+        except Exception as exc:
+            if (
+                not options.extra_args
+                or not exited_before_answering(exc)
+                or monotonic() - started_at >= _IMMEDIATE_EXIT_SECONDS
+                or self._sessions.get(session.session_id) is not session
+            ):
+                raise
+            logger.warning(
+                "claude exited at once for %s (%s) - starting it again without thought summaries",
+                session.session_id,
+                str(exc).partition("\n")[0],
+            )
+        with contextlib.suppress(Exception):
+            await session.client.disconnect()
+        if self._sessions.get(session.session_id) is not session:
+            return  # ended while the first process was being let go; connect() backs out
+        session.client = self._client_factory(replace(options, extra_args={}))
+        await session.client.connect(session.prompt_stream())
+
     async def send_message(self, session_id: str, text: str, attachments: Sequence[IncomingFile] = ()) -> None:
         session = self._get(session_id)
         content: Any = text
@@ -334,6 +463,8 @@ class SDKAdapter:
             content = await asyncio.to_thread(_message_content, text, attachments)
         # A new turn starts: whatever "waiting for input" was being held back for the previous one is moot.
         session.deferred_waiting = None
+        session.message_left = not session.turn_over
+        session.turn_over = False
         if attachments:
             session.emit("user_message", text=text, attachments=[attachment_metadata(f) for f in attachments])
         else:
@@ -518,7 +649,9 @@ class SDKAdapter:
         # take 5-15 s (it gets 5 s to finish on its own, then SIGTERM, then SIGKILL, and one busy with a turn or
         # tools does not exit on its own), so that is not waited on before telling the phone.
         session.end("disconnected")
-        await session.client.disconnect()
+        # None while connect() is still preparing the start; it sees the session is gone and starts nothing.
+        if session.client is not None:
+            await session.client.disconnect()
 
     def _release_old_cli(self, session: "_Session") -> None:
         """Lets go of a session whose `claude` process is too old for its model, without ending the session. That
@@ -666,6 +799,10 @@ class _Session:
         self.pending: dict[str, asyncio.Future] = {}
         self.pending_details: dict[str, tuple[str, Any]] = {}
         self.tool_started_at: dict[str, float] = {}
+        # When the conversation last moved (see _CONVERSATION_EVENT_TYPES): a thought's duration is the gap since then, so
+        # one that follows a slow tool starts at the tool's result, not at its call.
+        self.last_step_at = monotonic()
+        self.housekeeping_tasks: set[str] = set()
         # Bug fix (user report): shared across every session this adapter
         # drives (see SDKAdapter.__init__'s own comment) - not this
         # session's own private tracker.
@@ -679,13 +816,17 @@ class _Session:
         # reports the dispatching turn as finished (ResultMessage) while such a subagent is still
         # running; "waiting for input" must not be announced until both are done.
         self.active_tasks: set[str] = set()
-        # The subtype of a finished turn whose "waiting_for_input" is being held back because
-        # `active_tasks` was not empty; emitted once the last task ends.
+        # The subtype of a finished turn whose "waiting_for_input" is being held back, until nothing is left running and
+        # Claude has not gone on by itself.
         self.deferred_waiting: Optional[str] = None
-        # When the last report about a background task arrived, and the timer that gives up on a held-back
-        # "waiting for input" once they have been silent for STALE_TASK_SECONDS.
+        # When the last report about a background task arrived, and the timer that looks at a held-back "waiting for
+        # input" again: once the tasks have been silent for too long, or when Claude did not go on after the last.
         self.last_task_report = monotonic()
-        self._stale_timer: Optional[asyncio.TimerHandle] = None
+        self._held_wait_timer: Optional[asyncio.TimerHandle] = None
+        # The last turn is over as far as the phone knows, so it has to be told when Claude starts one by itself.
+        self.turn_over = True
+        # A message arrived while a turn ran. Claude may have read it then, or have left it for a turn of its own.
+        self.message_left = False
         # Called once when a turn fails because the CLI under this session is too old, so the adapter can let go
         # of that process (see SDKAdapter._release_old_cli).
         self.on_cli_too_old: Optional[Callable[[], None]] = None
@@ -701,11 +842,12 @@ class _Session:
         new process, the next time a message for it arrives."""
         self._ended = True
         self.active_tasks.clear()
-        self.deferred_waiting = None
-        self._cancel_stale_timer()
+        self._drop_held_wait()
 
     def emit(self, type_: str, **data: Any) -> Event:
         event = self.sequencer.emit(type_, **data)
+        if type_ in _CONVERSATION_EVENT_TYPES:
+            self.last_step_at = monotonic()
         self.events.put_nowait(event)
         return event
 
@@ -716,8 +858,7 @@ class _Session:
             return
         self._ended = True
         self.active_tasks.clear()
-        self.deferred_waiting = None
-        self._cancel_stale_timer()
+        self._drop_held_wait()
         self.emit("session_ended", reason=reason)
 
     async def prompt_stream(self):
@@ -970,11 +1111,18 @@ class _Session:
         )
 
     def _announce_turn_finished(self, subtype: str) -> None:
-        """A turn ended cleanly: "waiting for input" now, or - while a subagent it started is still
-        running - as soon as the last one finishes."""
+        """A turn ended cleanly: "waiting for input" now, or later when Claude may yet go on by itself. It does so
+        when a task it started ends, and for a message that it left for a turn of its own."""
+        self.turn_over = True
+        message_left, self.message_left = self.message_left, False
         if self.active_tasks:
             self.deferred_waiting = subtype
-            self._arm_stale_timer(STALE_TASK_SECONDS)
+            self._look_at_held_wait_in(STALE_TASK_SECONDS)
+            # Without this the phone cannot tell Claude working on from everyone waiting for the task.
+            self.emit("task_update", phase="turn_ended")
+        elif message_left:
+            self.deferred_waiting = subtype
+            self._look_at_held_wait_in(CARRY_ON_SECONDS)
         else:
             self.deferred_waiting = None
             self.emit("waiting_for_input", subtype=subtype)
@@ -986,35 +1134,50 @@ class _Session:
     def _task_ended(self, task_id: str) -> None:
         self.active_tasks.discard(task_id)
         self.last_task_report = monotonic()
-        self.release_deferred_waiting()
-
-    def release_deferred_waiting(self) -> None:
-        """Emit a held-back "waiting_for_input" once nothing is left running."""
         if self.deferred_waiting is not None and not self.active_tasks:
-            self._cancel_stale_timer()
-            subtype, self.deferred_waiting = self.deferred_waiting, None
-            self.emit("waiting_for_input", subtype=subtype)
+            self._look_at_held_wait_in(CARRY_ON_SECONDS)
 
-    def _arm_stale_timer(self, delay: float) -> None:
-        self._cancel_stale_timer()
-        self._stale_timer = asyncio.get_running_loop().call_later(delay, self._give_up_on_silent_tasks)
+    def _turn_started(self) -> None:
+        """The CLI opened a turn. After a message from the phone that is no news. Otherwise Claude goes on by itself,
+        because a task it started is done or a message sent during the last turn was left for a turn of its own. The
+        wait held back for the turn before is then moot: this one announces its own end, and the old wait would be
+        taken for it."""
+        self._drop_held_wait()
+        self.last_step_at = monotonic()  # the wait for a task was no thinking
+        if self.turn_over:
+            self.turn_over = False
+            self.emit("task_update", phase="turn_started")
 
-    def _cancel_stale_timer(self) -> None:
-        if self._stale_timer is not None:
-            self._stale_timer.cancel()
-            self._stale_timer = None
+    def _drop_held_wait(self) -> None:
+        self.deferred_waiting = None
+        self._cancel_held_wait_timer()
 
-    def _give_up_on_silent_tasks(self) -> None:
-        """A task whose end was never reported (its report was lost, or the CLI never sent one) would hold the
-        turn's "waiting for input" back for good, leaving the session reading as working for ever. Once no task
-        has reported anything for STALE_TASK_SECONDS they are treated as over."""
-        self._stale_timer = None
-        if self.deferred_waiting is None or not self.active_tasks:
+    def _look_at_held_wait_in(self, delay: float) -> None:
+        self._cancel_held_wait_timer()
+        self._held_wait_timer = asyncio.get_running_loop().call_later(delay, self._look_at_held_wait)
+
+    def _cancel_held_wait_timer(self) -> None:
+        if self._held_wait_timer is not None:
+            self._held_wait_timer.cancel()
+            self._held_wait_timer = None
+
+    def _look_at_held_wait(self) -> None:
+        """Announces a held-back "waiting for input" when nothing is left running. A task whose end was never reported
+        (its report was lost, or the CLI never sent one) would hold it back for good, leaving the session reading as
+        working for ever, so once no task has reported anything for STALE_TASK_SECONDS they are treated as over."""
+        self._held_wait_timer = None
+        if self.deferred_waiting is None:
             return
         silent_for = monotonic() - self.last_task_report
-        if silent_for < STALE_TASK_SECONDS:
-            self._arm_stale_timer(STALE_TASK_SECONDS - silent_for)
+        if self.active_tasks and silent_for < STALE_TASK_SECONDS:
+            self._look_at_held_wait_in(STALE_TASK_SECONDS - silent_for)
             return
+        if self.active_tasks:
+            self._give_up_on_silent_tasks(silent_for)
+        subtype, self.deferred_waiting = self.deferred_waiting, None
+        self.emit("waiting_for_input", subtype=subtype)
+
+    def _give_up_on_silent_tasks(self, silent_for: float) -> None:
         logger.warning(
             "session %s: no report from %d background task(s) for %.0f s - treating them as finished",
             self.session_id, len(self.active_tasks), silent_for,
@@ -1022,22 +1185,57 @@ class _Session:
         for task_id in sorted(self.active_tasks):
             self.emit("task_update", phase="notification", task_id=task_id, status="expired")
         self.active_tasks.clear()
-        self.release_deferred_waiting()
 
     def _handle_message(self, message: Any) -> None:
+        if getattr(message, "parent_tool_use_id", None) is None:
+            self._forward_message(message)
+            return
+        # What a subagent does goes on beside Claude's own thinking, so it does not start the next thought's time over.
+        last_step_at = self.last_step_at
+        self._forward_message(message)
+        self.last_step_at = last_step_at
+
+    def _forward_message(self, message: Any) -> None:
         if isinstance(message, AssistantMessage):
+            # A subagent answers Claude, not the user. Sent on, its words would read as Claude's own, and the phone
+            # takes a reply as proof that a question still waiting for the user was answered.
+            is_claudes_own = message.parent_tool_use_id is None
+            if is_claudes_own:
+                # A turn is running, whether or not the CLI said that it opened one.
+                self._drop_held_wait()
             for block in message.content:
-                if isinstance(block, TextBlock):
+                if isinstance(block, ThinkingBlock):
+                    if is_claudes_own:
+                        self.emit(
+                            "thought",
+                            text=trim_thought_text(block.thinking),
+                            duration_ms=(monotonic() - self.last_step_at) * 1000,
+                        )
+                elif isinstance(block, TextBlock):
                     # The raw refusal is also the failed turn's error, which says it in plain words.
-                    if cli_too_old_message(block.text) is None:
+                    if is_claudes_own and cli_too_old_message(block.text) is None:
                         self.emit("assistant_message", text=block.text)
                 elif isinstance(block, ToolUseBlock):
                     self.tool_started_at[block.id] = monotonic()
-                    self.emit("tool_call", tool_use_id=block.id, tool=block.name, input=block.input)
+                    self.emit(
+                        "tool_call",
+                        tool_use_id=block.id,
+                        tool=block.name,
+                        input=block.input,
+                        **_parent_field(message.parent_tool_use_id),
+                    )
                 elif isinstance(block, ToolResultBlock):
-                    self._handle_tool_result(block)
+                    self._handle_tool_result(block, message.parent_tool_use_id)
+        elif isinstance(message, UserMessage):
+            # The SDK parses a tool's result into a user-type message, so this is where results reach us. A
+            # plain-text user message (an echoed prompt) is a string and carries no result blocks.
+            if isinstance(message.content, list):
+                for block in message.content:
+                    if isinstance(block, ToolResultBlock):
+                        self._handle_tool_result(block, message.parent_tool_use_id)
         elif isinstance(message, ResultMessage):
             if message.is_error:
+                self.turn_over = True
                 too_old = cli_too_old_message(message.result)
                 self.emit("error", message=too_old or message.result or f"turn ended with error: {message.subtype}")
                 if too_old is not None and self.on_cli_too_old is not None:
@@ -1054,28 +1252,33 @@ class _Session:
             self._emit_rate_limit_estimates()
         elif isinstance(message, RateLimitEvent):
             self._handle_rate_limit(message)
-        # Bug fix (user report): a background subagent dispatched via the
-        # "Task" tool (claude_agent_sdk.ToolUseBlock with name "Task",
-        # already rendered as "Running subagent" - see
-        # mobile/lib/toolDescriptions.ts) keeps running after the
-        # dispatching turn's own ResultMessage/waiting_for_input fires -
-        # the two are unrelated: one SDK query() call completing has
-        # nothing to do with a detached subagent it kicked off still being
-        # active. These four message types (all claude_agent_sdk.SystemMessage
-        # subclasses, so must be checked as their own isinstance branches,
-        # not folded into a generic SystemMessage case that doesn't exist
-        # here) are the CLI's own lifecycle reporting for that subagent -
-        # forwarding them lets the phone track "is a task I dispatched
-        # still running" independently of this turn's own waiting_for_input,
-        # and lets stop_task() below give it something real to cancel.
+        elif isinstance(message, SystemMessage) and message.subtype == "init":
+            self._turn_started()
+        elif getattr(message, "task_id", None) in self.housekeeping_tasks:
+            # Later messages name the task but not its type.
+            if isinstance(message, TaskNotificationMessage):
+                self.housekeeping_tasks.discard(message.task_id)
+        # A subagent or background command keeps running after the turn that started it has ended. These four messages
+        # are the CLI's reports on it; with them the phone knows what is still running, and stop_task() has something
+        # to stop.
         elif isinstance(message, TaskStartedMessage):
+            if getattr(message, "task_type", None) in _HOUSEKEEPING_TASK_TYPES:
+                self.housekeeping_tasks.add(message.task_id)
+                return
             self._task_started(message.task_id)
+            started_fields = {}
+            # claude-agent-sdk is allowed from 0.2.0, whose task-start message has no task_type; the key is left out
+            # rather than sent as a null placeholder.
+            task_type = getattr(message, "task_type", None)
+            if task_type is not None:
+                started_fields["task_type"] = task_type
             self.emit(
                 "task_update",
                 phase="started",
                 task_id=message.task_id,
                 description=message.description,
                 tool_use_id=message.tool_use_id,
+                **started_fields,
             )
         elif isinstance(message, TaskProgressMessage):
             self.last_task_report = monotonic()
@@ -1181,7 +1384,7 @@ class _Session:
             self.sent_estimates.pop(info.rate_limit_type, None)
             self.rate_limit_estimator.record_real_reading(info.rate_limit_type, info.utilization)
 
-    def _handle_tool_result(self, block: ToolResultBlock) -> None:
+    def _handle_tool_result(self, block: ToolResultBlock, parent_tool_use_id: Optional[str] = None) -> None:
         started_at = self.tool_started_at.pop(block.tool_use_id, None)
         duration_ms = (monotonic() - started_at) * 1000 if started_at is not None else None
         self.emit(
@@ -1190,4 +1393,5 @@ class _Session:
             content=truncate_tool_result_content(block.content),
             is_error=bool(block.is_error),
             duration_ms=duration_ms,
+            **_parent_field(parent_tool_use_id),
         )
