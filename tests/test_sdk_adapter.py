@@ -20,6 +20,7 @@ import threading
 import pytest
 from claude_agent_sdk import (
     AssistantMessage,
+    SystemMessage,
     CLIConnectionError,
     CLINotFoundError,
     ProcessError,
@@ -2147,7 +2148,7 @@ async def _assert_nothing_more(adapter) -> None:
 
 
 def _only_tasks_left(event) -> bool:
-    """The quiet word to the phone that a turn is over but for its tasks; it has a test of its own."""
+    """The word to the phone that a turn is over but for its tasks, which has a test of its own."""
     return event.type == "task_update" and event.data["phase"] == "turn_ended"
 
 
@@ -2212,6 +2213,82 @@ def test_only_a_subagents_calls_and_results_name_the_call_that_started_it():
         session._handle_message(UserMessage(content=[result], parent_tool_use_id=parent))
     parents = [event.data.get("parent_tool_use_id", "absent") for event in _drain(session)]
     assert parents == ["toolu-parent", "toolu-parent", "absent", "absent"]
+
+
+# The CLI opens every turn, whoever starts it, with this message.
+def _turn_opens():
+    return SystemMessage(subtype="init", data={"type": "system", "subtype": "init"})
+
+
+@pytest.mark.asyncio
+async def test_claude_going_on_when_its_task_is_done_never_reads_as_waiting(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    await adapter.send_message("s1", "review it")
+    client.push(_turn_opens())
+    client.push(_task_started("t1"))
+    client.push(_result_message({}))
+    client.push(_task_done("t1"))
+    await asyncio.sleep(0.1)
+    client.push(_turn_opens())
+    client.push(AssistantMessage(content=[TextBlock(text="It is fine.")], model="claude"))
+    client.push(_result_message({}))
+
+    seen = [await _next_within(events) for _ in range(7)]
+    assert [(e.type, e.data.get("phase")) for e in seen] == [
+        ("user_message", None),
+        ("task_update", "started"),
+        ("task_update", "turn_ended"),
+        ("task_update", "notification"),
+        ("task_update", "turn_started"),
+        ("assistant_message", None),
+        ("waiting_for_input", None),
+    ]
+    await asyncio.sleep(1.2)  # the wait held for the first turn is gone for good
+    assert _drain(adapter._sessions["s1"]) == []
+
+
+@pytest.mark.asyncio
+async def test_a_message_claude_takes_up_after_the_turn_it_was_sent_in_starts_a_turn(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    await adapter.send_message("s1", "one")
+    client.push(_turn_opens())
+    await adapter.send_message("s1", "two")
+    client.push(_result_message({}))
+    client.push(_turn_opens())
+    client.push(_result_message({}))
+
+    seen = [await _next_within(events) for _ in range(5)]
+    assert [(e.type, e.data.get("phase")) for e in seen] == [
+        ("user_message", None),
+        ("user_message", None),
+        ("waiting_for_input", None),
+        ("task_update", "turn_started"),
+        ("waiting_for_input", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_task_started_just_after_the_last_one_ended_holds_the_wait_again(adapter, monkeypatch):
+    monkeypatch.setattr("companion.adapters.sdk_adapter.CARRY_ON_SECONDS", 0.1)
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+    client.push(_task_started("t1"))
+    client.push(_result_message({}))
+    client.push(_task_done("t1"))
+    client.push(_task_started("t2"))
+    assert await _types_until_quiet(events, 3) == ["task_update"] * 3
+    await _assert_nothing_more(adapter)
+
+    client.push(_task_done("t2"))
+    assert await _types_until_quiet(events, 2) == ["task_update", "waiting_for_input"]
 
 
 @pytest.mark.asyncio

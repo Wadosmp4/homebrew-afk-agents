@@ -37,6 +37,7 @@ from claude_agent_sdk import (
     PermissionResultDeny,
     RateLimitEvent,
     ResultMessage,
+    SystemMessage,
     TaskNotificationMessage,
     TaskProgressMessage,
     TaskStartedMessage,
@@ -146,6 +147,11 @@ def _parent_field(parent_tool_use_id: Optional[str]) -> dict[str, str]:
 
 # How long background tasks may stay silent before a held-back "waiting for input" is announced anyway.
 STALE_TASK_SECONDS = 600.0
+
+# When a task it started ends, Claude usually goes on by itself, and the CLI opens that turn about a tenth of a second
+# later. A held-back "waiting for input" waits this long for it: announced in between, it would tell the user, and send
+# a notification, that Claude is waiting for them while it is already at work again.
+CARRY_ON_SECONDS = 1.0
 
 # Settings that point the CLI at a provider other than Anthropic's own API. Such a provider may have no
 # token-counting endpoint, and then the CLI answers a context reading by sending real requests carrying every
@@ -453,6 +459,7 @@ class SDKAdapter:
             content = await asyncio.to_thread(_message_content, text, attachments)
         # A new turn starts: whatever "waiting for input" was being held back for the previous one is moot.
         session.deferred_waiting = None
+        session.turn_over = False
         if attachments:
             session.emit("user_message", text=text, attachments=[attachment_metadata(f) for f in attachments])
         else:
@@ -798,10 +805,12 @@ class _Session:
         # The subtype of a finished turn whose "waiting_for_input" is being held back because
         # `active_tasks` was not empty; emitted once the last task ends.
         self.deferred_waiting: Optional[str] = None
-        # When the last report about a background task arrived, and the timer that gives up on a held-back
-        # "waiting for input" once they have been silent for STALE_TASK_SECONDS.
+        # When the last report about a background task arrived, and the timer that looks at a held-back "waiting for
+        # input" again: once the tasks have been silent for too long, or when Claude did not go on after the last.
         self.last_task_report = monotonic()
-        self._stale_timer: Optional[asyncio.TimerHandle] = None
+        self._held_wait_timer: Optional[asyncio.TimerHandle] = None
+        # The last turn is over as far as the phone knows, so it has to be told when Claude starts one by itself.
+        self.turn_over = True
         # Called once when a turn fails because the CLI under this session is too old, so the adapter can let go
         # of that process (see SDKAdapter._release_old_cli).
         self.on_cli_too_old: Optional[Callable[[], None]] = None
@@ -811,8 +820,7 @@ class _Session:
         new process, the next time a message for it arrives."""
         self._ended = True
         self.active_tasks.clear()
-        self.deferred_waiting = None
-        self._cancel_stale_timer()
+        self._drop_held_wait()
 
     def emit(self, type_: str, **data: Any) -> Event:
         event = self.sequencer.emit(type_, **data)
@@ -828,8 +836,7 @@ class _Session:
             return
         self._ended = True
         self.active_tasks.clear()
-        self.deferred_waiting = None
-        self._cancel_stale_timer()
+        self._drop_held_wait()
         self.emit("session_ended", reason=reason)
 
     async def prompt_stream(self):
@@ -1071,9 +1078,10 @@ class _Session:
     def _announce_turn_finished(self, subtype: str) -> None:
         """A turn ended cleanly: "waiting for input" now, or - while a subagent it started is still
         running - as soon as the last one finishes."""
+        self.turn_over = True
         if self.active_tasks:
             self.deferred_waiting = subtype
-            self._arm_stale_timer(STALE_TASK_SECONDS)
+            self._look_at_held_wait_in(STALE_TASK_SECONDS)
             # Without this the phone cannot tell Claude working on from everyone waiting for the task.
             self.emit("task_update", phase="turn_ended")
         else:
@@ -1087,35 +1095,49 @@ class _Session:
     def _task_ended(self, task_id: str) -> None:
         self.active_tasks.discard(task_id)
         self.last_task_report = monotonic()
-        self.release_deferred_waiting()
-
-    def release_deferred_waiting(self) -> None:
-        """Emit a held-back "waiting_for_input" once nothing is left running."""
         if self.deferred_waiting is not None and not self.active_tasks:
-            self._cancel_stale_timer()
-            subtype, self.deferred_waiting = self.deferred_waiting, None
-            self.emit("waiting_for_input", subtype=subtype)
+            self._look_at_held_wait_in(CARRY_ON_SECONDS)
 
-    def _arm_stale_timer(self, delay: float) -> None:
-        self._cancel_stale_timer()
-        self._stale_timer = asyncio.get_running_loop().call_later(delay, self._give_up_on_silent_tasks)
+    def _turn_started(self) -> None:
+        """The CLI opened a turn. After a message from the phone that is no news. Otherwise Claude goes on by itself,
+        because a task it started is done or a message sent during the last turn was left for a turn of its own. The
+        wait held back for the turn before is then moot: this one announces its own end, and the old wait would be
+        taken for it."""
+        self._drop_held_wait()
+        if self.turn_over:
+            self.turn_over = False
+            self.emit("task_update", phase="turn_started")
 
-    def _cancel_stale_timer(self) -> None:
-        if self._stale_timer is not None:
-            self._stale_timer.cancel()
-            self._stale_timer = None
+    def _drop_held_wait(self) -> None:
+        self.deferred_waiting = None
+        self._cancel_held_wait_timer()
 
-    def _give_up_on_silent_tasks(self) -> None:
-        """A task whose end was never reported (its report was lost, or the CLI never sent one) would hold the
-        turn's "waiting for input" back for good, leaving the session reading as working for ever. Once no task
-        has reported anything for STALE_TASK_SECONDS they are treated as over."""
-        self._stale_timer = None
-        if self.deferred_waiting is None or not self.active_tasks:
+    def _look_at_held_wait_in(self, delay: float) -> None:
+        self._cancel_held_wait_timer()
+        self._held_wait_timer = asyncio.get_running_loop().call_later(delay, self._look_at_held_wait)
+
+    def _cancel_held_wait_timer(self) -> None:
+        if self._held_wait_timer is not None:
+            self._held_wait_timer.cancel()
+            self._held_wait_timer = None
+
+    def _look_at_held_wait(self) -> None:
+        """Announces a held-back "waiting for input" when nothing is left running. A task whose end was never reported
+        (its report was lost, or the CLI never sent one) would hold it back for good, leaving the session reading as
+        working for ever, so once no task has reported anything for STALE_TASK_SECONDS they are treated as over."""
+        self._held_wait_timer = None
+        if self.deferred_waiting is None:
             return
         silent_for = monotonic() - self.last_task_report
-        if silent_for < STALE_TASK_SECONDS:
-            self._arm_stale_timer(STALE_TASK_SECONDS - silent_for)
+        if self.active_tasks and silent_for < STALE_TASK_SECONDS:
+            self._look_at_held_wait_in(STALE_TASK_SECONDS - silent_for)
             return
+        if self.active_tasks:
+            self._give_up_on_silent_tasks(silent_for)
+        subtype, self.deferred_waiting = self.deferred_waiting, None
+        self.emit("waiting_for_input", subtype=subtype)
+
+    def _give_up_on_silent_tasks(self, silent_for: float) -> None:
         logger.warning(
             "session %s: no report from %d background task(s) for %.0f s - treating them as finished",
             self.session_id, len(self.active_tasks), silent_for,
@@ -1123,7 +1145,6 @@ class _Session:
         for task_id in sorted(self.active_tasks):
             self.emit("task_update", phase="notification", task_id=task_id, status="expired")
         self.active_tasks.clear()
-        self.release_deferred_waiting()
 
     def _handle_message(self, message: Any) -> None:
         if getattr(message, "parent_tool_use_id", None) is None:
@@ -1140,10 +1161,8 @@ class _Session:
             # takes a reply as proof that a question still waiting for the user was answered.
             is_claudes_own = message.parent_tool_use_id is None
             if is_claudes_own:
-                # Claude goes on by itself when a task it started finishes. That turn announces its own end, and the
-                # one held back for the turn before would be taken as the end of this one.
-                self.deferred_waiting = None
-                self._cancel_stale_timer()
+                # A turn is running, whether or not the CLI said that it opened one.
+                self._drop_held_wait()
             for block in message.content:
                 if isinstance(block, ThinkingBlock):
                     if is_claudes_own:
@@ -1176,6 +1195,7 @@ class _Session:
                         self._handle_tool_result(block, message.parent_tool_use_id)
         elif isinstance(message, ResultMessage):
             if message.is_error:
+                self.turn_over = True
                 too_old = cli_too_old_message(message.result)
                 self.emit("error", message=too_old or message.result or f"turn ended with error: {message.subtype}")
                 if too_old is not None and self.on_cli_too_old is not None:
@@ -1190,6 +1210,8 @@ class _Session:
             self._emit_rate_limit_estimates()
         elif isinstance(message, RateLimitEvent):
             self._handle_rate_limit(message)
+        elif isinstance(message, SystemMessage) and message.subtype == "init":
+            self._turn_started()
         elif getattr(message, "task_id", None) in self.housekeeping_tasks:
             # Later messages name the task but not its type.
             if isinstance(message, TaskNotificationMessage):

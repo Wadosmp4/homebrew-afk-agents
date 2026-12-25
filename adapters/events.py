@@ -104,9 +104,10 @@ EVENT_TYPES = frozenset(
         # `phase` says which of the SDK's four task messages this came from, and `status`, when present, is one of its
         # own pending/running/paused/completed/failed/killed/stopped values. The "started" phase also carries
         # `task_type` (the SDK's own kind string for the task) when the SDK reports one; the key is absent otherwise,
-        # never null. A last phase, "turn_ended", names no task: Claude's turn is over and only its tasks are left, while
-        # "waiting_for_input" is held back until they finish. ObserveAdapter/CodexAdapter never emit this: neither drives a session through a client that can
-        # stop a task.
+        # never null. Two more phases name no task and speak of Claude's own turn: "turn_ended" when only its tasks are
+        # left ("waiting_for_input" is held back until they finish), and "turn_started" when Claude goes on without a
+        # new message from the user. ObserveAdapter/CodexAdapter never emit this: neither drives a session through a
+        # client that can stop a task.
         "task_update",
         # Bug fix (user report): a calibrated guess at a rate-limit
         # window's current utilization, filling the gap between real
