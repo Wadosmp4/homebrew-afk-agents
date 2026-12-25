@@ -1496,6 +1496,15 @@ async def test_a_message_to_a_crashed_session_brings_it_back(running_daemon, pho
         await phone.close()
 
 
+async def _saved_as(daemon, session_id, **expected) -> None:
+    """Waits for the session's row to say this: the phone hears of a change before it is written."""
+    def says() -> bool:
+        row = session_registry.get_session(session_id, daemon.session_registry_path)
+        return row is not None and all(getattr(row, name) == value for name, value in expected.items())
+
+    await _wait_until(says, timeout=5.0)
+
+
 @pytest.mark.asyncio
 async def test_a_message_to_a_session_the_person_ended_is_answered_as_unavailable(running_daemon, phone_token):
     daemon, port, fake_clients = running_daemon
@@ -1505,9 +1514,7 @@ async def test_a_message_to_a_session_the_person_ended_is_answered_as_unavailabl
         session_id = (await phone.next_event())["session_id"]
         fake_clients[0].push(_STOP)  # the CLI finished by itself; the adapter still lists the session
         assert (await phone.next_event())["type"] == "session_ended"
-        await _wait_until(
-            lambda: session_registry.get_session(session_id, daemon.session_registry_path).status == "ended", timeout=5.0
-        )
+        await _saved_as(daemon, session_id, status="ended")
         await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "one more"})
         assert (await phone.next_event(timeout=5.0))["type"] == "session_unavailable"
         assert len(fake_clients) == 1
@@ -1718,10 +1725,7 @@ async def test_set_session_permission_mode_action_applies_live_and_persists_for_
         assert fake_clients[0].disconnected is False  # no reconnect
 
         # The change is confirmed to the phone before it is saved, so wait for the save.
-        await _wait_until(
-            lambda: session_registry.get_session(session_id, daemon.session_registry_path).permission_mode == "plan",
-            timeout=5.0,
-        )
+        await _saved_as(daemon, session_id, permission_mode="plan")
     finally:
         await phone.close()
 
@@ -1750,10 +1754,7 @@ async def test_set_session_model_action_applies_live_and_persists_for_a_later_re
         assert fake_clients[0].disconnected is False  # no reconnect
 
         # The change is confirmed to the phone before it is saved, so wait for the save.
-        await _wait_until(
-            lambda: session_registry.get_session(session_id, daemon.session_registry_path).model == "claude-opus-5",
-            timeout=5.0,
-        )
+        await _saved_as(daemon, session_id, model="claude-opus-5")
     finally:
         await phone.close()
 
