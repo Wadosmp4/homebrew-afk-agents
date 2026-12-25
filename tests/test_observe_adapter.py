@@ -29,6 +29,13 @@ async def _wait_until(predicate, timeout: float = 2.0) -> None:
     await asyncio.wait_for(_poll(), timeout=timeout)
 
 
+async def _start(adapter: ObserveAdapter) -> None:
+    """Starts it and waits for its first scan, which takes what it finds for history: a file made while that scan still
+    runs, as on a slow computer, would have its first lines passed over."""
+    await adapter.start()
+    await _wait_until(lambda: adapter._initial_scan_done, timeout=10.0)
+
+
 def _write_line(path, obj) -> None:
     with open(path, "a") as f:
         f.write(json.dumps(obj) + "\n")
@@ -46,7 +53,7 @@ async def adapter(tmp_path):
         watch_poll_interval=FAST_POLL,
         tail_poll_interval=FAST_POLL,
     )
-    await a.start()
+    await _start(a)
     yield a
     await a.stop()
 
@@ -483,7 +490,7 @@ async def test_a_codex_session_this_companion_runs_is_not_watched_as_well(tmp_pa
         projects_dir=str(tmp_path / "p"), codex_sessions_dir=str(codex_sessions_dir), socket_path=_short_socket_path(),
         watch_poll_interval=FAST_POLL, tail_poll_interval=FAST_POLL,
     )
-    await adapter.start()
+    await _start(adapter)
     try:
         transcript = day_dir / f"rollout-{ts}-0199.jsonl"
         transcript.touch()  # its first line can come a moment after the file
@@ -725,7 +732,7 @@ async def test_auto_approve_policy_allows_an_allowlisted_command_without_a_phone
         tail_poll_interval=FAST_POLL,
         auto_approve=True,
     )
-    await a.start()
+    await _start(a)
     try:
         await _wait_until(lambda: "session-auto" in a.discover_sessions())
         events = a.subscribe("session-auto")
@@ -768,7 +775,7 @@ async def test_auto_approve_policy_still_blocks_a_denylisted_command_for_observe
         tail_poll_interval=FAST_POLL,
         auto_approve=True,
     )
-    await a.start()
+    await _start(a)
     try:
         await _wait_until(lambda: "session-denylist" in a.discover_sessions())
         events = a.subscribe("session-denylist")
@@ -834,7 +841,7 @@ async def test_auto_approve_never_resolves_a_structured_question(tmp_path):
         tail_poll_interval=FAST_POLL,
         auto_approve=True,
     )
-    await a.start()
+    await _start(a)
     try:
         await _wait_until(lambda: "session-question" in a.discover_sessions())
         events = a.subscribe("session-question")
@@ -919,7 +926,7 @@ async def test_preexisting_transcript_content_is_not_replayed(tmp_path):
     _write_line(transcript, {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "old, pre-existing turn"}]}})
 
     a = ObserveAdapter(projects_dir=str(projects_dir), socket_path=_short_socket_path(), watch_poll_interval=FAST_POLL, tail_poll_interval=FAST_POLL)
-    await a.start()
+    await _start(a)
     try:
         await _wait_until(lambda: "session-old-content" in a.discover_sessions())
         events = a.subscribe("session-old-content")
@@ -957,7 +964,7 @@ async def test_stale_transcript_is_never_watched(tmp_path):
         tail_poll_interval=FAST_POLL,
         stale_after_seconds=500,
     )
-    await a.start()
+    await _start(a)
     try:
         await asyncio.sleep(FAST_POLL * 10)
         assert "session-stale" not in a.discover_sessions()
@@ -981,7 +988,7 @@ async def test_watched_session_count_is_capped(tmp_path):
         tail_poll_interval=FAST_POLL,
         max_watched_sessions=1,
     )
-    await a.start()
+    await _start(a)
     try:
         await _wait_until(lambda: len(a.discover_sessions()) >= 1)
         await asyncio.sleep(FAST_POLL * 10)
@@ -1010,7 +1017,7 @@ async def test_a_session_left_idle_gives_its_place_to_a_newer_one(tmp_path, monk
         tail_poll_interval=FAST_POLL,
         max_watched_sessions=1,
     )
-    await a.start()
+    await _start(a)
     try:
         await _wait_until(lambda: "session-a" in a.discover_sessions())
         (project_dir / "session-b.jsonl").touch()
@@ -1044,7 +1051,7 @@ async def test_a_session_from_a_client_not_in_required_entrypoints_is_never_watc
         tail_poll_interval=FAST_POLL,
         required_entrypoints=frozenset({"claude-desktop"}),
     )
-    await a.start()
+    await _start(a)
     try:
         await asyncio.sleep(FAST_POLL * 10)
         assert "session-vscode" not in a.discover_sessions()
@@ -1069,7 +1076,7 @@ async def test_a_transcript_that_has_not_named_its_client_yet_is_looked_at_again
         tail_poll_interval=FAST_POLL,
         required_entrypoints=frozenset({"claude-desktop"}),
     )
-    await a.start()
+    await _start(a)
     try:
         await asyncio.sleep(FAST_POLL * 10)
         assert "session-late" not in a.discover_sessions()
@@ -1107,7 +1114,7 @@ async def test_a_transcript_from_another_client_stays_turned_away_once_it_has_sa
         tail_poll_interval=FAST_POLL,
         required_entrypoints=frozenset({"claude-desktop"}),
     )
-    await a.start()
+    await _start(a)
     try:
         await asyncio.sleep(FAST_POLL * 10)
         assert "session-code" not in a.discover_sessions()
@@ -1132,7 +1139,7 @@ async def test_a_session_matching_one_of_several_required_entrypoints_is_watched
         tail_poll_interval=FAST_POLL,
         required_entrypoints=frozenset({"claude-desktop", "claude-vscode"}),
     )
-    await a.start()
+    await _start(a)
     try:
         await _wait_until(lambda: "session-desktop" in a.discover_sessions())
     finally:
@@ -1154,7 +1161,7 @@ async def test_no_required_entrypoints_means_no_filtering(tmp_path):
         watch_poll_interval=FAST_POLL,
         tail_poll_interval=FAST_POLL,
     )
-    await a.start()
+    await _start(a)
     try:
         await _wait_until(lambda: "session-anything" in a.discover_sessions())
     finally:
@@ -1175,7 +1182,7 @@ async def test_set_required_entrypoints_changes_filtering_for_transcripts_discov
         tail_poll_interval=FAST_POLL,
         required_entrypoints=frozenset({"claude-desktop"}),
     )
-    await a.start()
+    await _start(a)
     try:
         assert a.get_required_entrypoints() == frozenset({"claude-desktop"})
         a.set_required_entrypoints(frozenset({"claude-vscode"}))
@@ -1309,7 +1316,7 @@ async def test_discovers_a_codex_rollout_transcript_and_tags_it_agent_codex(tmp_
         watch_poll_interval=FAST_POLL,
         tail_poll_interval=FAST_POLL,
     )
-    await a.start()
+    await _start(a)
     try:
         session_id = f"rollout-{ts}-abc123"
         await _wait_until(lambda: session_id in a.discover_sessions())
@@ -1340,7 +1347,7 @@ async def test_codex_session_content_normalizes_user_and_assistant_messages(tmp_
         watch_poll_interval=FAST_POLL,
         tail_poll_interval=FAST_POLL,
     )
-    await a.start()
+    await _start(a)
     try:
         session_id = f"rollout-{ts}-def456"
         await _wait_until(lambda: session_id in a.discover_sessions())
@@ -1414,7 +1421,7 @@ async def test_claude_code_and_codex_discovery_coexist_without_interfering(tmp_p
         watch_poll_interval=FAST_POLL,
         tail_poll_interval=FAST_POLL,
     )
-    await a.start()
+    await _start(a)
     try:
         claude_session_id = "session-claude-1"
         codex_session_id = f"rollout-{ts}-ghi789"
@@ -1467,7 +1474,7 @@ async def test_a_codex_transcript_from_yesterday_is_still_discovered(tmp_path):
         watch_poll_interval=FAST_POLL,
         tail_poll_interval=FAST_POLL,
     )
-    await a.start()
+    await _start(a)
     try:
         session_id = f"rollout-{ts}-jkl012"
         await _wait_until(lambda: session_id in a.discover_sessions())
@@ -1504,7 +1511,7 @@ async def test_a_full_claude_budget_does_not_starve_codex_discovery(tmp_path):
         tail_poll_interval=FAST_POLL,
         max_watched_sessions=1,
     )
-    await a.start()
+    await _start(a)
     try:
         codex_session_id = f"rollout-{ts}-mno345"
         # Two Claude sessions compete for the one Claude place, and the Codex session has its own.
@@ -1547,7 +1554,7 @@ async def test_watch_loop_survives_an_exception_mid_scan_and_keeps_discovering_l
 
     monkeypatch.setattr(a, "_list_candidate_transcripts", flaky_list)
 
-    await a.start()
+    await _start(a)
     try:
         await _wait_until(lambda: calls["n"] >= 1)
         # A transcript made after the error is found.
@@ -1576,7 +1583,7 @@ async def test_ended_sessions_no_longer_count_toward_the_watched_cap(tmp_path):
         tail_poll_interval=FAST_POLL,
         max_watched_sessions=1,
     )
-    await a.start()
+    await _start(a)
     try:
         await _wait_until(lambda: "session-a" in a.discover_sessions())
 
@@ -1634,7 +1641,7 @@ async def test_adapter_stop_denies_any_still_pending_permission_request(tmp_path
         watch_poll_interval=FAST_POLL,
         tail_poll_interval=FAST_POLL,
     )
-    await a.start()
+    await _start(a)
     await _wait_until(lambda: "session-stop-pending" in a.discover_sessions())
     events = a.subscribe("session-stop-pending")
     await events.__anext__()  # session_started
@@ -1687,7 +1694,7 @@ async def _running_adapter(tmp_path, **options):
         projects_dir=str(tmp_path / "projects"), socket_path=_short_socket_path(), watch_poll_interval=FAST_POLL,
         tail_poll_interval=FAST_POLL, stale_check_interval=FAST_POLL, **options,
     )
-    await adapter.start()
+    await _start(adapter)
     return adapter
 
 

@@ -80,6 +80,12 @@ async def _wait_until(predicate, timeout: float = 2.0) -> None:
     await asyncio.wait_for(_poll(), timeout=timeout)
 
 
+async def _connected_and_watching(daemon: CompanionDaemon) -> None:
+    """Also past its first look for transcripts, which takes what it finds for history: one that a test makes while that
+    still runs, as on a slow computer, would have its first lines passed over."""
+    await _wait_until(lambda: daemon.state == "connected" and daemon.observe_adapter._initial_scan_done, timeout=10.0)
+
+
 @pytest_asyncio.fixture
 async def relay(tmp_path, pg_url):
     db_path = pg_url
@@ -951,7 +957,7 @@ async def running_daemon(relay, companion_token, tmp_path):
     )
     save_config(daemon.config_path, daemon.config)
     task = asyncio.create_task(daemon.run())
-    await _wait_until(lambda: daemon.state == "connected")
+    await _connected_and_watching(daemon)
     yield daemon, port, fake_clients
     await _stop_daemon(daemon, task)
 
@@ -973,7 +979,7 @@ async def running_daemon_with_codex(relay, companion_token, tmp_path):
     )
     save_config(daemon.config_path, daemon.config)
     task = asyncio.create_task(daemon.run())
-    await _wait_until(lambda: daemon.state == "connected")
+    await _connected_and_watching(daemon)
     yield daemon, port, fake_sdk_clients, fake_codex_clients
     await _stop_daemon(daemon, task)
 
