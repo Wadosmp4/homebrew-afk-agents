@@ -8,6 +8,7 @@ import pytest
 from companion import e2ee
 from companion.config import CompanionConfig, load_config, save_config
 from companion.keyring import COMMAND_MAX_AGE_SECONDS, ROTATE_AFTER_SECONDS, Keyring, event_header
+from companion.secret_store import SecretStoreError
 
 COMPUTER_ID = "computer-1"
 
@@ -40,13 +41,14 @@ class Phone:
         self.known_phones = body["phones"]
         self.epochs = {int(n): e2ee.b64decode(k) for n, k in body["epochs"].items()}
 
-    def command(self, computer_public, action, sent_at, command_id="c-1", session_id=None, cls="other"):
+    def command(self, computer_public, action, sent_at, command_id="c-1", session_id=None, cls="other", **ids):
         header = {
             "device_id": COMPUTER_ID, "requester_device_id": self.id, "session_id": session_id, "class": cls,
-            "client_action_id": None, "client_request_id": None, "rate_limit_type": None,
+            "client_action_id": None, "client_request_id": None, "rate_limit_type": None, **ids,
         }
         body = {"action": action, "id": command_id, "sent_at": int(sent_at * 1000)}
-        bound = [COMPUTER_ID, self.id, session_id, cls, None, None, None]
+        bound = [COMPUTER_ID, self.id, session_id, cls]
+        bound += [header[name] for name in ("client_action_id", "client_request_id", "rate_limit_type")]
         sealed = e2ee.seal(self.pair_key(computer_public), "action", session_id or "", bound, json.dumps(body).encode())
         return {**header, "sealed": sealed}
 
@@ -197,6 +199,20 @@ def test_a_removed_phone_cannot_read_what_comes_after_or_send_commands(path, clo
     assert ring.open_action(goes.command(ring.public_key, {"kind": "x"}, clock.now)) is None
 
 
+def test_a_removed_phone_loses_the_key_once_it_can_be_stored_again(path, clock, monkeypatch):
+    ring = _keyring(path, clock)
+    _paired(ring, clock, Phone("stays"))
+    goes = _paired(ring, clock, Phone("goes"))
+    with monkeypatch.context() as locked:
+        locked.setattr(ring, "_save_epochs", lambda epochs: (_ for _ in ()).throw(SecretStoreError("locked")))
+        with pytest.raises(SecretStoreError):
+            ring.sync_phones(["stays"])
+
+    # The relay sends the same list again on the next connection.
+    assert ring.sync_phones(["stays"]) is True
+    assert ring.seal_event("s", "content", None, None, {})["e"] not in goes.epochs
+
+
 def test_syncing_with_the_same_phones_changes_nothing(path, clock):
     ring = _keyring(path, clock)
     phone = _paired(ring, clock)
@@ -263,6 +279,22 @@ def test_a_command_cannot_claim_a_cheaper_class_than_it_is(path, clock, action, 
     ring = _keyring(path, clock)
     phone = _paired(ring, clock)
     assert ring.open_action(phone.command(ring.public_key, action, clock.now, cls=cls)) is None
+
+
+@pytest.mark.parametrize("name", ["client_action_id", "client_request_id", "rate_limit_type"])
+def test_what_the_relay_counts_by_must_be_what_the_command_says(path, clock, name):
+    ring = _keyring(path, clock)
+    phone = _paired(ring, clock)
+
+    def opens(sealed_id, told_id, command_id):
+        action = {"kind": "start_session", name: sealed_id}
+        return ring.open_action(
+            phone.command(ring.public_key, action, clock.now, command_id=command_id, cls="start", **{name: told_id})
+        )
+
+    assert opens("a-new-one", "counted-already", "c-1") is None
+    assert opens("a-new-one", None, "c-2") is None
+    assert opens("same", "same", "c-3") is not None
 
 
 def test_the_header_session_must_be_the_sealed_one(path, clock):

@@ -504,6 +504,17 @@ def test_the_sweep_keeps_undelivered_outgoing_files_and_deletes_ones_delivered_l
     assert not any(p.name.startswith(delivered.offer_id) for p in store.outgoing_dir(SESSION).iterdir())
 
 
+def test_the_sweep_does_not_take_a_json_file_that_was_sent_for_one_of_its_own_records(store, tmp_path):
+    source = tmp_path / "package.json"
+    source.write_text('{"name": "my-app", "version": "1.0.0"}')
+    record = store.save_outgoing(SESSION, source)
+
+    store.sweep()
+
+    assert store.lookup_outgoing(SESSION, record.offer_id) is not None
+    assert record.path.read_text() == source.read_text()
+
+
 def test_the_sweep_removes_empty_old_session_folders_but_not_fresh_ones(store):
     old = store.ensure_session_dirs("old-session")
     fresh = store.ensure_session_dirs("fresh-session")

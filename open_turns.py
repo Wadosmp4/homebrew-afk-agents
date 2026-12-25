@@ -13,10 +13,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from . import private_files
 from .session_registry import DEFAULT_SESSION_REGISTRY_PATH
 
 _TABLE = (
@@ -102,7 +102,6 @@ class OpenTurns:
 
     @contextlib.contextmanager
     def _db(self):
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+        with contextlib.closing(private_files.connect(self.path)) as conn, conn:
             conn.execute(_TABLE)
             yield conn

@@ -39,6 +39,7 @@ class EventOutbox:
         self._waiting: OrderedDict[str, dict[str, Any]] = OrderedDict()
         # The oldest event when a connection last ended on it, and how many in a row have.
         self._suspect: tuple[Optional[str], int] = (None, 0)
+        self._relay_names_refs = False
 
     def __len__(self) -> int:
         return len(self._waiting)
@@ -80,7 +81,11 @@ class EventOutbox:
         if not (stored or refused or busy):
             return None
         ref = reply.get("ref")
-        if not isinstance(ref, str):
+        if isinstance(ref, str):
+            self._relay_names_refs = True
+        elif self._relay_names_refs:
+            return None  # about an event that was sent without one, and is not kept here
+        else:
             # A relay from before `ref` answers in the order it was sent, so this is about the oldest.
             ref = next(iter(self._waiting), None)
         if ref not in self._waiting:

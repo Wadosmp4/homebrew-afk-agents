@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -118,7 +119,10 @@ def build_plan(target: str, install: Optional[str] = None, pinned: bool = False)
             raise UpdateError("Homebrew installs the version its formula names; --to only works with a pip install.")
         commands = [["brew", "update"], ["brew", "upgrade", BREW_FORMULA]]
     else:
-        commands = [[sys.executable, "-m", "pip", "install", "--upgrade", f"{PIP_SOURCE}@v{target}"]]
+        # Codex support is an extra that is chosen when installing, and stays chosen.
+        extra = "[codex]" if importlib.util.find_spec("openai_codex") is not None else ""
+        source = f"{PACKAGE_NAME}{extra} @ {PIP_SOURCE}@v{target}"
+        commands = [[sys.executable, "-m", "pip", "install", "--upgrade", source]]
     return Plan(install=install, commands=commands, restart=restart_command(install))
 
 

@@ -596,8 +596,8 @@ class AttachmentStore:
         for meta_path in list(folder.glob("*.json")):
             offer_id = meta_path.stem
             meta = _read_json(meta_path)
-            if meta is None or not is_valid_id(offer_id):
-                continue  # unreadable: left to the age rule below
+            if meta is None or not is_valid_id(offer_id) or not {"sha256", "delivered_at"} <= meta.keys():
+                continue  # unreadable, or a .json file that was sent: its own record speaks for it
             file_path = folder / f"{offer_id}-{safe_file_name(meta.get('name'))}"
             delivered_at = meta.get("delivered_at")
             delivered_long_ago = isinstance(delivered_at, (int, float)) and delivered_at < cutoff

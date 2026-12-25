@@ -30,6 +30,11 @@ class SecretStoreError(Exception):
     """The Keychain refused, timed out or returned something other than what was written."""
 
 
+class SecretMissing(SecretStoreError):
+    """The Keychain answers, and has no login for this config: it was reset, or the home folder moved to a new Mac. The
+    computer has to be paired again."""
+
+
 class KeychainStore:
     def __init__(
         self,

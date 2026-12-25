@@ -11,10 +11,16 @@ import websockets
 
 from .. import permission_rules
 from ..adapters.observe_adapter import KNOWN_ENTRYPOINTS
-from ..config import save_config
+from ..config import update_config_field
 from .common import _PHONE_SETTABLE_CLI_ENV_KEYS, _VALID_ACCOUNTS, _VALID_CODEX_ACCOUNTS, _is_valid_remote_cli_path
 
 logger = logging.getLogger(__name__)
+
+
+async def _save(ctx, *names: str) -> None:
+    """Writes only what was changed here. Saving the whole config would undo what a command on this computer (`token
+    set`, `pair`) has written since the daemon read it."""
+    await asyncio.to_thread(update_config_field, ctx.config_path, **{name: getattr(ctx.config, name) for name in names})
 
 
 async def refuse_credential_action(ctx, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
@@ -60,7 +66,7 @@ async def handle_set_observe_entrypoints(
     chosen = frozenset(entrypoints)
     ctx.observe_adapter.set_required_entrypoints(chosen)
     ctx.config.observe_entrypoints = sorted(chosen)
-    await asyncio.to_thread(save_config, ctx.config_path, ctx.config)
+    await _save(ctx, "observe_entrypoints")
     await handle_get_observe_settings(ctx, ws)  # confirm back with the new state
 
 
@@ -89,7 +95,7 @@ async def handle_set_auto_approve_settings(
     if auto_approve is not None:
         ctx.observe_adapter.set_auto_approve(bool(auto_approve))
         ctx.config.observe_auto_approve = bool(auto_approve)
-    await asyncio.to_thread(save_config, ctx.config_path, ctx.config)
+        await _save(ctx, "observe_auto_approve")
     await handle_get_auto_approve_settings(ctx, ws)  # confirm back with the new state
 
 
@@ -150,7 +156,7 @@ async def handle_set_cli_settings(
             rejected.append("cli_env")
         else:
             ctx.config.cli_env = dict(cli_env)
-    await asyncio.to_thread(save_config, ctx.config_path, ctx.config)
+    await _save(ctx, "cli_path", "cli_env")
     # confirm back with the (possibly-unchanged) state, naming anything that was refused
     await handle_get_cli_settings(ctx, ws, tuple(rejected))
 
@@ -193,7 +199,7 @@ async def handle_set_active_account(
         await handle_get_account_settings(ctx, ws)
         return
     ctx.config.active_account = active_account
-    await asyncio.to_thread(save_config, ctx.config_path, ctx.config)
+    await _save(ctx, "active_account")
     await handle_get_account_settings(ctx, ws)
 
 
@@ -203,7 +209,7 @@ async def handle_clear_personal_account_token(ctx, ws: "websockets.WebSocketClie
     ctx.config.personal_oauth_token = None
     if ctx.config.active_account == "personal":
         ctx.config.active_account = "vscode"
-    await asyncio.to_thread(save_config, ctx.config_path, ctx.config)
+    await _save(ctx, "personal_oauth_token", "active_account")
     await handle_get_account_settings(ctx, ws)
 
 
@@ -230,7 +236,7 @@ async def handle_set_active_codex_account(
         await handle_get_account_settings(ctx, ws)
         return
     ctx.config.codex_active_account = codex_active_account
-    await asyncio.to_thread(save_config, ctx.config_path, ctx.config)
+    await _save(ctx, "codex_active_account")
     await handle_get_account_settings(ctx, ws)
 
 
@@ -239,7 +245,7 @@ async def handle_clear_personal_codex_account_token(ctx, ws: "websockets.WebSock
     ctx.config.codex_personal_api_key = None
     if ctx.config.codex_active_account == "personal":
         ctx.config.codex_active_account = "vscode"
-    await asyncio.to_thread(save_config, ctx.config_path, ctx.config)
+    await _save(ctx, "codex_personal_api_key", "codex_active_account")
     await handle_get_account_settings(ctx, ws)
 
 

@@ -87,6 +87,8 @@ async def _report_start_failed(
         return
     # It may be tried again under the same id.
     ctx._started_requests.pop(request_id, None)
+    # The one it was asked on may have been replaced in the seconds a start takes.
+    ws = ctx._connection_for(ws) or ws
     token = ctx.config.device_token
     await ws.send(json.dumps({"token": token, "type": "start_failed", "client_request_id": request_id}))
     event = Event(

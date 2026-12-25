@@ -8,7 +8,7 @@ import sqlite3
 import time
 from typing import Any, Callable, Iterable, Optional
 
-from . import e2ee
+from . import e2ee, private_files
 from .config import CompanionConfig, load_config, update_config_field
 
 ROTATE_AFTER_SECONDS = 7 * 24 * 3600
@@ -46,7 +46,7 @@ def event_header(event_type: str, data: dict[str, Any]) -> tuple[str, Optional[s
 
 def store_pairing_secret(path: str, secret: bytes, ttl: float, clock: Callable[[], float] = time.time) -> None:
     """Records a secret shown on screen, where the running service looks for it when a phone answers."""
-    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+    with contextlib.closing(private_files.connect(path)) as conn, conn:
         conn.execute("PRAGMA secure_delete = ON")
         conn.execute(_PAIRING_SECRETS_TABLE)
         conn.execute("DELETE FROM pairing_secrets WHERE expires_at < ?", (clock(),))
@@ -60,6 +60,13 @@ def command_class(action: dict[str, Any]) -> str:
     if action.get("kind") == "resolve_agent_limit_offer" and action.get("decision") == "accept":
         return "handoff"
     return "other"
+
+
+_COUNTED_IDS = ("client_action_id", "client_request_id", "rate_limit_type")
+
+
+def _text(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) else None
 
 
 class Keyring:
@@ -92,7 +99,7 @@ class Keyring:
 
     @contextlib.contextmanager
     def _db(self):
-        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+        with contextlib.closing(private_files.connect(self.path)) as conn, conn:
             conn.execute("PRAGMA secure_delete = ON")
             yield conn
 
@@ -213,8 +220,10 @@ class Keyring:
         kept = {phone_id: key for phone_id, key in self.config.e2ee_phones.items() if phone_id in live}
         if len(kept) == len(self.config.e2ee_phones):
             return False
-        self._save(e2ee_phones=kept)
+        # The key first: if it cannot be stored now, the list stays as it was and the next one from the relay tries
+        # again. The other way round, the removed phone would keep the key in use until the weekly change.
         self.rotate()
+        self._save(e2ee_phones=kept)
         return True
 
     def grant(self, phone_id: str) -> Optional[dict[str, Any]]:
@@ -254,6 +263,9 @@ class Keyring:
         except (e2ee.SealError, ValueError, KeyError, TypeError, RecursionError):
             return None
         if command_class(action) != cls or action.get("session_id") not in (None, session_id):
+            return None
+        # The relay counts a free account's starts by these. A command may not say one thing there and another here.
+        if any(_text(action.get(name)) != wire.get(name) for name in _COUNTED_IDS):
             return None
         now = self.clock()
         if abs(now - sent_at) > COMMAND_MAX_AGE_SECONDS:

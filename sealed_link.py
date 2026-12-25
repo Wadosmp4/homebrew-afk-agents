@@ -49,6 +49,7 @@ class SealedLink:
         self._caught_up = asyncio.Event()
         if not self._unconfirmed:
             self._caught_up.set()
+        self.is_over = False
         self._retries: set[asyncio.Task] = set()
         self._written: set[str] = set()
 
@@ -60,6 +61,9 @@ class SealedLink:
 
     def ended(self) -> None:
         """The connection is over."""
+        self.is_over = True
+        # Whoever still waits to write to it finds that out now, instead of waiting for good.
+        self._caught_up.set()
         for task in self._retries:
             task.cancel()
         self.outbox.connection_ended(self._written)

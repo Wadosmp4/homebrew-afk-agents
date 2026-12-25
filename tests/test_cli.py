@@ -12,11 +12,13 @@ from __future__ import annotations
 
 from companion import e2ee
 
+import http.client
 import io
 import json
 import os
 import socket
 import threading
+import time
 import urllib.error
 import uuid
 
@@ -25,7 +27,8 @@ import pytest
 import companion.cli as cli
 from companion.cli import _derive_ws_url, main
 from companion.invite import check_ws_url
-from companion.config import load_config
+from companion.config import CompanionConfig, load_config, save_config
+from companion.secret_store import SecretMissing
 
 
 def test_configure_writes_a_config_file_that_is_owner_only_readable(tmp_path):
@@ -671,7 +674,8 @@ def test_setup_stops_cleanly_on_an_invalid_bootstrap_code(monkeypatch, tmp_path,
     # absent config row rather than raw file non-existence.
     with pytest.raises(FileNotFoundError):
         load_config(str(config_path))
-    assert "Could not claim that code" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Could not use that invitation" in out and "Ask whoever sent it for a new one" in out
 
 
 # --- `token set` (U2) -------------------------------------------------------
@@ -983,3 +987,111 @@ def test_the_http_helpers_send_the_secret_in_a_body_never_in_the_url(monkeypatch
         ("https://relay.example.com/pairing/companion-request", {"label": "Mac", "claim_secret": "s" * 43}),
         ("https://relay.example.com/pairing/companion-claim", {"code": "48291357", "claim_secret": "s" * 43}),
     ]
+
+
+# --- when something goes wrong while a person waits ---------------------------
+
+
+def _pair(config_path, *extra):
+    main(["pair", "--relay-url", "https://relay.example.com", "--poll-interval", "0.01", "--config-path", str(config_path), *extra])
+
+
+def _asks_for_a_code(monkeypatch, expires_at="later"):
+    monkeypatch.setattr(cli, "_request_companion_pairing", lambda *a: {"code": "111111", "expires_at": expires_at})
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        urllib.error.URLError("no route to host"),
+        http.client.RemoteDisconnected("closed without an answer"),
+        http.client.IncompleteRead(b"{"),
+        urllib.error.HTTPError("https://relay.example.com", 503, "starting", None, None),
+        ValueError("not json"),
+    ],
+)
+def test_one_lost_answer_does_not_end_the_wait_for_approval(monkeypatch, tmp_path, fault):
+    _asks_for_a_code(monkeypatch)
+    answers = iter([fault, {"status": "pending"}, {"status": "approved", "token": "new-token"}])
+
+    def poll(*_args):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(cli, "_poll_claim", poll)
+
+    _pair(tmp_path / "config.db")
+
+    assert load_config(str(tmp_path / "config.db")).device_token == "new-token"
+
+
+def test_a_relay_that_never_answers_does_not_hold_a_command_for_ever(monkeypatch):
+    monkeypatch.setattr(cli, "REQUEST_SECONDS", 0.2)
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        with pytest.raises(OSError):
+            cli._http_post_json(f"http://127.0.0.1:{silent.getsockname()[1]}/x", {})
+
+
+def test_ctrl_c_while_waiting_ends_without_a_traceback(monkeypatch, tmp_path, capsys):
+    _asks_for_a_code(monkeypatch)
+    monkeypatch.setattr(cli, "_poll_claim", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt))
+
+    with pytest.raises(SystemExit) as stopped:
+        _pair(tmp_path / "config.db")
+
+    assert stopped.value.code == 130
+    assert "Stopped." in capsys.readouterr().out
+
+
+def test_the_time_a_code_ends_is_told_by_this_computers_clock(monkeypatch):
+    monkeypatch.setenv("TZ", "Europe/Kyiv")
+    time.tzset()
+    try:
+        assert cli._local_time("2026-12-25T18:49:59.123456+00:00") == "20:49"
+        assert cli._local_time("2026-12-25T18:49:59Z") == "20:49"
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+@pytest.mark.parametrize("running, says", [(True, "previous login"), (False, "picks this up on its own")])
+def test_a_new_login_beside_a_connected_companion_says_to_restart_it(monkeypatch, tmp_path, capsys, running, says):
+    path = str(tmp_path / "config.db")
+    save_config(path, CompanionConfig(relay_url="wss://relay.example.com/ws/companion", device_token="old"))
+    monkeypatch.setattr(cli.single_instance, "is_running", lambda _path: running)
+    _asks_for_a_code(monkeypatch)
+    monkeypatch.setattr(cli, "_poll_claim", lambda *a: {"status": "approved", "token": "new"})
+
+    _pair(path)
+
+    assert says in capsys.readouterr().out
+
+
+def test_an_empty_token_does_not_replace_a_good_one(monkeypatch, tmp_path, capsys):
+    path = str(tmp_path / "config.db")
+    save_config(
+        path, CompanionConfig(relay_url="wss://relay.example.com/ws/companion", device_token="t", personal_oauth_token="good")
+    )
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: "  ")
+
+    with pytest.raises(SystemExit):
+        main(["token", "set", "claude", "--config-path", path])
+
+    assert load_config(path).personal_oauth_token == "good"
+    assert "nothing was changed" in capsys.readouterr().out
+
+
+def test_setup_pairs_again_when_the_keychain_has_lost_the_login(monkeypatch, tmp_path, capsys):
+    path = str(tmp_path / "config.db")
+    monkeypatch.setattr(cli, "load_config", lambda _path: (_ for _ in ()).throw(SecretMissing("not in the Keychain")))
+    asked = []
+    monkeypatch.setattr(cli, "_request_and_await_companion_approval", lambda url, *a: asked.append(url))
+    monkeypatch.setattr("builtins.input", _fake_input("n"))
+
+    main(["setup", "--relay-url", "https://relay.example.com", "--config-path", path])
+
+    assert asked == ["https://relay.example.com"]
+    assert "has to be paired again" in capsys.readouterr().out

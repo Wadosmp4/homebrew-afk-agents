@@ -36,12 +36,13 @@ from claude_agent_sdk import RateLimitEvent, RateLimitInfo, TaskNotificationMess
 from companion.adapters.codex_adapter import CodexAdapter
 from companion.adapters.observe_adapter import KNOWN_ENTRYPOINTS, ObserveAdapter
 from companion.adapters.sdk_adapter import SDKAdapter
-from companion.config import CompanionConfig, load_config, save_config
+from companion.config import CompanionConfig, load_config, save_config, update_config_field
 from companion import daemon as daemon_module
 from companion.actions import projects as project_actions
 from companion.actions import sessions as session_actions
 from companion.actions import settings as settings_actions
 from companion.daemon import COMPANION_VERSION, CompanionDaemon
+from companion.open_turns import OpenTurns
 from companion import git_status, session_registry
 from companion.tests.test_codex_adapter import FakeCodexClient, _rate_limits_notification
 from companion.tests.test_sdk_adapter import _STOP, FakeSDKClient
@@ -1068,6 +1069,7 @@ async def running_daemon(relay, companion_token, tmp_path):
         config_path=str(tmp_path / "companion_config.json"),
         session_registry_path=str(tmp_path / "session_registry.db"),
     )
+    save_config(daemon.config_path, daemon.config)
     task = asyncio.create_task(daemon.run())
     await _wait_until(lambda: daemon.state == "connected")
     yield daemon, port, fake_clients
@@ -1092,6 +1094,7 @@ async def running_daemon_with_codex(relay, companion_token, tmp_path):
         config_path=str(tmp_path / "companion_config.json"),
         session_registry_path=str(tmp_path / "session_registry.db"),
     )
+    save_config(daemon.config_path, daemon.config)
     task = asyncio.create_task(daemon.run())
     await _wait_until(lambda: daemon.state == "connected")
     yield daemon, port, fake_sdk_clients, fake_codex_clients
@@ -3801,11 +3804,10 @@ async def test_set_cli_settings_rejects_a_non_dict_cli_env_instead_of_crashing(r
 async def test_an_action_that_fails_is_logged_without_its_values(running_daemon, phone_token, monkeypatch, caplog):
     import logging
 
-
     def boom(*args, **kwargs):
         raise RuntimeError("simulated dispatch failure")
 
-    monkeypatch.setattr(settings_actions, "save_config", boom)
+    monkeypatch.setattr(settings_actions, "update_config_field", boom)
 
     _daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
@@ -3877,8 +3879,7 @@ async def test_a_claude_token_action_is_refused_not_stored_and_not_logged(runnin
 
     assert replies == ["account_settings"]  # the phone is told the unchanged state, nothing else
     assert daemon.config.personal_oauth_token is None
-    with pytest.raises(FileNotFoundError):  # nothing was saved at all
-        load_config(daemon.config_path)
+    assert load_config(daemon.config_path).personal_oauth_token is None
     assert "sk-ant-oat-test-token" not in caplog.text
     assert "refused set_personal_account_token" in caplog.text
 
@@ -4039,8 +4040,7 @@ async def test_a_codex_key_action_is_refused_not_stored_and_not_logged(running_d
 
     assert replies == ["account_settings"]
     assert daemon.config.codex_personal_api_key is None
-    with pytest.raises(FileNotFoundError):  # nothing was saved at all
-        load_config(daemon.config_path)
+    assert load_config(daemon.config_path).codex_personal_api_key is None
     assert "sk-codex-test-token" not in caplog.text
     assert "refused set_personal_codex_account_token" in caplog.text
 
@@ -6267,3 +6267,87 @@ async def test_every_snapshot_under_a_fixed_underscore_id_is_marked_transient(tm
     underscore_ids = re.findall(r'"session_id": f?"(_[a-z_]+)', source)
     assert len(underscore_ids) >= 9
     assert source.count('"transient": True,') >= len(underscore_ids)
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_starts_while_the_connection_is_replaced_shows_on_the_phone(running_daemon, phone_token):
+    daemon, port, _fake_clients = running_daemon
+    start = daemon._session_starters["claude_code"]
+    asked, replaced = asyncio.Event(), asyncio.Event()
+
+    async def slow_start(*args, **kwargs):
+        asked.set()
+        await replaced.wait()
+        return await start(*args, **kwargs)
+
+    daemon._session_starters["claude_code"] = slow_start
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo", "client_request_id": "r1"})
+        await asyncio.wait_for(asked.wait(), timeout=5)
+        old = daemon._active_ws
+        await old.ws.close()
+        await _wait_until(lambda: daemon._active_ws not in (None, old))
+        replaced.set()
+
+        started = await phone.next_event()
+        assert (started["type"], started["data"]["client_request_id"]) == ("session_started", "r1")
+        await phone.send_action({"kind": "send_message", "session_id": started["session_id"], "text": "hello"})
+        assert (await phone.next_event())["type"] == "user_message"
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_end_could_not_be_written_is_still_over_on_this_computer(running_daemon, phone_token, monkeypatch):
+    daemon, port, _fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
+        session_id = (await phone.next_event())["session_id"]
+        send = daemon._send_event
+
+        async def write_fails(ws, event):
+            if event.type == "session_ended":
+                raise ConnectionResetError
+            await send(ws, event)
+
+        monkeypatch.setattr(daemon, "_send_event", write_fails)
+        await daemon.sdk_adapter.disconnect(session_id)
+
+        await _wait_until(
+            lambda: session_registry.get_session(session_id, daemon.session_registry_path).status == "ended"
+        )
+        assert OpenTurns(daemon.session_registry_path).left_by_last_run() == []
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_a_setting_changed_on_the_phone_leaves_what_a_command_here_wrote(running_daemon, phone_token):
+    daemon, port, _fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        # `afk-agents token set claude`, and a new login from `afk-agents pair`, beside the running daemon.
+        update_config_field(daemon.config_path, personal_oauth_token="from-the-terminal", device_token="new-login")
+        for action in (
+            {"kind": "set_observe_entrypoints", "entrypoints": ["claude-vscode"]},
+            {"kind": "set_auto_approve_settings", "auto_approve": True},
+            {"kind": "set_cli_settings", "cli_path": ""},
+            {"kind": "set_active_account", "active_account": "vscode"},
+            {"kind": "set_active_codex_account", "codex_active_account": "vscode"},
+        ):
+            await phone.send_action(action)
+            await phone.next_event()
+
+        saved = load_config(daemon.config_path)
+        assert (saved.personal_oauth_token, saved.device_token) == ("from-the-terminal", "new-login")
+        assert saved.observe_entrypoints == ["claude-vscode"] and saved.observe_auto_approve is True
+    finally:
+        await phone.close()
+
+
+def test_a_daemon_with_its_own_config_has_its_own_sessions(tmp_path):
+    path = str(tmp_path / "other.db")
+    daemon = CompanionDaemon(_fast_config(1, "t"), config_path=path, observe_adapter=_test_observe_adapter(tmp_path))
+    assert (daemon.session_registry_path, daemon.open_turns.path) == (path, path)

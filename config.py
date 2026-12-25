@@ -7,10 +7,8 @@ not two. `path` in `load_config`/`save_config` is that database. `DEFAULT_CONFIG
 version kept: `load_config` imports it when the table has no row, and nothing is stored there.
 
 Some of it is secret (`SECRET_FIELDS`). On macOS the secrets move to the Keychain (secret_store.py); elsewhere they
-stay in the database. Either way every file made here is readable by its owner only. The umask is set at import, before
-the first connection, so the database and its `-journal` are born that way: a chmod afterwards would leave the journal
-exposed if the process died in the middle of a transaction. The chmod after every write closes files whose permissions
-were loosened since.
+stay in the database. Either way the database is readable by its owner only, from the moment it is made
+(private_files.py). The chmod after every write closes a file whose permissions were loosened since.
 """
 from __future__ import annotations
 
@@ -26,7 +24,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
-from . import secret_store
+from . import private_files, secret_store
 from .session_registry import DEFAULT_SESSION_REGISTRY_PATH, ensure_table_columns
 
 logger = logging.getLogger(__name__)
@@ -36,10 +34,6 @@ DEFAULT_CONFIG_PATH = os.path.expanduser("~/.config/afk-agents/config.json")
 
 # What `setup` and `pair` use when --relay-url is not given. May be unset: the address then has to be given.
 DEFAULT_RELAY_URL = os.environ.get("AFK_RELAY_URL")
-
-# At import, before this module's first connection (see its docstring). A umask belongs to the whole process and to the
-# programs it starts.
-os.umask(0o077)
 
 
 @dataclass
@@ -141,8 +135,7 @@ def _row_to_config(row: tuple) -> CompanionConfig:
 def _connect(path: str) -> sqlite3.Connection:
     """A short-lived connection, with the tables in place. secure_delete and journal_mode=DELETE keep a replaced
     secret from staying behind in a freed page or a WAL file. `id = 1` is the only row there can be."""
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = private_files.connect(path)
     conn.execute("PRAGMA secure_delete = ON")
     conn.execute("PRAGMA journal_mode = DELETE")
     columns_ddl = ", ".join(f"{name} {_column_type(name)}" for name in _CONFIG_FIELDS)
@@ -238,7 +231,7 @@ def _with_secrets(path: str, config: CompanionConfig, confirm: bool) -> Companio
         for name in SECRET_FIELDS:
             setattr(config, name, store.get(name))
         if not config.device_token:
-            raise secret_store.SecretStoreError("the relay token is not in the Keychain; run `afk-agents setup`")
+            raise secret_store.SecretMissing("the relay token is not in the Keychain; run `afk-agents setup`")
     else:
         values = {name: getattr(config, name) for name in SECRET_FIELDS}
         if state != _COPIED:

@@ -12,6 +12,7 @@ from companion.config import CompanionConfig, save_config
 from companion.daemon import CompanionDaemon
 from companion.event_outbox import EventOutbox
 from companion.keyring import Keyring
+from companion.open_turns import OpenTurn
 from companion.sealed_link import SealedLink
 from companion.tests.test_daemon import (
     _fake_sdk_adapter,
@@ -357,3 +358,46 @@ async def test_only_an_event_that_ends_connection_after_connection_is_given_up(k
     await fourth.resend_unconfirmed()
     fourth.ended()
     assert len(outbox) == 1  # the count starts over for the next one
+
+
+def test_a_refusal_that_names_no_event_is_not_taken_for_the_oldest_one_waiting():
+    """The relay names the event it answers about. One it does not name was never kept here."""
+    outbox = EventOutbox()
+    first, second = outbox.add({"type": "content"}), outbox.add({"type": "content"})
+    outbox.settle({"type": "ack", "event_id": 1, "ref": first})
+
+    outbox.settle({"type": "error", "detail": "malformed_event"})
+
+    assert [ref for ref, _event in outbox.waiting()] == [second]
+
+
+async def test_a_sender_that_waits_for_its_turn_is_let_go_when_the_connection_ends(keyring):
+    outbox = EventOutbox()
+    dead = SealedLink(Socket(dead=True), keyring, outbox)
+    with contextlib.suppress(ConnectionResetError):
+        await dead.send(_message("one"))
+    behind = SealedLink(Socket(dead=True), keyring, outbox)
+    sending = asyncio.create_task(behind.send(_message("two")))
+    await asyncio.sleep(0)
+
+    behind.ended()
+
+    with pytest.raises(ConnectionResetError):
+        await asyncio.wait_for(sending, timeout=1)
+    assert len(outbox) == 2
+
+
+async def test_what_a_restart_ended_is_told_once_even_if_the_connection_fails_half_way(keyring, tmp_path):
+    daemon = CompanionDaemon(keyring.config, config_path=keyring.path, recents_path=str(tmp_path / "recents.json"),
+                             observe_adapter=_test_observe_adapter(tmp_path))
+    daemon._left_open = [OpenTurn("s1", "claude_code", turn_open=True, requests=["r1"]), OpenTurn("s2", "codex")]
+    failing = SealedLink(Socket(dead=True), keyring, daemon.event_outbox)
+    with pytest.raises(ConnectionResetError):
+        await daemon._close_left_open(failing)
+
+    link = SealedLink(Socket(), keyring, daemon.event_outbox)
+    await link.resend_unconfirmed()
+    await daemon._close_left_open(link)
+
+    told = [(m["event"]["session_id"], m["event"]["type"]) for m in link.ws.sent]
+    assert told == [("s1", "permission_resolved"), ("s1", "error"), ("s2", "session_ended")]

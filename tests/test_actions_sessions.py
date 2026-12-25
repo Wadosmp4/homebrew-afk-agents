@@ -228,7 +228,7 @@ class _Socket:
         self.sent.append(json.loads(text))
 
 
-def _start_ctx(error):
+def _start_ctx(error, replacement=None):
     async def start(*_args, **_kwargs):
         raise error
 
@@ -237,6 +237,7 @@ def _start_ctx(error):
         _session_starters={"claude_code": None, "codex": None},
         _started_requests=OrderedDict(),
         _start_session_for_agent=start,
+        _connection_for=lambda ws: replacement or ws,
     )
 
 
@@ -246,6 +247,15 @@ async def _failed_start(error, **action) -> list[dict]:
     await ACTIONS["start_session"](ctx, ws, {"client_request_id": "r1", "requester_device_id": "phone-1", **action})
     assert "r1" not in ctx._started_requests
     return ws.sent
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_is_reported_on_the_connection_that_replaced_the_one_it_was_asked_on():
+    asked_on, now = _Socket(), _Socket()
+    ctx = _start_ctx(RuntimeError("exit 1"), replacement=now)
+    await ACTIONS["start_session"](ctx, asked_on, {"client_request_id": "r1", "requester_device_id": "phone-1"})
+    assert asked_on.sent == []
+    assert [message["type"] for message in now.sent] == ["start_failed", "event"]
 
 
 @pytest.mark.asyncio

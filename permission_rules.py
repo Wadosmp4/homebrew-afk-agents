@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from . import private_files
 from .auto_approve import is_denylisted, is_structured_question
 from .session_registry import DEFAULT_SESSION_REGISTRY_PATH
 
@@ -80,8 +81,7 @@ def is_rule_eligible(tool: Optional[str], tool_input: Any, cwd: Optional[str]) -
 
 
 def _connect(path: str) -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = private_files.connect(path)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS permission_rules (

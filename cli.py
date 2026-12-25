@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import http.client
 import json
 import os
 import secrets
@@ -27,12 +28,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from typing import Optional, Sequence
 from urllib.parse import urlsplit
 
-from . import e2ee, hook_bridge, updater
+from . import e2ee, hook_bridge, single_instance, updater
 from .keyring import Keyring, store_pairing_secret
-from .secret_store import SecretStoreError
+from .secret_store import SecretMissing, SecretStoreError
 from .invite import check_ws_url, is_local_host, looks_like_invite, parse_invite
 from .config import (
     CompanionConfig,
@@ -91,12 +93,33 @@ def _configure(args: argparse.Namespace) -> None:
     except ValueError as exc:
         print(f"Cannot use that address: {exc}")
         raise SystemExit(1) from None
+    replaces_login = _has_login(args.config_path)
     save_config(
         args.config_path,
         CompanionConfig(relay_url=args.relay_url, device_token=args.device_token),
     )
     print(f"Config written to {args.config_path}")
-    print(START_HINT)
+    print(_what_next(args.config_path, replaces_login))
+
+
+def _has_login(config_path: str) -> bool:
+    if not os.path.exists(config_path):
+        return False  # reading it would create the file
+    try:
+        return bool(load_config(config_path).device_token)
+    except (OSError, ValueError, TypeError, sqlite3.Error, SecretStoreError):
+        return False
+
+
+def _what_next(config_path: str, replaces_login: bool) -> str:
+    """After a login was stored. A companion that is connected with the one before looks for no other until the relay
+    refuses it, so it has to be told."""
+    if replaces_login and single_instance.is_running(config_path):
+        return (
+            "The companion is running with this computer's previous login. Restart it to use the new one: "
+            f"`{_service_command('restart')}` (or stop and start `afk-agents run`)."
+        )
+    return START_HINT
 
 
 def _run(args: argparse.Namespace) -> None:
@@ -134,16 +157,26 @@ def _derive_http_url(relay_ws_url: str) -> str:
     raise ValueError(f"stored relay_url must start with ws:// or wss://, got: {relay_ws_url!r}")
 
 
+REQUEST_SECONDS = 15.0
+# A request that got no answer, or half of one. A URLError is an OSError; a connection closed without an answer comes as
+# a bare one.
+_NO_ANSWER = (OSError, http.client.HTTPException, ValueError)
+
+
+def _why(exc: Exception) -> str:
+    return str(getattr(exc, "reason", None) or exc) or type(exc).__name__
+
+
 def _http_post_json(url: str, body: dict) -> dict:
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=REQUEST_SECONDS) as resp:
         return json.loads(resp.read())
 
 
 def _http_post_authed(url: str, token: str) -> dict:
     req = urllib.request.Request(url, data=b"", headers={"Authorization": f"Bearer {token}"}, method="POST")
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=REQUEST_SECONDS) as resp:
         return json.loads(resp.read())
 
 
@@ -197,8 +230,8 @@ def _claim_bootstrap_code(relay_url: str, code: str) -> dict:
 
 
 _ERROR_WORDS = {
-    "invalid_code": "that code is wrong or was already used. Run the command again for a new one.",
-    "expired_code": "that code has expired. Run the command again for a new one.",
+    "invalid_code": "that code is wrong or was already used.",
+    "expired_code": "that code has expired.",
     "rate_limited": "too many attempts. Wait a minute and try again.",
     "plan_limit": "the free plan has one computer. Replace the old one in the app, or get Pro there.",
 }
@@ -213,6 +246,15 @@ def _error_detail(exc: urllib.error.HTTPError) -> str:
     except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
         detail = None
     return _ERROR_WORDS.get(detail, f"the service refused it ({detail or exc.code}).")
+
+
+def _local_time(moment: str) -> str:
+    """The relay's UTC time, as the clock on this computer shows it."""
+    try:
+        parsed = datetime.fromisoformat(moment[:-1] + "+00:00" if moment.endswith("Z") else moment)
+    except ValueError:
+        return moment
+    return parsed.astimezone().strftime("%H:%M")
 
 
 def _request_and_await_companion_approval(
@@ -238,14 +280,14 @@ def _request_and_await_companion_approval(
     except urllib.error.HTTPError as exc:
         print(f"Could not request a pairing code: {_error_detail(exc)}")
         return False
-    except urllib.error.URLError as exc:
-        print(f"Could not reach the relay at {relay_url}: {exc.reason}")
+    except _NO_ANSWER as exc:
+        print(f"Could not reach the relay at {relay_url}: {_why(exc)}")
         return False
 
     code = result["code"]
     print("To connect this computer, open the AFK Agents app and choose to pair a computer.")
     _print_pairing_screen(relay_url, code, keys.public, pairing_secret, approve=True)
-    print(f"(expires at {result['expires_at']})")
+    print(f"(expires at {_local_time(result['expires_at'])})")
     print("Waiting for approval...")
 
     deadline = time.monotonic() + timeout
@@ -253,11 +295,13 @@ def _request_and_await_companion_approval(
         try:
             body = _poll_claim(relay_url, code, claim_secret)
         except urllib.error.HTTPError as exc:
-            print(f"Pairing failed: {_error_detail(exc)}")
-            return False
-        except urllib.error.URLError as exc:
-            print(f"Could not reach the relay at {relay_url}: {exc.reason}")
-            return False
+            if exc.code < 500:
+                print(f"Pairing failed: {_error_detail(exc)} Run the command again for a new code.")
+                return False
+            body = {}
+        except _NO_ANSWER:
+            # The network blinked, or the relay is restarting. The code is still good, so ask again.
+            body = {}
 
         if body.get("status") == "approved":
             ws_url = _derive_ws_url(relay_url)
@@ -286,11 +330,12 @@ def _pair(args: argparse.Namespace) -> None:
         return
     label = (args.label or socket.gethostname())[:MAX_LABEL_CHARS]
 
+    replaces_login = _has_login(args.config_path)
     approved = _request_and_await_companion_approval(
         relay_url, label, args.timeout, args.poll_interval, args.config_path
     )
     if approved is True:
-        print(START_HINT)
+        print(_what_next(args.config_path, replaces_login))
     elif approved is None:
         print("Timed out waiting for approval - run `afk-agents pair` again.")
 
@@ -330,8 +375,8 @@ def _print_phone_pairing_code(
             return False
         print(f"Could not request a pairing code: {_error_detail(exc)}")
         return True
-    except urllib.error.URLError as exc:
-        print(f"Could not reach the relay at {relay_url}: {exc.reason}")
+    except _NO_ANSWER as exc:
+        print(f"Could not reach the relay at {relay_url}: {_why(exc)}")
         return True
 
     keyring = Keyring(load_config(config_path), config_path)
@@ -339,7 +384,7 @@ def _print_phone_pairing_code(
     if show_relay:
         print(f"  Relay address: {relay_url}")
     _print_pairing_screen(relay_url, result["code"], keyring.public_key, secret)
-    print(f"(expires at {result['expires_at']})")
+    print(f"(expires at {_local_time(result['expires_at'])})")
     # The phone gets its key from the running companion, so scanning alone does not finish the pairing.
     print(START_HINT)
     return True
@@ -375,6 +420,9 @@ def _token_set(args: argparse.Namespace) -> None:
 
     label = "Claude" if args.agent == "claude" else "Codex"
     token = getpass.getpass(f"Enter your personal {label} token (input hidden): ").strip()
+    if not token:
+        print("Nothing was entered, so nothing was changed.")
+        sys.exit(1)
 
     try:
         load_config(args.config_path)
@@ -479,6 +527,9 @@ def _setup(args: argparse.Namespace) -> None:
     first Mac ever. See this module's docstring."""
     try:
         config = load_config(args.config_path)
+    except SecretMissing:
+        print("This computer's login is no longer in the Keychain, so it has to be paired again.")
+        config = None
     except (OSError, ValueError, TypeError, sqlite3.Error):
         config = None
 
@@ -543,10 +594,12 @@ def _setup(args: argparse.Namespace) -> None:
     try:
         result = _claim_bootstrap_code(relay_url, code)
     except urllib.error.HTTPError as exc:
-        print(f"Could not claim that code: {_error_detail(exc)}")
+        print(f"Could not use that invitation: {_error_detail(exc)}")
+        if exc.code < 500:
+            print("An invitation works once and for a few minutes. Ask whoever sent it for a new one.")
         return
-    except urllib.error.URLError as exc:
-        print(f"Could not reach the service: {exc.reason}")
+    except _NO_ANSWER as exc:
+        print(f"Could not reach the service: {_why(exc)}")
         return
 
     ws_url = _derive_ws_url(relay_url)
@@ -734,6 +787,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         args.func(args)
     except SecretStoreError as exc:
         sys.exit(f"Could not use this computer's secrets in the Keychain: {exc}")
+    except KeyboardInterrupt:
+        # Ctrl-C while waiting for an answer or an approval is a decision, not a fault.
+        print("\nStopped.")
+        sys.exit(130)
 
 
 if __name__ == "__main__":

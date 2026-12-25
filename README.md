@@ -12,14 +12,14 @@ account's phones can read it (`docs/protocol/e2ee-v1.md`).
 
 ## Setup
 
-### Via Homebrew (recommended for a fresh Mac or Linux machine)
+### Via Homebrew (recommended on a Mac)
 
 ```bash
 brew tap Wadosmp4/afk-agents
 brew install afk-agents
 ```
 
-Works the same way on mainstream glibc-based Linux distributions (Ubuntu,
+It also works on mainstream glibc-based Linux distributions (Ubuntu,
 Debian, Fedora, and similar) as on Mac - Homebrew resolves the platform
 differences itself. `brew services start afk-agents` leaves it
 running in the background and auto-starting on login/reboot on both.
@@ -51,7 +51,7 @@ afk-agents setup
   config, and shows a pairing code for your phone. `--invite <code>` skips the
   question.
 - No config, but a phone that is already paired? Use the command the app shows
-  under **Add a computer**: it carries the relay's address. `setup` then shows
+  under **Settings → Pair a new computer**: it carries the relay's address. `setup` then shows
   a code for that phone to approve, same as `pair` below.
 
 ### `pair` (the direct form, additional computers)
@@ -91,7 +91,8 @@ and the session list are in `session_registry.db` (SQLite). On a Mac the
 secrets (the device token, the encryption keys, a Claude token or OpenAI key
 you added) are in the login Keychain as entries named `afk-agents`; on Linux
 they are in the same database. A `config.json` from an early version is read
-once and moved over. Every command takes `--config-path` to use another place.
+once and moved over. `--config-path` on `run`, `setup`, `pair`, `configure`, `pairing-code`,
+`token` and `rules` uses another place.
 
 ## Running manually
 

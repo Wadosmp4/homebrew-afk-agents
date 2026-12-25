@@ -202,3 +202,20 @@ def test_a_missing_item_is_none_and_a_refused_read_is_an_error():
     assert store.get("device_token") is None
     with pytest.raises(secret_store.SecretStoreError):
         store.get("device_token")
+
+
+def test_a_keychain_without_the_login_is_told_from_one_that_refuses(keychain, path, monkeypatch):
+    """Pairing again cures the first, and only the first."""
+    save_config(path, _config())
+    _new_process(monkeypatch, "second-start")
+    load_config(path, confirm_secrets=True)
+    _new_process(monkeypatch, "after a keychain reset")
+
+    keychain.items.clear()
+    with pytest.raises(secret_store.SecretMissing):
+        load_config(path)
+
+    keychain.broken_reads = True
+    with pytest.raises(secret_store.SecretStoreError) as refused:
+        load_config(path)
+    assert not isinstance(refused.value, secret_store.SecretMissing)

@@ -10,6 +10,8 @@ import os
 import stat
 from typing import Any, Awaitable, Callable, Optional
 
+from . import private_files
+
 logger = logging.getLogger(__name__)
 
 
@@ -23,7 +25,7 @@ class StatusSocketServer:
 
     async def start(self) -> None:
         """Removes a socket that a crashed run left, then listens on one that only this user can open."""
-        os.makedirs(os.path.dirname(self.socket_path) or ".", exist_ok=True)
+        private_files.make_folder(os.path.dirname(self.socket_path))
         if os.path.exists(self.socket_path):
             os.remove(self.socket_path)
         self._server = await asyncio.start_unix_server(self._handle_connection, path=self.socket_path)

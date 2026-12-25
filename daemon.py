@@ -246,7 +246,8 @@ class CompanionDaemon:
         self.recents_path = recents_path
         # Same injectability reason, for session_registry.py's own default
         # path - see _try_resume_sdk_session for why this exists at all.
-        self.session_registry_path = session_registry_path
+        # One database for everything, so a daemon run with a config of its own has sessions of its own.
+        self.session_registry_path = session_registry_path or self.config_path
         # Injectable for the same reason as the paths above: tests must never
         # bind the real status socket, and two daemons running side by side
         # (dev and real) need different sockets. The server lives in
@@ -291,8 +292,10 @@ class CompanionDaemon:
         self._session_registry_lock = asyncio.Lock()
         self._recents_lock = asyncio.Lock()
         # What the phone was last told about each session, and what an earlier run of the companion left open.
-        self.open_turns = OpenTurns(session_registry_path)
+        self.open_turns = OpenTurns(self.session_registry_path)
         self._left_open: list[OpenTurn] = []
+        # What is still to be sent about the first of them, once begun.
+        self._closing: Optional[list[tuple[str, dict[str, Any]]]] = None
         # Actions from the phone in progress. The loop itself keeps only weak references to tasks, so one that nothing
         # else holds can be collected before it finishes.
         self._action_tasks: set[asyncio.Task] = set()
@@ -331,7 +334,8 @@ class CompanionDaemon:
                 self.connect_attempts += 1
                 try:
                     await self._connect_and_serve()
-                except (OSError, websockets.exceptions.WebSocketException) as exc:
+                # asyncio's own timeout is an OSError only from Python 3.11 on.
+                except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException) as exc:
                     # This version is below the relay's floor, so connecting again would only be refused again. It
                     # waits here rather than ending, because launchd or systemd would start an ended process again,
                     # into the same refusal.
@@ -762,7 +766,11 @@ class CompanionDaemon:
             sandbox=sandbox,
             client_request_id=client_request_id,
         )
-        self._spawn_forwarder(ws, adapter, session_id)
+        # Starting takes seconds, and the connection may have been replaced meanwhile. Between two of them the session
+        # waits: the next connection forwards it from its first event.
+        connection = self._connection_for(ws)
+        if connection is not None:
+            self._spawn_forwarder(connection, adapter, session_id)
         resolved_cwd = adapter.get_cwd(session_id)
         if resolved_cwd:
             try:
@@ -819,6 +827,12 @@ class CompanionDaemon:
         "End session" or "Catch me up" does not silently do nothing."""
         await self._send_direct_event(ws, session_id, "session_unavailable")
 
+    def _connection_for(self, ws: Any) -> Any:
+        """The connection to use now for something that began on `ws`: the one that replaced it, or None between two."""
+        if self._active_ws is not None or ws is None:
+            return self._active_ws
+        return None if isinstance(ws, SealedLink) and ws.is_over else ws
+
     async def _send_direct_event(
         self, ws: "websockets.WebSocketClientProtocol", session_id: str, type_: str, **data: Any
     ) -> None:
@@ -830,7 +844,9 @@ class CompanionDaemon:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "data": data,
         }
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": event}))
+        await (self._connection_for(ws) or ws).send(
+            json.dumps({"token": self.config.device_token, "type": "event", "event": event})
+        )
 
     async def emit_session_event(
         self, ws: "websockets.WebSocketClientProtocol", session_id: str, type_: str, **data: Any
@@ -1056,24 +1072,36 @@ class CompanionDaemon:
         taken off the list only after it was sent, so a connection that drops leaves the rest for the next one."""
         while self._left_open:
             turn = self._left_open[0]
-            for request_id in turn.requests:
-                # The error below says why; a request left over from a turn that had ended says so itself.
-                why = "" if turn.turn_open else RESTARTED
-                await self._send_direct_event(
-                    ws, turn.session_id, "permission_resolved", request_id=request_id, decision="deny", message=why
-                )
-            # One that a message from the phone has already brought back is at work again.
-            if self._adapter_for(turn.session_id, include_observed=False) is None:
-                if turn.agent == "codex":
-                    # Only a Claude session can be taken up again from its transcript.
-                    await self._send_direct_event(ws, turn.session_id, "session_ended", reason="companion restarted")
-                elif turn.turn_open:
-                    await self._send_direct_event(ws, turn.session_id, "error", message=f"{RESTARTED} {SEND_TO_GO_ON}")
+            if self._closing is None:
+                self._closing = self._what_became_of(turn)
+            while self._closing:
+                # Off the list before it is sent: from there on the link keeps it, and sends it on the next connection if
+                # this one fails.
+                type_, data = self._closing.pop(0)
+                await self._send_direct_event(ws, turn.session_id, type_, **data)
+            self._closing = None
             self._left_open.pop(0)
             try:
                 await asyncio.to_thread(self.open_turns.forget, turn.session_id)
             except (sqlite3.Error, OSError):
                 logger.exception("could not clear what the last run left open")
+
+    def _what_became_of(self, turn: OpenTurn) -> list[tuple[str, dict[str, Any]]]:
+        """The events that tell the phone, as (type, data)."""
+        # The error below says why; a request left over from a turn that had ended says so itself.
+        why = "" if turn.turn_open else RESTARTED
+        events: list[tuple[str, dict[str, Any]]] = [
+            ("permission_resolved", {"request_id": request_id, "decision": "deny", "message": why})
+            for request_id in turn.requests
+        ]
+        # One that a message from the phone has already brought back is at work again.
+        if self._adapter_for(turn.session_id, include_observed=False) is None:
+            if turn.agent == "codex":
+                # Only a Claude session can be taken up again from its transcript.
+                events.append(("session_ended", {"reason": "companion restarted"}))
+            elif turn.turn_open:
+                events.append(("error", {"message": f"{RESTARTED} {SEND_TO_GO_ON}"}))
+        return events
 
     async def _note_open_turn(self, adapter: AdapterProtocol, event: Event) -> None:
         agent = self.agent_limits.agent_for_adapter(adapter)
@@ -1109,40 +1137,12 @@ class CompanionDaemon:
     async def _forward_events(self, ws: "websockets.WebSocketClientProtocol", adapter, session_id: str) -> None:
         try:
             async for event in adapter.subscribe(session_id):
-                await self._send_event(ws, event)
-                await self._note_open_turn(adapter, event)
-                # Every way a Claude session stops (end, interrupt, disconnect, a crash, the stream ending) emits
-                # session_ended, so this is where the registry learns it, whichever path got there. Observed
-                # sessions have no registry row.
-                # A crash is not an end: the conversation is on disk, and the next message for it resumes it.
-                if (
-                    adapter is self.sdk_adapter
-                    and event.type == "session_ended"
-                    and event.data.get("reason") != "crashed"
-                ):
-                    async with self._session_registry_lock:
-                        await asyncio.to_thread(
-                            session_registry.mark_session_ended, session_id, self.session_registry_path
-                        )
-                # Every message reaches Claude echoed as user_message, whether the phone sent it or a handoff
-                # seeded it, so this is where the registry learns the session has a transcript to resume.
-                if (
-                    adapter is self.sdk_adapter
-                    and event.type == "user_message"
-                    and session_id not in self._recorded_first_message
-                ):
-                    async with self._session_registry_lock:
-                        await asyncio.to_thread(
-                            session_registry.mark_session_has_messages, session_id, self.session_registry_path
-                        )
-                    self._recorded_first_message.add(session_id)
-                # Every adapter event crosses here on its way to the phone, so this is where a real rate_limit
-                # reading raises, escalates or clears an agent-limit offer. Only real readings count, never
-                # rate_limit_estimate: a guess must not raise an offer. Observed sessions never emit rate_limit.
-                if event.type == "rate_limit":
-                    agent = self.agent_limits.agent_for_adapter(adapter)
-                    if agent is not None:
-                        self.agent_limits.handle_rate_limit_reading(agent, event.data)
+                try:
+                    await self._send_event(ws, event)
+                finally:
+                    # Also when the write failed: the event is kept and reaches the phone on the next connection, and
+                    # this computer must know what the phone then knows.
+                    await self._note_forwarded(adapter, session_id, event)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1150,6 +1150,41 @@ class CompanionDaemon:
         finally:
             self._forwarding.pop(session_id, None)
             self._forwarding_adapter.pop(session_id, None)
+
+    async def _note_forwarded(self, adapter, session_id: str, event: Event) -> None:
+        await self._note_open_turn(adapter, event)
+        # Every way a Claude session stops (end, interrupt, disconnect, a crash, the stream ending) emits
+        # session_ended, so this is where the registry learns it, whichever path got there. Observed
+        # sessions have no registry row.
+        # A crash is not an end: the conversation is on disk, and the next message for it resumes it.
+        if (
+            adapter is self.sdk_adapter
+            and event.type == "session_ended"
+            and event.data.get("reason") != "crashed"
+        ):
+            async with self._session_registry_lock:
+                await asyncio.to_thread(
+                    session_registry.mark_session_ended, session_id, self.session_registry_path
+                )
+        # Every message reaches Claude echoed as user_message, whether the phone sent it or a handoff
+        # seeded it, so this is where the registry learns the session has a transcript to resume.
+        if (
+            adapter is self.sdk_adapter
+            and event.type == "user_message"
+            and session_id not in self._recorded_first_message
+        ):
+            async with self._session_registry_lock:
+                await asyncio.to_thread(
+                    session_registry.mark_session_has_messages, session_id, self.session_registry_path
+                )
+            self._recorded_first_message.add(session_id)
+        # Every adapter event crosses here on its way to the phone, so this is where a real rate_limit
+        # reading raises, escalates or clears an agent-limit offer. Only real readings count, never
+        # rate_limit_estimate: a guess must not raise an offer. Observed sessions never emit rate_limit.
+        if event.type == "rate_limit":
+            agent = self.agent_limits.agent_for_adapter(adapter)
+            if agent is not None:
+                self.agent_limits.handle_rate_limit_reading(agent, event.data)
 
     def _effective_cli_env(self) -> dict[str, str]:
         """The environment a new Claude session starts with: the configured one, plus CLAUDE_CODE_OAUTH_TOKEN when the

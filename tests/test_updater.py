@@ -77,6 +77,14 @@ def test_a_pip_install_upgrades_then_restarts_the_systemd_user_service():
     assert "Updated to 0.3.1" in rec.text
 
 
+@pytest.mark.parametrize("codex_installed, wanted", [(True, "afk-agents[codex] @ git+"), (False, "afk-agents @ git+")])
+def test_a_pip_upgrade_keeps_codex_support_if_it_was_installed(monkeypatch, codex_installed, wanted):
+    monkeypatch.setattr(updater.importlib.util, "find_spec", lambda name: object() if codex_installed else None)
+    rec = Recorder()
+    assert _update(rec, install="pip") == 0
+    assert rec.commands[0][-1].startswith(wanted)
+
+
 def test_homebrew_installs_upgrade_and_restart_through_brew():
     rec = Recorder()
     assert _update(rec, install="homebrew") == 0

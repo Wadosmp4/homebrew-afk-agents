@@ -1,15 +1,8 @@
-"""Project discovery for the Sessions screen's picker: every project
-Claude Code has ever touched, plus this companion's own record of
-projects recently started from the app specifically.
+"""The projects the phone offers for a new session: every folder Claude Code was used in, and those sessions were
+recently started in from the app.
 
-Discovery reads each `~/.claude/projects/<dir>/` directory's own newest
-transcript for its `cwd` field, rather than decoding the directory's own
-dash-encoded name (e.g. `-Users-x-Projects-yt-music-organizer`) - that
-encoding is ambiguous whenever the real path itself contains a hyphen, as
-that example does. Each directory costs one bounded read of its newest
-transcript's first few KB (cwd is on every line) - a one-shot lookup per
-directory, not the continuous tailing/watching ObserveAdapter does for
-active sessions.
+A project's folder is read from the `cwd` in its newest transcript. The name of its directory under ~/.claude/projects
+does not tell: it writes "/" as "-", and a real path can hold hyphens too.
 """
 from __future__ import annotations
 
@@ -20,14 +13,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from . import private_files
+
 DEFAULT_PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
 DEFAULT_RECENTS_PATH = os.path.expanduser("~/.config/afk-agents/recent_projects.json")
 MAX_RECENTS = 20
-# A byte-limited read of the file's start can miss cwd entirely: a single
-# early entry (e.g. a large "system" prompt line) can run past any fixed
-# byte budget before the first cwd-bearing line ever appears - confirmed
-# on a real transcript where that line didn't start until byte ~40000.
-# Scanning by line count instead is robust to how big any one entry is.
+# Lines, not bytes: a first line with a long system prompt can fill any fixed number of bytes before the first `cwd`.
 _CWD_SCAN_MAX_LINES = 50
 
 
@@ -104,8 +95,8 @@ def record_recent(path: str, recents_path: Optional[str] = None) -> None:
     recents = [p for p in recents if p != path]
     recents.insert(0, path)
     del recents[MAX_RECENTS:]
-    os.makedirs(os.path.dirname(recents_path), exist_ok=True)
-    with open(recents_path, "w") as f:
+    private_files.make_folder(os.path.dirname(recents_path))
+    with open(recents_path, "w", opener=private_files.opener) as f:
         json.dump(recents, f)
 
 

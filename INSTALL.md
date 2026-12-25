@@ -142,10 +142,9 @@ On Linux this is usually simpler than Homebrew: it needs only Python 3.10 or new
 ```bash
 python3 -m venv ~/.afk-agents
 ~/.afk-agents/bin/pip install "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.9.11"
-~/.afk-agents/bin/afk-agents setup
 ```
 
-`setup` works exactly as in step 3 above. To keep the companion running and start it automatically, add it as a user service. Create `~/.config/systemd/user/afk-agents.service`:
+Then add it as a user service, which keeps it running and starts it by itself. Do this before connecting the computer: your phone gets its encryption keys from the running companion, and the pairing code lives only a few minutes. Create `~/.config/systemd/user/afk-agents.service`:
 
 ```ini
 [Unit]
@@ -168,6 +167,12 @@ systemctl --user daemon-reload
 systemctl --user enable --now afk-agents
 loginctl enable-linger "$USER"      # keeps it running when you are logged out
 systemctl --user status afk-agents
+```
+
+It waits until the computer is connected. Do that now, exactly as in step 3 above:
+
+```bash
+~/.afk-agents/bin/afk-agents setup
 ```
 
 To update later: `~/.afk-agents/bin/afk-agents update` (version 0.3.1 and newer; it restarts the service for you). On 0.3.0, once by hand: `~/.afk-agents/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@<new version>"`, then `systemctl --user restart afk-agents`. To use Codex as well, add the extra: `pip install "afk-agents[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.9.11"`.
@@ -195,5 +200,14 @@ rm -rf ~/.config/afk-agents
 ```
 
 On a Mac, the saved logins are Keychain entries named `afk-agents`. Delete them in Keychain Access.
+
+On Linux (the pip route):
+
+```bash
+systemctl --user disable --now afk-agents
+rm ~/.config/systemd/user/afk-agents.service
+systemctl --user daemon-reload
+rm -rf ~/.afk-agents ~/.config/afk-agents
+```
 
 Then revoke the computer in the app: **Settings**, the computer's name, **Revoke**.

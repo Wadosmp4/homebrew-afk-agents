@@ -2,15 +2,19 @@
 Token Entry & SQLite Config plan). `path` throughout means the SQLite db
 path (mirroring session_registry.py's own test conventions), not a JSON
 file - see config.py's own module docstring for why."""
+import contextlib
 import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 
 import pytest
 
 import companion.config as config_module
+from companion import private_files
 from companion.config import CompanionConfig, load_config, save_config, update_config_field
 
 
@@ -19,9 +23,6 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 
 def test_every_default_state_path_lives_in_the_afk_agents_folder(tmp_path):
     """A fresh interpreter, because this suite's conftest points the config defaults at temp files."""
-    import subprocess
-    import sys
-
     probe = (
         "from companion import config, daemon, projects, session_registry\n"
         "from companion.adapters import observe_adapter\n"
@@ -394,18 +395,30 @@ def test_save_config_stays_owner_only_readable_with_personal_tokens_set(tmp_path
     assert mode == stat.S_IRUSR | stat.S_IWUSR
 
 
-def test_a_freshly_created_db_file_is_owner_only_readable_from_the_umask_alone(tmp_path, monkeypatch):
-    """Regression: verifies the module-load-time os.umask(0o077) is doing
-    real work, independent of save_config's own explicit chmod backstop -
-    without the umask, a crash between the file being created and that
-    chmod call would leave it at the OS-default (world-readable) mode."""
+def test_the_database_and_its_journal_are_private_from_the_moment_they_are_made(tmp_path, monkeypatch):
+    """Without help from the chmod after a write: a process that dies in the middle of one leaves the journal behind."""
     monkeypatch.setattr(config_module, "_chmod_if_exists", lambda _path: None)
-    path = str(tmp_path / "session_registry.db")
+    path = tmp_path / "afk-agents" / "session_registry.db"
+    before = os.umask(0o022)  # what a login shell and launchd have
+    try:
+        save_config(str(path), CompanionConfig(relay_url="ws://x/ws/companion", device_token="t"))
+        with contextlib.closing(private_files.connect(str(path))) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE config SET device_token = 'u'")
+            modes = {entry.name: stat.S_IMODE(entry.stat().st_mode) for entry in path.parent.iterdir()}
+            conn.rollback()
+    finally:
+        os.umask(before)
 
-    save_config(path, CompanionConfig(relay_url="ws://x/ws/companion", device_token="t"))
+    assert modes == {"session_registry.db": 0o600, "session_registry.db-journal": 0o600}
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
-    mode = stat.S_IMODE(os.stat(path).st_mode)
-    assert mode == stat.S_IRUSR | stat.S_IWUSR
+
+def test_programs_the_companion_starts_make_files_as_they_would_in_a_terminal(tmp_path):
+    """An agent's files have to be readable by a web server or a container that runs as another user."""
+    script = f"umask 022; {sys.executable} -c \"import companion.daemon, subprocess; subprocess.run(['touch', 'made'])\""
+    subprocess.run(["sh", "-c", script], cwd=tmp_path, env={**os.environ, "PYTHONPATH": REPO_ROOT}, check=True)
+    assert stat.S_IMODE((tmp_path / "made").stat().st_mode) == 0o644
 
 
 def test_a_leftover_journal_sidecar_is_also_chmodded_after_a_write(tmp_path):

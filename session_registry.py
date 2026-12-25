@@ -1,28 +1,8 @@
-"""Durable, enumerable registry of known SDK-owned sessions - replaces
-session_settings.py's flat JSON file, which could only answer "what were
-this known session's settings" (a point lookup by session_id), not "what
-sessions does this companion know about at all" (enumeration). A restart
-wipes SDKAdapter._sessions (plain in-memory dict); this is what lets a
-previously-known session still show up in the phone's session list (see
-daemon.py's _handle_list_active_sessions) before the phone has touched it
-again, not just be resumable on demand.
+"""The Claude sessions this companion has started, in a small SQLite file. A restart empties the adapter's memory; from
+here the phone's list still shows a session, and its next message resumes it with the settings it had.
 
-A small local SQLite file, not the relay's Postgres - the companion runs on
-the user's own machine while the relay runs on a separate server (see
-relay/db.py's DATABASE_URL), so companion-side state can't live there
-anyway. Same `~/.config/afk-agents/` directory convention as
-config.py/projects.py/session_settings.py. Python's stdlib `sqlite3` avoids
-adding a new dependency; each call opens a short-lived connection and closes
-it, matching the low-frequency access pattern (session start/settings-
-change/end) - no long-lived connection held across the daemon's own
-restarts or test runs, no WAL mode needed (single-process access, same as
-the JSON file this replaces).
-
-Unlike the JSON file, queries here read by session_id/status without
-loading the whole table into memory, so there's no equivalent performance
-reason to cap row count the way session_settings.py's MAX_SESSION_SETTINGS
-did - retention/pruning of old 'ended' rows is a deliberately deferred
-follow-up, not added here.
+Each call opens a connection and closes it again: there are few of them (a start, a changed setting, an end). Rows of
+ended sessions are kept, as that is what refuses to resume one.
 """
 from __future__ import annotations
 
@@ -32,6 +12,8 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
+
+from . import private_files
 
 DEFAULT_SESSION_REGISTRY_PATH = os.path.expanduser("~/.config/afk-agents/session_registry.db")
 
@@ -56,24 +38,10 @@ class SessionRecord:
 
 
 def ensure_table_columns(conn: sqlite3.Connection, table: str, column_ddl_by_name: dict[str, str]) -> None:
-    """code-review finding (P2): config.py's own _connect() had hand-copied
-    this exact PRAGMA table_info + per-missing-column ALTER TABLE shape
-    rather than sharing it with this module's original - any future change
-    to "how this companion migrates a SQLite table it owns" (a smarter
-    migration, a bug fix, a switch to WAL mode) had to be applied by hand
-    in two places to stay in sync. Both modules' own CREATE TABLE IF NOT
-    EXISTS statements already establish the table itself; this only adds
-    whichever of `column_ddl_by_name`'s columns don't exist on it yet.
+    """Adds the columns an older table does not have yet. Shared with config.py.
 
-    Tolerates a concurrent duplicate-column race the same way config.py's
-    own fix already did: two processes racing this same forward-migration
-    check can both see a column as missing (the PRAGMA table_info snapshot
-    isn't itself locked against a concurrent ALTER) and both attempt to
-    add it - the loser's ALTER TABLE hits SQLite's "duplicate column name"
-    OperationalError, which is a harmless no-op from its own point of view
-    (someone else already added the column it wanted), not a real failure.
-    Only that specific error is swallowed - anything else still surfaces
-    loudly instead of being masked here."""
+    Two processes can both find a column missing and both add it. The second then gets "duplicate column name", which is
+    the only error that is ignored."""
     existing_columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
     for name, ddl in column_ddl_by_name.items():
         if name not in existing_columns:
@@ -85,8 +53,7 @@ def ensure_table_columns(conn: sqlite3.Connection, table: str, column_ddl_by_nam
 
 
 def _connect(path: str) -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = private_files.connect(path)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS sessions (
@@ -176,9 +143,7 @@ def get_session(session_id: str, path: Optional[str] = None) -> Optional[Session
 
 
 def mark_session_ended(session_id: str, path: Optional[str] = None) -> None:
-    """No-op (not an error) for an unknown session_id, matching
-    SDKAdapter.set_session_auto_approve's own "unknown id is a silent
-    no-op" convention elsewhere in this codebase."""
+    """No-op for an unknown session_id."""
     path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
     now = datetime.now(timezone.utc).isoformat()
     with contextlib.closing(_connect(path)) as conn, conn:
