@@ -19,6 +19,7 @@ function so the tests drive the whole flow without touching any of them.
 """
 from __future__ import annotations
 
+import importlib
 import importlib.metadata
 import json
 import os
@@ -129,6 +130,26 @@ def active_sessions(read_status: Callable[[], Optional[int]]) -> Optional[int]:
         return None
 
 
+def version_on_disk(install: str) -> Optional[str]:
+    """The version the next start will run, or None when that cannot be told. Not `installed_version()` for Homebrew:
+    it puts each version in a folder of its own, and this process still runs from the old one."""
+    if install != "homebrew":
+        importlib.invalidate_caches()
+        try:
+            return installed_version()
+        except UpdateError:
+            return None
+    try:
+        listed = subprocess.run(
+            ["brew", "list", "--versions", BREW_FORMULA], capture_output=True, text=True, timeout=60
+        ).stdout.split()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # "afk-agents 0.9.10 0.9.11": every version still on disk.
+    versions = [version.split("_")[0] for version in listed[1:] if re.fullmatch(r"\d+(\.\d+)*(_\d+)?", version)]
+    return max(versions, key=parse_version, default=None)
+
+
 def run_update(
     *,
     to: Optional[str],
@@ -142,6 +163,7 @@ def run_update(
     echo: Callable[[str], None] = print,
     install: Optional[str] = None,
     is_running: Callable[[], bool] = lambda: single_instance.is_running(DEFAULT_SESSION_REGISTRY_PATH),
+    on_disk: Callable[[str], Optional[str]] = version_on_disk,
 ) -> int:
     """Returns the process exit code: 0 when done or already current, 1 when the user has to act."""
     have = current()
@@ -179,6 +201,16 @@ def run_update(
         if run(command) != 0:
             echo("The upgrade did not finish, so nothing was restarted and the running version is unchanged.")
             return 1
+
+    # Homebrew reports success when there was nothing to upgrade, which happens in the minutes between a release and
+    # the change to the formula that names it.
+    got = None if dry_run else on_disk(plan.install)
+    if got is not None and parse_version(got) != parse_version(target):
+        echo(
+            f"Version {target} could not be installed yet: this computer still has {got}, and nothing was restarted. "
+            "A new release can take a few minutes to arrive, so try again shortly."
+        )
+        return 1
 
     if plan.restart is None:
         echo("Updated. Restart the companion yourself so it starts using the new version.")

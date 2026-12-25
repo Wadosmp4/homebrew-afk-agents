@@ -1,5 +1,6 @@
 """`afk-agents update`: every outside effect (network, subprocess, the daemon's status
 socket) is replaced, so these drive the real decision flow."""
+import subprocess
 import urllib.error
 
 import pytest
@@ -26,11 +27,12 @@ class Recorder:
 
 
 def _update(recorder, *, have="0.3.0", latest="0.3.1", to=None, check=False, force=False, dry=False, sessions=0,
-            install="pip", running=False, **_):
+            install="pip", running=False, got="same", **_):
     return updater.run_update(
         to=to, check_only=check, force=force, dry_run=dry,
         read_status=lambda: sessions, run=recorder.run, fetch_latest=lambda: latest,
         current=lambda: have, echo=recorder.echo, install=install, is_running=lambda: running,
+        on_disk=lambda _install: (to or latest).lstrip("v") if got == "same" else got,
     )
 
 
@@ -134,6 +136,32 @@ def test_a_failed_upgrade_never_restarts_the_running_version():
     assert _update(rec) == 1
     assert len(rec.commands) == 1
     assert "unchanged" in rec.text
+
+
+def test_an_upgrade_that_changed_nothing_is_not_called_an_update():
+    """`brew upgrade` succeeds when its formula still names the old version."""
+    rec = Recorder()
+    assert _update(rec, install="homebrew", got="0.3.0") == 1
+    assert "still has 0.3.0" in rec.text
+    assert "Updated" not in rec.text
+    assert ["brew", "services", "restart", "afk-agents"] not in rec.commands
+
+
+def test_an_upgrade_whose_result_cannot_be_read_is_taken_at_its_word():
+    rec = Recorder()
+    assert _update(rec, install="homebrew", got=None) == 0
+    assert "Updated to 0.3.1" in rec.text
+
+
+@pytest.mark.parametrize(
+    "listed, version",
+    [("afk-agents 0.9.10 0.9.9\n", "0.9.10"), ("afk-agents 0.9.11_1\n", "0.9.11"), ("", None), ("afk-agents HEAD-1a2b\n", None)],
+)
+def test_the_version_homebrew_has_is_the_newest_it_lists(monkeypatch, listed, version):
+    monkeypatch.setattr(
+        updater.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, stdout=listed)
+    )
+    assert updater.version_on_disk("homebrew") == version
 
 
 def test_a_failed_restart_says_to_restart_by_hand():
