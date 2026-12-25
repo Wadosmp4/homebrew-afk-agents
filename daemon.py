@@ -77,6 +77,7 @@ from .adapters.events import Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
+from .event_outbox import EventOutbox
 from .secret_store import SecretStoreError
 from .token_rotation import CHECK_SECONDS as TOKEN_CHECK_SECONDS
 from .token_rotation import request_next_token
@@ -332,6 +333,7 @@ class CompanionDaemon:
         self.status_server = StatusSocketServer(self.status_socket_path, lambda: self._count_active_sessions())
         self.state = "connecting"
         self.connect_attempts = 0
+        self.event_outbox = EventOutbox()
         self.heartbeats_sent = 0
         self._stop_event = asyncio.Event()
         self._backoff = config.reconnect_initial_delay
@@ -530,7 +532,7 @@ class CompanionDaemon:
             self.keyring = Keyring(self.config, self.config_path)
         if isinstance(ack.get("device_id"), str):
             self.keyring.set_computer_id(ack["device_id"])
-        return SealedLink(ws, self.keyring)
+        return SealedLink(ws, self.keyring, self.event_outbox)
 
     async def _rotate_keys_loop(self, link: Any) -> None:
         # On every connection: a key made while a grant could not be delivered reaches the phones now.
@@ -569,6 +571,9 @@ class CompanionDaemon:
             asyncio.create_task(self._watch_active_sessions(ws)),
             asyncio.create_task(self._stop_event.wait()),
         ]
+        # Not one of `tasks`: it finishes, and the first of those to finish ends the connection. If a write fails, the
+        # receive loop finds the connection closed too.
+        resend = asyncio.create_task(ws.resend_unconfirmed()) if isinstance(ws, SealedLink) else None
         try:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -577,6 +582,9 @@ class CompanionDaemon:
                     raise exc
         finally:
             self._active_ws = None
+            if resend is not None:
+                ws.stop_retries()
+                tasks.append(resend)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -637,7 +645,8 @@ class CompanionDaemon:
 
     async def _receive_loop(self, ws: "websockets.WebSocketClientProtocol") -> None:
         """The single reader of this connection. Acks for messages the
-        daemon itself sent (hello/heartbeat/event) need no handling here;
+        daemon itself sent need no handling here (the sealed link settles
+        the ones that confirm an event);
         `{"type": "action", ...}` is the relay pushing a phone's action
         (see relay/app.py's action-forwarding contract), and
         `{"type": "plan", ...}` the account's plan (plan_state.py).
@@ -679,7 +688,7 @@ class CompanionDaemon:
                         message.get("transfer_id"), message.get("detail"), limit=message.get("limit")
                     )
                 elif kind == "error":
-                    # What this computer sent was refused (an event over the rate limit is dropped for good).
+                    # What this computer sent was refused. An event over the rate limit is sent again by the link.
                     logger.warning("the relay refused a message: %s", str(message.get("detail"))[:64])
                 elif kind == "plan":
                     # Applied here, in arrival order, so an action read after it already sees the new plan.

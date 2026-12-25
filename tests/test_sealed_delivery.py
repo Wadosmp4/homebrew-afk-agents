@@ -1,0 +1,313 @@
+"""What a session does reaches the relay exactly once, whatever happens to the connection in between."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+
+import pytest
+
+from companion import e2ee, sealed_link
+from companion.config import CompanionConfig, save_config
+from companion.daemon import CompanionDaemon
+from companion.event_outbox import EventOutbox
+from companion.keyring import Keyring
+from companion.sealed_link import SealedLink
+from companion.tests.test_daemon import (
+    _fake_sdk_adapter,
+    _fast_config,
+    _free_port,
+    _start_server,
+    _stop_daemon,
+    _stop_server,
+    _test_observe_adapter,
+    _wait_until,
+)
+from relay import auth
+from relay.app import create_app
+
+COMPUTER_ID = "computer-1"
+
+
+class Socket:
+    """A connection that records what is written to it, and can be dead without saying so until the write fails."""
+
+    def __init__(self, dead: bool = False):
+        self.dead = dead
+        self.sent: list[dict] = []
+
+    async def send(self, text):
+        if self.dead:
+            raise ConnectionResetError
+        self.sent.append(json.loads(text))
+
+
+@pytest.fixture
+def keyring(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    config = CompanionConfig(relay_url="wss://relay.example/ws/companion", device_token="token")
+    save_config(path, config)
+    keyring = Keyring(config, path)
+    keyring.set_computer_id(COMPUTER_ID)
+    return keyring
+
+
+def _message(text: str, session_id: str = "s1", **fields) -> str:
+    event = {"session_id": session_id, "event_id": 0, "type": "assistant_message", "timestamp": "now",
+             "data": {"text": text}, **fields}
+    return json.dumps({"token": "token", "type": "event", "event": event})
+
+
+def _text(keyring, event) -> str:
+    epoch = next(e for e in keyring._epochs() if e["n"] == event["data"]["sealed"]["e"])
+    header = [keyring.computer_id, event["session_id"], event["type"], None, event["data"].get("push"), epoch["n"]]
+    body = e2ee.open_sealed(
+        e2ee.b64decode(epoch["k"]), "event", event["session_id"], header, event["data"]["sealed"]
+    )
+    return json.loads(body)["data"]["text"]
+
+
+def _stored(wire: dict, event_id: int = 1) -> dict:
+    return {"type": "ack", "device_id": COMPUTER_ID, "event_id": event_id, "ref": wire["ref"]}
+
+
+async def test_an_unconfirmed_event_is_sent_again_unchanged_on_the_next_connection(keyring):
+    outbox = EventOutbox()
+    first = SealedLink(Socket(), keyring, outbox)
+    await first.send(_message("one"))
+    await first.send(_message("two"))
+    one, two = first.ws.sent
+    await first.receive(_stored(one))
+
+    second = SealedLink(Socket(), keyring, outbox)
+    await second.resend_unconfirmed()
+
+    # The same sealed text, so a phone that had it already recognises its sequence number.
+    assert second.ws.sent == [two]
+    await second.receive(_stored(two))
+    assert len(outbox) == 0
+
+
+async def test_an_event_whose_write_failed_is_kept(keyring):
+    outbox = EventOutbox()
+    with pytest.raises(ConnectionResetError):
+        await SealedLink(Socket(dead=True), keyring, outbox).send(_message("one"))
+
+    link = SealedLink(Socket(), keyring, outbox)
+    await link.resend_unconfirmed()
+
+    assert [_text(keyring, w["event"]) for w in link.ws.sent] == ["one"]
+
+
+async def test_new_events_wait_for_the_ones_being_sent_again(keyring):
+    outbox = EventOutbox()
+    await SealedLink(Socket(), keyring, outbox).send(_message("one"))
+    link = SealedLink(Socket(), keyring, outbox)
+
+    sending = asyncio.create_task(link.send(_message("two")))
+    await asyncio.sleep(0)
+    assert link.ws.sent == []
+    await link.resend_unconfirmed()
+    await sending
+
+    assert [_text(keyring, w["event"]) for w in link.ws.sent] == ["one", "two"]
+
+
+async def test_an_event_cancelled_while_it_waits_is_not_lost(keyring):
+    outbox = EventOutbox()
+    await SealedLink(Socket(), keyring, outbox).send(_message("one"))
+    link = SealedLink(Socket(), keyring, outbox)
+    sending = asyncio.create_task(link.send(_message("two")))
+    await asyncio.sleep(0)
+    sending.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await sending
+
+    later = SealedLink(Socket(), keyring, outbox)
+    await later.resend_unconfirmed()
+
+    assert [_text(keyring, w["event"]) for w in later.ws.sent] == ["one", "two"]
+
+
+async def test_the_token_in_use_now_goes_with_an_event_sent_again(keyring):
+    outbox = EventOutbox()
+    await SealedLink(Socket(), keyring, outbox).send(_message("one"))
+    keyring.config.device_token = "replacement"
+
+    link = SealedLink(Socket(), keyring, outbox)
+    await link.resend_unconfirmed()
+
+    assert link.ws.sent[0]["token"] == "replacement"
+
+
+@pytest.mark.parametrize("fields", [{"transient": True}, {"session_id": "_projects"}])
+async def test_an_answer_only_a_phone_looking_now_wants_is_not_kept(keyring, fields):
+    outbox = EventOutbox()
+    link = SealedLink(Socket(), keyring, outbox)
+    await link.send(_message("listing", **fields))
+
+    assert len(link.ws.sent) == 1 and "ref" not in link.ws.sent[0]
+    assert len(outbox) == 0
+
+
+@pytest.mark.parametrize("detail", ["malformed_event", "unsealed_event", "plan_limit"])
+async def test_an_event_the_relay_will_never_take_is_not_sent_for_ever(keyring, detail):
+    outbox = EventOutbox()
+    link = SealedLink(Socket(), keyring, outbox)
+    await link.send(_message("one"))
+    await link.receive({"type": "error", "detail": detail, "ref": link.ws.sent[0]["ref"]})
+    assert len(outbox) == 0
+
+
+async def test_an_event_the_relay_was_too_busy_for_is_sent_again(keyring, monkeypatch):
+    monkeypatch.setattr(sealed_link, "BUSY_RETRY_SECONDS", 0.01)
+    link = SealedLink(Socket(), keyring)
+    await link.send(_message("one"))
+    await link.receive({"type": "error", "detail": "event_rate_limited", "ref": link.ws.sent[0]["ref"]})
+    await _wait_until(lambda: len(link.ws.sent) == 2)
+    assert link.ws.sent[0] == link.ws.sent[1]
+
+
+async def test_a_relay_that_does_not_know_refs_confirms_events_in_order(keyring):
+    outbox = EventOutbox()
+    link = SealedLink(Socket(), keyring, outbox)
+    for text in ("one", "two", "three"):
+        await link.send(_message(text))
+
+    await link.receive({"type": "ack", "device_id": COMPUTER_ID})  # a heartbeat's
+    await link.receive({"type": "ack", "device_id": COMPUTER_ID, "event_id": 1})
+    await link.receive({"type": "error", "detail": "plan_limit"})
+
+    assert [_text(keyring, event) for _ref, event in outbox.waiting()] == ["three"]
+
+
+class Tunnel:
+    """The network between the computer and the relay. `swallow` is a link that died unnoticed: what the computer
+    writes is accepted and goes nowhere. `deafen` loses only the relay's answers."""
+
+    def __init__(self, relay_port: int):
+        self.relay_port, self.port = relay_port, _free_port()
+        self.swallow = self.deafen = False
+        self.writers: list[asyncio.StreamWriter] = []
+
+    async def start(self):
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", self.port)
+
+    async def _handle(self, reader, writer):
+        relay_reader, relay_writer = await asyncio.open_connection("127.0.0.1", self.relay_port)
+        self.writers += [writer, relay_writer]
+
+        async def pump(source, sink, lost):
+            with contextlib.suppress(OSError):
+                while chunk := await source.read(65536):
+                    if not lost():
+                        sink.write(chunk)
+                        await sink.drain()
+            sink.close()
+
+        await asyncio.gather(
+            pump(reader, relay_writer, lambda: self.swallow),
+            pump(relay_reader, writer, lambda: self.swallow or self.deafen),
+        )
+
+    def cut(self):
+        self.swallow = self.deafen = False
+        for writer in self.writers:
+            writer.transport.abort()
+        self.writers.clear()
+
+    async def stop(self):
+        self.cut()
+        self.server.close()
+        await self.server.wait_closed()
+
+
+@contextlib.asynccontextmanager
+async def _running(tmp_path, pg_url):
+    app = create_app(pg_url)
+    _computer_id, token = auth.bootstrap_companion_device(app.state.db)
+    port = _free_port()
+    server = await _start_server(app, port)
+    tunnel = Tunnel(port)
+    await tunnel.start()
+    adapter, clients = _fake_sdk_adapter()
+    config_path = str(tmp_path / "companion_config.db")
+    config = _fast_config(tunnel.port, token)
+    save_config(config_path, config)
+    daemon = CompanionDaemon(
+        config,
+        sdk_adapter=adapter,
+        observe_adapter=_test_observe_adapter(tmp_path),
+        recents_path=str(tmp_path / "recent_projects.json"),
+        config_path=config_path,
+        session_registry_path=str(tmp_path / "session_registry.db"),
+    )
+    task = asyncio.create_task(daemon.run())
+    try:
+        await _wait_until(lambda: daemon.state == "connected", timeout=5)
+        await adapter.connect("session-1", cwd=str(tmp_path))
+        session = adapter._sessions["session-1"]
+        session.emit("assistant_message", text="before")
+        await _wait_until(lambda: _messages_in_relay(app, daemon, "session-1") == ["before"], timeout=5)
+        await _wait_until(lambda: len(daemon.event_outbox) == 0)
+        yield app, daemon, tunnel, session
+    finally:
+        await _stop_daemon(daemon, task)
+        await tunnel.stop()
+        await _stop_server(server)
+
+
+def _messages_in_relay(app, daemon, session_id) -> list[str]:
+    rows = app.state.db.query_all(
+        "SELECT session_id, type, data FROM replay_events WHERE session_id = ? ORDER BY event_id", (session_id,)
+    )
+    texts = []
+    for row in rows:
+        event = {**row, "data": json.loads(row["data"])}
+        with contextlib.suppress(KeyError, StopIteration, Exception):
+            texts.append(_text(daemon.keyring, event))
+    return texts
+
+
+async def test_events_written_to_a_dead_connection_arrive_after_the_reconnect(tmp_path, pg_url):
+    async with _running(tmp_path, pg_url) as (app, daemon, tunnel, session):
+        tunnel.swallow = True
+        for n in range(20):
+            session.emit("assistant_message", text=f"lost {n}")
+        await asyncio.sleep(0.1)
+        tunnel.cut()
+        session.emit("assistant_message", text="after")
+
+        expected = ["before", *(f"lost {n}" for n in range(20)), "after"]
+        await _wait_until(lambda: len(_messages_in_relay(app, daemon, session.session_id)) >= 22, timeout=5)
+        assert _messages_in_relay(app, daemon, session.session_id) == expected
+        await _wait_until(lambda: len(daemon.event_outbox) == 0)
+
+
+async def test_events_whose_confirmation_was_lost_are_stored_once(tmp_path, pg_url):
+    async with _running(tmp_path, pg_url) as (app, daemon, tunnel, session):
+        tunnel.deafen = True
+        for n in range(5):
+            session.emit("assistant_message", text=f"m{n}")
+        await _wait_until(lambda: len(_messages_in_relay(app, daemon, session.session_id)) == 6, timeout=5)
+        assert len(daemon.event_outbox) == 5
+        tunnel.cut()
+
+        await _wait_until(lambda: len(daemon.event_outbox) == 0, timeout=5)
+        assert _messages_in_relay(app, daemon, session.session_id) == ["before", *(f"m{n}" for n in range(5))]
+
+
+async def test_events_a_failing_database_refused_are_stored_once_it_is_back(tmp_path, pg_url, monkeypatch):
+    async with _running(tmp_path, pg_url) as (app, daemon, _tunnel, session):
+        cache, append = app.state.event_cache, app.state.event_cache.append
+
+        def broken(*_args):
+            raise OSError("the database is not there")
+
+        monkeypatch.setattr(cache, "append", broken)
+        session.emit("assistant_message", text="during")
+        await asyncio.sleep(0.2)
+        monkeypatch.setattr(cache, "append", append)
+
+        await _wait_until(lambda: _messages_in_relay(app, daemon, session.session_id) == ["before", "during"], timeout=5)
+        await _wait_until(lambda: len(daemon.event_outbox) == 0)
