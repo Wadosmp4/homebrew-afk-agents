@@ -44,7 +44,7 @@ def test_install_merges_with_existing_unrelated_hooks(tmp_path):
 
     settings = json.loads(settings_path.read_text())
     assert settings["otherSetting"] is True
-    # Pre-existing, unrelated hook entries survive untouched.
+    # The hooks that were there stay as they were.
     assert settings["hooks"]["PreToolUse"] == existing["hooks"]["PreToolUse"]
     session_start_commands = [h["command"] for e in settings["hooks"]["SessionStart"] for h in e["hooks"]]
     assert "echo hello" in session_start_commands
@@ -67,9 +67,9 @@ def test_uninstall_removes_only_our_entries(tmp_path):
             assert event not in settings["hooks"]
 
 
-# --- Code review fix: _save_settings writes atomically (temp file + rename)
-# instead of truncating the target file in place, so a crash mid-write can't
-# leave `.claude/settings.json` corrupt for other tooling to read. ----------
+# --- Saving the settings file -----------------------------------------------
+# Claude Code reads .claude/settings.json too, so a write that is cut short must not leave half a file. The new text
+# goes to a file beside it, which then takes its place.
 
 
 def test_save_settings_writes_valid_complete_json(tmp_path):
@@ -88,10 +88,6 @@ def test_save_settings_leaves_no_tmp_file_behind_on_success(tmp_path):
 
 
 def test_save_settings_does_not_touch_original_if_the_write_fails(tmp_path, monkeypatch):
-    """Simulates a crash partway through writing the new content: the
-    original file must be left completely untouched (not truncated), since
-    the write happens to a `.tmp` sibling that's only ever renamed onto the
-    real target after it's fully written."""
     settings_path = tmp_path / "settings.json"
     original = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo original"}]}]}}
     settings_path.write_text(json.dumps(original))
@@ -108,7 +104,4 @@ def test_save_settings_does_not_touch_original_if_the_write_fails(tmp_path, monk
 
     monkeypatch.setattr(json, "dump", real_dump)
 
-    # The original target is untouched - still valid, still the old content
-    # - because the write happened to a `.tmp` sibling that never got
-    # renamed onto it.
     assert json.loads(settings_path.read_text()) == original

@@ -1,13 +1,7 @@
-"""Tests for companion/cli.py - the argparse wiring and the `configure`
-subcommand's config-writing behavior. `run` just delegates straight to
-companion.daemon.main (already covered by that module's own tests), so it's
-verified here only via a monkeypatched call-through, not a real daemon run.
+"""Tests for companion/cli.py: the arguments and what each command does. `run` only hands over to companion.daemon.main,
+so here it is checked with a stand-in for that.
 
-`pair`'s tests monkeypatch `_request_companion_pairing`/`_poll_claim`
-directly (rather than faking urllib/HTTP) - those two functions are the
-seam deliberately kept small for exactly this purpose (see cli.py's own
-comment on them).
-"""
+The `pair` tests replace _request_companion_pairing and _poll_claim, the two functions that talk to the relay."""
 from __future__ import annotations
 
 from companion import e2ee
@@ -32,10 +26,7 @@ from companion.secret_store import SecretMissing
 
 
 def test_configure_writes_a_config_file_that_is_owner_only_readable(tmp_path):
-    """Companion-Local Token Entry & SQLite Config plan, KTD4: the db file
-    `configure` writes to is owner-only readable from the moment it's
-    created - see config.py's own module docstring. The written content
-    itself round-trips through load_config, checked separately below."""
+    """The file holds the computer's login."""
     import stat
 
     config_path = tmp_path / "session_registry.db"
@@ -122,13 +113,8 @@ def test_run_defaults_to_the_standard_config_path(monkeypatch):
 
 
 def test_run_forwards_an_explicit_status_socket_path(monkeypatch, tmp_path):
-    """Code review finding (correctness, U3): `run` had no way to point a
-    second daemon instance at a different status socket, unlike `precheck`
-    which already accepts one - two daemons started with different
-    --config-path values (e.g. a dev instance alongside a real one) would
-    collide on the same default status.sock, with the second silently
-    stealing it (see status_socket_path's own constructor comment in
-    companion/daemon.py)."""
+    """Two daemons on one computer, a development one beside the real one say, need a socket each. On the same one the
+    second would take it from the first."""
     calls = []
     monkeypatch.setattr(
         "companion.cli.run_daemon",
@@ -295,10 +281,7 @@ def test_pair_stops_cleanly_on_an_http_error_while_polling(monkeypatch, tmp_path
 
 
 # --- pairing-code ------------------------------------------------------------
-#
-# The first phone's onboarding step: this companion already has its own
-# device token (from `pair`/`configure`), so it authenticates
-# POST /pairing/register itself instead of requiring a raw curl call.
+# A code for the first phone. This computer is on an account already, so its own token is what asks for one.
 
 
 @pytest.mark.parametrize(
@@ -319,12 +302,7 @@ def test_derive_http_url_rejects_a_non_ws_scheme():
 
 
 def _write_config(config_path, relay_url="wss://relay.example.com/ws/companion", device_token="tok-abc123"):
-    """Companion-Local Token Entry & SQLite Config plan: `config_path` is a
-    SQLite db path now (config.py's own save_config/load_config), not a
-    JSON file - writing raw JSON here would leave a file `load_config`
-    can't open as a database at all. Writes through the real save_config
-    so these tests simulate "an already-configured companion" under the
-    current storage scheme, not the pre-migration one."""
+    """A computer that is set up already."""
     from companion.config import CompanionConfig, save_config
 
     save_config(str(config_path), CompanionConfig(relay_url=relay_url, device_token=device_token))
@@ -401,11 +379,8 @@ def test_pairing_code_with_no_config_prints_guidance_instead_of_crashing(tmp_pat
 
 
 def test_pairing_code_with_a_corrupted_db_prints_guidance_instead_of_crashing(tmp_path, capsys):
-    """code-review finding: load_config's SQLite backing store can raise
-    sqlite3.Error (a corrupted file, e.g. truncated or overwritten by
-    something else), not just OSError/ValueError/TypeError - this must
-    produce the same friendly message as a missing config, not a raw
-    traceback."""
+    """A file that is not a database raises sqlite3.Error, which must lead to the same advice as a missing config, and
+    not to a traceback."""
     config_path = tmp_path / "config.json"
     config_path.write_bytes(b"not a valid sqlite database, just garbage bytes")
 
@@ -429,17 +404,12 @@ def test_pairing_code_stops_cleanly_on_an_http_error(monkeypatch, tmp_path, caps
     assert "Could not request a pairing code" in capsys.readouterr().out
 
 
-# --- setup -------------------------------------------------------------
-#
-# The one command for any Mac, in any state - already configured, an
-# additional Mac joining an already-paired phone, or the very first Mac
-# ever.
+# --- setup ------------------------------------------------------------------
+# One command for any computer: one that is set up already, another one for a phone that is paired, or the first of all.
 
 
 def _fake_input(*responses):
-    """Each successive input() call returns the next response in order -
-    `setup`'s unconfigured branch asks a y/n question, then (only on
-    "yes") a second question for the actual bootstrap code."""
+    """Answers each input() in turn: first the yes or no question, then, after a yes, the code."""
     it = iter(responses)
     return lambda prompt: next(it)
 
@@ -566,11 +536,8 @@ def test_setup_without_a_bootstrap_code_times_out_without_writing_a_config(monke
     config_path = tmp_path / "config.json"
     main(["setup", "--relay-url", "https://relay.example.com", "--config-path", str(config_path)])
 
-    # A timed-out approval must not persist a config row. The db file
-    # itself may still exist - `load_config`'s own "is this Mac already
-    # configured" check opens a connection, and sqlite3 creates the file
-    # on connect even when nothing is ever inserted into it (unlike the
-    # old config.json, which only existed once actually written).
+    # Looking for a config creates the database file, so check that there is no config in it and not that there is no
+    # file.
     with pytest.raises(FileNotFoundError):
         load_config(str(config_path))
     assert "Timed out" in capsys.readouterr().out
@@ -670,15 +637,14 @@ def test_setup_stops_cleanly_on_an_invalid_bootstrap_code(monkeypatch, tmp_path,
     config_path = tmp_path / "config.json"
     main(["setup", "--relay-url", "https://relay.example.com", "--config-path", str(config_path)])
 
-    # See the sibling timeout test above for why this checks for an
-    # absent config row rather than raw file non-existence.
+    # The database file exists all the same, as after the time-out above.
     with pytest.raises(FileNotFoundError):
         load_config(str(config_path))
     out = capsys.readouterr().out
     assert "Could not use that invitation" in out and "Ask whoever sent it for a new one" in out
 
 
-# --- `token set` (U2) -------------------------------------------------------
+# --- token set --------------------------------------------------------------
 
 
 def test_token_set_claude_saves_the_token_masked_and_notes_the_restart(monkeypatch, tmp_path, capsys):
@@ -716,22 +682,14 @@ def test_token_set_codex_saves_the_api_key_masked_and_notes_the_restart(monkeypa
 
 
 def test_token_set_does_not_revert_a_field_changed_concurrently_by_the_daemon(monkeypatch, tmp_path, capsys):
-    """code-review finding (P1): _token_set used to load_config, mutate one
-    field on that in-memory snapshot, and save_config the whole thing back
-    - a concurrent daemon-triggered save_config landing in between (e.g.
-    from set_observe_entrypoints) would be silently reverted by
-    _token_set's own save, since save_config's UPSERT always writes every
-    column from whatever CompanionConfig it's handed. Simulates that race
-    directly: change observe_entrypoints (standing in for "the daemon
-    committed something else while token set's getpass prompt was up")
-    after _write_config's initial write but before token set runs, and
-    confirm token set's targeted single-column update doesn't touch it."""
+    """Only the token's own column may be written: saving a whole config read earlier would undo a setting the daemon
+    has changed since."""
     from companion.config import load_config as _load, save_config as _save
 
     config_path = tmp_path / "session_registry.db"
     _write_config(config_path)
 
-    # Stand in for the daemon committing an unrelated change concurrently.
+    # In place of the daemon changing a setting.
     config = _load(str(config_path))
     config.observe_entrypoints = ["claude", "codex"]
     _save(str(config_path), config)
@@ -757,9 +715,7 @@ def test_token_set_rejects_an_unknown_agent_before_the_handler_runs(monkeypatch,
 
 
 def test_token_set_refuses_non_interactive_stdin_without_calling_save_config(monkeypatch, tmp_path, capsys):
-    """KTD5/R2: the isatty check must happen before getpass.getpass is ever
-    called, since getpass's own fallback would otherwise silently accept a
-    piped value."""
+    """getpass takes a piped value without complaint, and then the token could be in the shell history."""
     config_path = tmp_path / "session_registry.db"
     _write_config(config_path)
 
@@ -782,14 +738,8 @@ def test_token_set_refuses_non_interactive_stdin_without_calling_save_config(mon
 
 
 # --- precheck ----------------------------------------------------------------
-#
-# Update Safety plan (U3), R4-R6: this is a standalone pre-check the operator
-# runs themselves before `brew upgrade` - never a `brew upgrade` hook (Homebrew
-# has none to wire into), and never something that blocks or fails the
-# upgrade regardless of what it reports (R5). It talks to the running
-# daemon's status socket (companion/daemon.py's _start_status_socket) as a
-# plain client, matching hook_bridge.py's own fail-open-on-OSError posture -
-# see test_hook_bridge.py for that pattern's original test.
+# For someone about to run `brew upgrade` by hand: how many sessions it would cut. Homebrew has no hook that could ask
+# this. The command only informs, so it never fails, whatever it finds.
 
 
 def _short_socket_path() -> str:
@@ -797,8 +747,6 @@ def _short_socket_path() -> str:
 
 
 def test_precheck_reports_the_active_session_count_from_a_running_daemon(capsys):
-    """AE3: the pre-check reports however many active sessions the running
-    daemon says it has - here 2 - regardless of what that number is."""
     socket_path = _short_socket_path()
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(socket_path)
@@ -824,9 +772,7 @@ def test_precheck_reports_the_active_session_count_from_a_running_daemon(capsys)
 
 
 def test_precheck_reports_daemon_unreachable_when_the_socket_does_not_exist(capsys):
-    """AE4: no running daemon (or a stale/gone socket) is reported plainly,
-    not as an error - and, per R5, must never look like it blocked
-    anything. main() must not raise SystemExit here (implicit exit 0)."""
+    """It says so, and does not exit with an error: that would look like a reason not to upgrade."""
     main(["precheck", "--status-socket-path", "/tmp/definitely-not-a-real-status-socket.sock"])
 
     out = capsys.readouterr().out.lower()
@@ -834,12 +780,7 @@ def test_precheck_reports_daemon_unreachable_when_the_socket_does_not_exist(caps
 
 
 def test_precheck_distinguishes_a_daemon_internal_error_from_unreachable(capsys):
-    """Code review finding (correctness): a daemon that answered but failed
-    internally counting sessions (companion/daemon.py's `error` field) must
-    print a message distinguishable from "unreachable" - an operator seeing
-    "unreachable" would reasonably conclude the daemon isn't running at
-    all, which is a different situation (and a different next step) than a
-    running daemon that hit an internal bug."""
+    """The word "unreachable" would tell the person that the daemon is not running, which is not so here."""
     socket_path = _short_socket_path()
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(socket_path)
@@ -868,10 +809,6 @@ def test_precheck_distinguishes_a_daemon_internal_error_from_unreachable(capsys)
 
 
 def test_precheck_reports_unreachable_on_a_malformed_response(capsys):
-    """A daemon that answers with garbage (not the {"active_sessions": ...}
-    shape at all) must fail open the same way an actually-unreachable
-    daemon does, not raise past AE4's "never look like it blocked
-    anything" contract."""
     socket_path = _short_socket_path()
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(socket_path)

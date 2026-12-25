@@ -1,6 +1,4 @@
-"""Multi-Agent Adapter plan (009), U1: pure interface-extraction unit - no
-runtime behavior changes to either existing adapter, so conformance is the
-only thing to verify here (see AdapterProtocol's own docstring)."""
+"""Every adapter has what the daemon calls on one (AdapterProtocol)."""
 from __future__ import annotations
 
 from companion.adapters.base import AdapterProtocol

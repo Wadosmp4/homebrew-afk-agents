@@ -1,7 +1,4 @@
-"""Tests for companion/projects.py against a real filesystem fixture
-shaped like ~/.claude/projects - no mocking of file I/O, per the
-project's convention for git_status.py's tests.
-"""
+"""Tests for companion/projects.py, with real files laid out like ~/.claude/projects."""
 from __future__ import annotations
 
 import json
@@ -20,8 +17,8 @@ def _write_transcript(project_dir, name, cwd, lines=1) -> None:
 
 
 def test_discover_projects_reads_cwd_from_newest_transcript_not_dirname(tmp_path):
-    """The real bug a naive dash-decode would hit: this directory name
-    can't be reversed to the real path by splitting on '-' alone."""
+    """The folder's name has a "-" for every "/", and the project's own name can hold one too, so it cannot be turned
+    back into a path."""
     projects_dir = tmp_path / "claude-projects"
     real_project = tmp_path / "Projects" / "yt-music-organizer"
     real_project.mkdir(parents=True)
@@ -64,18 +61,13 @@ def test_discover_projects_orders_newest_touched_first(tmp_path):
 
 
 def test_discover_projects_finds_cwd_past_a_large_early_entry(tmp_path):
-    """Regression test: a real transcript can carry a large early entry
-    (e.g. a system-prompt line) with no cwd, before the first line that
-    actually has one - a byte-limited read of the file's start missed cwd
-    entirely on a real transcript where that line didn't start until byte
-    ~40000. Scanning by line count instead is robust to how big any one
-    line is."""
+    """A transcript can begin with a long line that names no folder, so the search goes by lines and not by bytes."""
     projects_dir = tmp_path / "claude-projects"
     real_project = tmp_path / "Projects" / "app"
     real_project.mkdir(parents=True)
     project_dir = projects_dir / "-Users-x-Projects-app"
     project_dir.mkdir(parents=True)
-    large_entry = {"type": "system", "text": "x" * 20000}  # no cwd, larger than the old byte-limited scan window
+    large_entry = {"type": "system", "text": "x" * 20000}  # names no folder
     with open(project_dir / "session-1.jsonl", "w") as f:
         f.write(json.dumps(large_entry) + "\n")
         f.write(json.dumps({"type": "assistant", "cwd": str(real_project), "message": {}}) + "\n")
@@ -95,9 +87,8 @@ def test_discover_projects_skips_transcript_with_no_cwd_field(tmp_path):
 
 
 def test_discover_projects_skips_a_path_that_no_longer_exists_on_disk(tmp_path):
-    """A transcript can outlive its working directory - e.g. an ephemeral
-    git worktree that's since been cleaned up. Surfacing it would be a
-    dead entry that fails silently when tapped (see daemon.py)."""
+    """A transcript outlives its folder, a git worktree that was cleaned up for example. Offered, it would do nothing
+    when tapped."""
     projects_dir = tmp_path / "claude-projects"
     gone_path = str(tmp_path / "worktree-abc123" / "repo")  # never created
 
@@ -164,7 +155,7 @@ def test_a_folder_started_in_from_the_app_is_listed_without_any_transcript(tmp_p
 
 
 def test_a_recent_folder_that_is_gone_is_not_offered(tmp_path):
-    """Nothing can be started in a worktree that was cleaned up. It is remembered, and offered again if it comes back."""
+    """Nothing can be started in a folder that is gone. It is remembered, and offered again if it comes back."""
     recents_path = str(tmp_path / "recent_projects.json")
     project = tmp_path / "worktree"
     record_recent(str(project), recents_path)

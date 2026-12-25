@@ -1,7 +1,4 @@
-"""Tests for companion/session_registry.py - a real local SQLite file, no
-mocking of file I/O, per the project's convention for git_status.py's,
-projects.py's, and session_settings.py's tests.
-"""
+"""Tests for companion/session_registry.py, with a real SQLite file."""
 from __future__ import annotations
 
 import sqlite3
@@ -65,9 +62,7 @@ def test_upserting_again_preserves_created_at_but_bumps_updated_at(tmp_path):
 
 
 def test_upsert_always_sets_status_active_even_over_an_ended_row(tmp_path):
-    """Matches U3's own reasoning for why _try_resume_sdk_session must check
-    status *before* attempting a resume: a bare upsert would otherwise
-    silently resurrect an ended session the moment it's touched again."""
+    """So whoever resumes a session has to look at its status before saving it."""
     path = str(tmp_path / "session_registry.db")
     upsert_session("s1", cwd="/tmp/app", model=None, permission_mode=None, path=path)
     mark_session_ended("s1", path)
@@ -135,9 +130,6 @@ def test_list_known_sessions_returns_newest_first(tmp_path):
 
 
 def test_defaults_to_the_process_wide_config_dir_when_no_path_given(tmp_path, monkeypatch):
-    """Matches config.py/projects.py/session_settings.py's own convention:
-    an explicit path argument is for tests; production code leaves it unset
-    and gets DEFAULT_SESSION_REGISTRY_PATH."""
     import companion.session_registry as module
 
     monkeypatch.setattr(module, "DEFAULT_SESSION_REGISTRY_PATH", str(tmp_path / "session_registry.db"))
@@ -148,20 +140,8 @@ def test_defaults_to_the_process_wide_config_dir_when_no_path_given(tmp_path, mo
 
 
 def test_an_existing_database_with_the_old_schema_gains_permission_mode_without_losing_data(tmp_path):
-    """Regression test for the additive migration inside _connect() (KTD4).
-
-    A real installation's on-disk session_registry.db predates
-    permission_mode entirely - this companion has been running for a
-    while, so `CREATE TABLE IF NOT EXISTS` is a no-op against the
-    already-existing table (it only ever fires for a brand-new file).
-    _connect() must therefore ALTER TABLE the column onto a table that
-    already exists, not just rely on the updated CREATE TABLE statement.
-
-    This writes the OLD schema directly via a bare sqlite3 connection -
-    bypassing this module entirely - to prove the migration path itself
-    survives real pre-existing data, rather than only exercising a fresh
-    empty database (which CREATE TABLE IF NOT EXISTS would already handle
-    trivially, proving nothing about ALTER TABLE)."""
+    """CREATE TABLE IF NOT EXISTS does nothing for a table that is there already, so a new column has to be added to it.
+    The old table is made here with plain sqlite3, because session_registry.py would make the current one."""
     path = str(tmp_path / "session_registry.db")
     conn = sqlite3.connect(path)
     try:
@@ -196,11 +176,8 @@ def test_an_existing_database_with_the_old_schema_gains_permission_mode_without_
     finally:
         conn.close()
 
-    # The next real access to this file (not a fresh CREATE TABLE IF NOT
-    # EXISTS - that path is a no-op here) must add permission_mode without
-    # disturbing the pre-existing row, and R7 says the old row's
-    # auto_approve/llm_judge values are NOT translated into a mode - the
-    # migrated column reads as None (SDK default), not resurrected.
+    # The row keeps its data. The switches it had before are not turned into a permission mode, so the SDK's default
+    # applies.
     record = get_session("old-session", path)
     assert record is not None
     assert record.session_id == "old-session"
@@ -209,19 +186,15 @@ def test_an_existing_database_with_the_old_schema_gains_permission_mode_without_
     assert record.status == "active"
     assert record.permission_mode is None
 
-    # A write against the migrated table must also succeed - ALTER TABLE
-    # alone isn't enough if _COLUMNS/the INSERT statement don't line up
-    # with the now-7-column schema.
+    # The old table still has columns that must not be empty (auto_approve, llm_judge), and a save has to work all the
+    # same.
     upsert_session(
         "old-session", cwd="/tmp/pre-existing", model="claude-opus-5", permission_mode="acceptEdits", path=path
     )
     updated = get_session("old-session", path)
     assert updated.permission_mode == "acceptEdits"
 
-    # Raw SQL check, independent of this module's own read path, that the
-    # original row's data actually survived the migration (ALTER TABLE ADD
-    # COLUMN, not some destructive drop-and-recreate) rather than being
-    # lost.
+    # Read with plain sqlite3: the old row itself is still there.
     conn = sqlite3.connect(path)
     try:
         rows = conn.execute("SELECT session_id, cwd FROM sessions").fetchall()
@@ -230,7 +203,7 @@ def test_an_existing_database_with_the_old_schema_gains_permission_mode_without_
     assert ("old-session", "/tmp/pre-existing") in rows
 
 
-# --- ensure_table_columns (code-review finding, P2) --------------------------
+# --- ensure_table_columns ----------------------------------------------------
 
 
 def test_ensure_table_columns_adds_only_missing_columns(tmp_path):
@@ -246,16 +219,12 @@ def test_ensure_table_columns_adds_only_missing_columns(tmp_path):
 
 
 def test_ensure_table_columns_tolerates_a_concurrent_duplicate_column_race(tmp_path):
-    """Shared with config.py, which originally had this exact tolerance
-    for two processes racing the same forward-migration check - now
-    exercised once, for both callers, here."""
+    """Another process can add the column first, which is as good."""
     path = str(tmp_path / "t.db")
     conn = sqlite3.connect(path)
     try:
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-        # Simulates a second process's ALTER TABLE having already landed
-        # between this connection's own PRAGMA table_info snapshot and its
-        # ALTER TABLE attempt.
+        # The other process, which was faster.
         conn.execute("ALTER TABLE t ADD COLUMN new_col TEXT")
 
         ensure_table_columns(conn, "t", {"new_col": "TEXT"})  # must not raise

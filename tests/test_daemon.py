@@ -1,15 +1,11 @@
 """Tests for companion/daemon.py.
 
-These run the real relay app (U1) as a live uvicorn server on localhost and
-connect the real CompanionDaemon over a real websocket - no mocks for the
-connection/auth chain, per the plan's own integration test scenarios.
+Most run the real relay app as a live uvicorn server on localhost and connect the real CompanionDaemon over a real
+websocket, so the connection and the login are not mocked.
 
-Every daemon under test gets an explicit tmp_path-scoped ObserveAdapter
-(never the real default `~/.claude/projects` / hooks socket paths) and, for
-action-routing tests, a fake-backed SDKAdapter (see test_sdk_adapter.py's
-FakeSDKClient) so nothing here spawns a real `claude` subprocess or touches
-the developer's actual Claude Code state.
-"""
+Every daemon gets its own ObserveAdapter on tmp_path, never the default `~/.claude/projects` or hooks socket, and the
+action tests get an SDKAdapter on FakeSDKClient (test_sdk_adapter.py). Nothing here starts a real `claude` or touches
+the developer's own Claude Code files."""
 from __future__ import annotations
 
 import asyncio
@@ -58,8 +54,7 @@ def _free_port() -> int:
 
 
 def _short_socket_path() -> str:
-    # AF_UNIX paths are capped at ~104 bytes on macOS/BSD - pytest's
-    # tmp_path is nested too deep to use directly (see test_observe_adapter.py).
+    # AF_UNIX paths are capped at about 104 bytes on macOS and BSD, and pytest's tmp_path is longer than that.
     return f"/tmp/rc-daemon-{uuid.uuid4().hex[:8]}.sock"
 
 
@@ -100,13 +95,8 @@ async def relay(tmp_path, pg_url):
 async def companion_token(relay):
     app, _port, _db_path = relay
     device_id, token = auth.bootstrap_companion_device(app.state.db)
-    # U2 (R8/KD6): every phone-sent action must now carry a device_id
-    # naming its target companion. Every test in this file predates
-    # multi-Mac support and only ever connects one companion, so rather
-    # than threading device_id through every one of _FakePhone's ~40 call
-    # sites, _FakePhone.send_action auto-fills it from this one companion
-    # whenever a test's action dict doesn't already set one - scoped by
-    # this fixture's own teardown, so it never leaks between tests.
+    # The relay needs a device_id on every phone action, naming the computer it is for. These tests have one computer,
+    # so _FakePhone.send_action fills this one in when an action names none.
     _FakePhone.default_device_id = device_id
     yield token
     _FakePhone.default_device_id = None
@@ -115,14 +105,8 @@ async def companion_token(relay):
 @pytest_asyncio.fixture
 async def phone_token(relay, companion_token):
     app, _port, _db_path = relay
-    # Relay Multi-Tenancy plan (011): broadcast_to_phones_for_account only
-    # reaches phones sharing the originating companion's own account_id -
-    # every test in this file predates multi-tenancy and assumes one
-    # companion/phone pair share a single "universe", so this phone must be
-    # minted into the SAME account as the companion_token fixture above
-    # (auth.create_device's own account_id param, per its docstring: "pass
-    # the vouching device's own account_id to inherit an existing pairing
-    # lineage"), not a fresh, unrelated one of its own.
+    # broadcast_to_phones_for_account reaches only the phones on the companion's own account, so this phone has to be
+    # made on that account.
     companion_device = auth.authenticate(app.state.db, companion_token, expected_kind="companion")
     _, token = auth.create_device(app.state.db, "phone", account_id=companion_device.account_id)
     return token
@@ -162,9 +146,7 @@ def _fake_sdk_adapter() -> tuple[SDKAdapter, dict[str, FakeSDKClient]]:
 
 
 def _fake_codex_adapter() -> tuple[CodexAdapter, dict[str, FakeCodexClient]]:
-    """Mirrors _fake_sdk_adapter above, one level down - CodexAdapter's own
-    injection point (client_factory) stands in for AsyncCodex, per
-    test_codex_adapter.py's own FakeCodexClient convention."""
+    """The Codex counterpart of _fake_sdk_adapter: `client_factory` stands in for AsyncCodex."""
     clients: dict[str, FakeCodexClient] = {}
 
     def factory():
@@ -181,19 +163,12 @@ async def _stop_daemon(daemon: CompanionDaemon, task: asyncio.Task) -> None:
 
 
 async def _simulate_ungraceful_restart(daemon: CompanionDaemon, session_id: str) -> None:
-    """A handful of resume tests simulate a companion restart by dropping a
-    session's in-memory state directly, bypassing SDKAdapter.disconnect()'s
-    normal (graceful, session_ended-emitting) teardown - the whole point is
-    that a real restart doesn't get a chance to run that. But the dropped
-    session's own reader_task/forwarder task are real asyncio.Tasks that
-    don't stop just because nothing references the session dict entry
-    anymore; left merely cancel()'d and never awaited, they can still be
-    pending when this test's event loop closes, and asyncio reports that
-    asynchronously (often during a *later*, unrelated test) as "Task was
-    destroyed but it is pending!" - the root cause of this suite's
-    intermittent failures before this helper existed. Cancelling *and*
-    awaiting both here, before the dict entries are dropped, ensures they
-    actually finish first."""
+    """A companion restart, seen by one session: its in-memory state is dropped without SDKAdapter.disconnect(), which
+    would send session_ended, as a real restart gets no chance to do.
+
+    The session's reader and forwarder are real tasks. They are cancelled and awaited here, because one still pending
+    when the event loop closes is reported as "Task was destroyed but it is pending!", often in a later, unrelated
+    test."""
     session = daemon.sdk_adapter._sessions.pop(session_id, None)
     if session is not None and session.reader_task is not None:
         session.reader_task.cancel()
@@ -207,20 +182,11 @@ async def _simulate_ungraceful_restart(daemon: CompanionDaemon, session_id: str)
 
 
 async def _next_sdk_session_started(phone: "_FakePhone", session_id: str) -> dict:
-    """The hand-written transcript these restart-simulation tests write
-    into observe_adapter.projects_dir (to give the SDK-adapter's own resume
-    path something to find) also sits in the directory ObserveAdapter
-    independently polls (observe_scan_interval=0.02s in tests - see
-    _fast_config) - it can (harmlessly) notice the same file as a *new
-    observed session* and emit its own unrelated session_started
-    (mode=observe_only, no permission_mode key at all) for the same
-    session_id, racing the SDK adapter's own resumed session_started
-    (mode=sdk_owned). Already documented and worked around this exact way
-    in test_a_set_session_permission_mode_dispatched_right_after_end_session_
-    cannot_resurrect_it above - this hoists the same filtering into a
-    shared helper for the other resume tests that only expect one
-    session_started and would otherwise intermittently receive the
-    observe_only decoy first."""
+    """The next session_started of the session this companion runs itself.
+
+    The transcript a restart test writes for the resume to find is also in the folder ObserveAdapter polls. It may
+    announce the same file as an observed session, with a session_started of its own (mode=observe_only) under the same
+    id, before or after the one the test waits for."""
     while True:
         event = await phone.next_event()
         if (
@@ -252,14 +218,8 @@ async def test_daemon_connects_authenticates_and_sends_heartbeats(relay, compani
 
 @pytest.mark.asyncio
 async def test_connect_and_serve_reports_its_own_version_in_the_hello_payload(tmp_path):
-    """Update Safety plan (U1/R1): the hello payload must report this
-    companion's own version (KTD1: importlib.metadata.version, cached at
-    import time as companion.daemon.COMPANION_VERSION), so the relay can
-    enforce its version floor (R2). Uses a bare stub "relay" (raw
-    websockets.serve, not the real FastAPI app) rather than the `relay`
-    fixture - this test only needs to prove what the daemon actually sends
-    on the wire; the real relay's own floor-enforcement behavior is
-    covered separately in relay/tests/test_events.py."""
+    """The relay's version floor works on what the hello says. A bare stub relay is enough to see that; how the relay
+    enforces the floor is tested in relay/tests/test_events.py."""
     received: list[dict] = []
     port = _free_port()
 
@@ -287,13 +247,9 @@ async def test_connect_and_serve_reports_its_own_version_in_the_hello_payload(tm
     assert received[0]["version"] == COMPANION_VERSION
 
 
-# --- _companion_version()'s fallback chain (Update Safety plan U1, KTD1) ----
-#
-# Code review finding (testing): the only existing coverage above compares
-# the wire payload to COMPANION_VERSION, the same runtime-computed constant -
-# tautological, since it would pass even if _companion_version() itself
-# silently regressed. These call the function directly with each branch's
-# dependency mocked out.
+# --- _companion_version()'s fallback chain ----------------------------------
+# The test above compares the hello with COMPANION_VERSION, which comes from _companion_version() itself, so it would
+# not notice a wrong answer from it. These call the function directly, one per place it can read from.
 
 
 def test_companion_version_uses_installed_package_metadata_when_present(monkeypatch):
@@ -306,9 +262,7 @@ def test_companion_version_uses_installed_package_metadata_when_present(monkeypa
 
 
 def test_companion_version_falls_back_to_pyproject_toml_when_package_not_installed(monkeypatch):
-    """The dev/test workflow this repo actually uses (source checkout, no
-    `pip install -e .`) hits exactly this branch - see the function's own
-    docstring for the test breakage this fix was written to prevent."""
+    """A source checkout that was never pip-installed, which is how this repo is developed, has no package metadata."""
     import importlib.metadata
     import pathlib
 
@@ -375,10 +329,8 @@ def test_a_paired_daemon_starts_without_waiting(tmp_path):
 
 
 def test_companion_version_falls_back_to_0_0_0_when_neither_source_is_available(monkeypatch):
-    """Belt-and-suspenders last resort: "0.0.0" is always below any relay
-    version floor, so a broken lookup degrades to "rejected as too old"
-    rather than crashing every connection attempt (see the function's own
-    docstring)."""
+    """A version of "0.0.0" is below every relay's floor, so a broken lookup is refused as too old rather than crashing
+    every connection attempt."""
     import importlib.metadata
     import pathlib
 
@@ -431,8 +383,7 @@ async def test_daemon_retries_with_backoff_when_relay_unreachable(tmp_path):
 
 @pytest.mark.asyncio
 async def test_daemon_reconnects_after_relay_restart_without_losing_identity(tmp_path, pg_url):
-    # Owns its own relay server lifecycle (rather than the `relay` fixture)
-    # so it can stop and restart it mid-test to simulate a real drop.
+    # Runs its own relay server, not the `relay` fixture, so that it can stop it and start it again.
     db_path = pg_url
     app = create_app(db_path)
     _, token = auth.bootstrap_companion_device(app.state.db)
@@ -451,11 +402,11 @@ async def test_daemon_reconnects_after_relay_restart_without_losing_identity(tmp
     await _wait_until(lambda: daemon.state == "connected")
     attempts_before = daemon.connect_attempts
 
-    # Mid-session drop: the relay process goes away entirely.
+    # The relay goes away in the middle of a connection.
     await _stop_server(server)
     await _wait_until(lambda: daemon.state != "connected")
 
-    # Relay comes back on the same port, same db -> same device/token.
+    # It comes back on the same port and database, so with the same device and token.
     app2 = create_app(db_path)
     server2 = await _start_server(app2, port)
     try:
@@ -515,23 +466,11 @@ async def test_run_reconnects_when_the_relay_names_a_floor_this_companion_alread
 
 @pytest.mark.asyncio
 async def test_run_blocks_without_reconnecting_when_relay_closes_with_version_floor_code(tmp_path):
-    """Update Safety plan (U2/R10/KTD9/AE8): a 4402 close (KTD6 - "version
-    below the supported floor") must stop this companion from ever
-    re-entering the connect/backoff cycle, not merely exit run()'s inner
-    while loop for one iteration. Uses a bare stub "relay" (raw
-    websockets.serve, mirroring test_connect_and_serve_reports_its_own_
-    version_in_the_hello_payload above) that acks the hello and then closes
-    with 4402 - the real relay's own floor-enforcement decision (whether to
-    send 4402 at all) is covered separately in relay/tests/test_events.py;
-    this test only needs to prove how the daemon reacts to receiving it.
+    """A 4402 close means this version is below the relay's floor, so connecting again would only be refused again. The
+    daemon must stop trying and also stay running: launchd or `brew services` starts an ended process again, into the
+    same refusal. That is why this checks `task.done()` and not only the state.
 
-    Asserting `not task.done()` after a few `asyncio.sleep(0)` yields (not
-    just that the while loop exited) is the whole point here: a plain
-    `return` from run() would also make daemon.state end up something other
-    than "connecting"/"reconnecting", but would let the task finish - which
-    is exactly the bug KTD9 warns a bare `return` would silently reintroduce
-    via launchd/brew services' KeepAlive respawning the process into the
-    same retry loop R10 exists to eliminate."""
+    A bare stub relay sends the close; when the real one does is tested in relay/tests/test_events.py."""
     port = _free_port()
 
     async def handler(ws):
@@ -553,7 +492,7 @@ async def test_run_blocks_without_reconnecting_when_relay_closes_with_version_fl
         connect_attempts_at_block = daemon.connect_attempts
         for _ in range(5):
             await asyncio.sleep(0)
-        assert not task.done()  # blocked, not returned - see docstring above
+        assert not task.done()  # blocked, not returned
         assert daemon.state == "version_blocked"
         assert daemon.connect_attempts == connect_attempts_at_block  # never re-entered the connect loop
 
@@ -616,11 +555,7 @@ async def test_any_other_close_still_waits_out_the_normal_backoff(tmp_path):
 
 @pytest.mark.asyncio
 async def test_run_still_backs_off_and_retries_on_a_non_version_floor_close(tmp_path):
-    """Regression coverage for the branch added alongside the 4402 handling
-    above: a ConnectionClosed with any *other* code (a transient relay
-    restart, an ordinary 1000 close, etc.) must still fall through to the
-    existing reconnect/backoff behavior, not be mistaken for a version-floor
-    rejection."""
+    """Only the version close (4402) may block the daemon. A 1000, or any other drop, is still retried."""
     port = _free_port()
     closes = 0
 
@@ -654,17 +589,12 @@ async def test_run_still_backs_off_and_retries_on_a_non_version_floor_close(tmp_
 
 @pytest.mark.asyncio
 async def test_sdk_session_forwarding_resumes_after_relay_reconnect(tmp_path, pg_url):
-    """Regression test: an SDK-owned session started before a relay drop
-    must keep forwarding events after the daemon reconnects - previously
-    only observe-only sessions were rediscovered on reconnect, so an
-    SDK-owned session's forwarder silently died with the old connection
-    and was never restarted (see _watch_active_sessions)."""
+    """A forwarder ends with the connection it was sending on. After a reconnect _watch_active_sessions has to start one
+    again for sessions this companion runs, not only for observed ones, or their events would never reach the phone."""
     db_path = pg_url
     app = create_app(db_path)
     companion_device_id, companion_token = auth.bootstrap_companion_device(app.state.db)
-    # Relay Multi-Tenancy plan (011): see phone_token fixture's own comment
-    # above - this phone must share the companion's own account_id or it
-    # never receives that companion's broadcasts at all.
+    # On the companion's own account, as in the phone_token fixture, or it would get none of its events.
     companion_device = auth.authenticate(app.state.db, companion_token, expected_kind="companion")
     _, phone_token = auth.create_device(app.state.db, "phone", account_id=companion_device.account_id)
     port = _free_port()
@@ -691,7 +621,7 @@ async def test_sdk_session_forwarding_resumes_after_relay_reconnect(tmp_path, pg
         session_id = started["session_id"]
         await phone.close()
 
-        # Relay drops entirely, then comes back on the same port/db.
+        # The relay goes away, then comes back on the same port and database.
         await _stop_server(server)
         await _wait_until(lambda: daemon.state != "connected")
         app2 = create_app(db_path)
@@ -699,9 +629,8 @@ async def test_sdk_session_forwarding_resumes_after_relay_reconnect(tmp_path, pg
         try:
             await _wait_until(lambda: daemon.state == "connected", timeout=5)
 
-            # The SDK session survived the drop (adapter-side state is
-            # untouched) - sending it a message must still reach a phone
-            # reconnected to the relay's new process.
+            # The session itself lives in the adapter and is untouched by the drop, so a message to it must still reach
+            # a phone connected to the new relay process.
             phone2 = await _FakePhone.connect(port, phone_token)
             try:
                 await phone2.send_action(
@@ -724,13 +653,8 @@ async def test_sdk_session_forwarding_resumes_after_relay_reconnect(tmp_path, pg
 
 
 class _FakeReclaimAdapter:
-    """Minimal AdapterProtocol double for exercising _watch_active_sessions/
-    _reclaim_forwarder's ObserveAdapter-vs-authoritative-adapter collision
-    handling in isolation - no real transcript file or relay connection
-    needed, just two adapter doubles whose discover_sessions() lists can be
-    mutated mid-test to simulate ObserveAdapter's poll noticing a session
-    before the authoritative adapter's own resume/connect() call finishes
-    registering it (see _watch_active_sessions's own docstring)."""
+    """An adapter whose list of sessions a test can change as it goes, to have ObserveAdapter see a session before the
+    adapter that runs it has registered it (see _watch_active_sessions). Needs no transcript and no relay."""
 
     def __init__(self):
         self.session_ids: list[str] = []
@@ -788,12 +712,7 @@ class _FakeWs:
 
 
 class _FakeCountAdapter:
-    """Minimal adapter double for testing _gather_active_sessions/
-    _count_active_sessions (Update Safety plan U3, R4) - unlike
-    _FakeReclaimAdapter above (hardcoded is_active()=True), each session's
-    active state is set individually via add_session, so a mix of
-    genuinely-active and inactive sessions can be exercised in one
-    adapter."""
+    """An adapter for the _count_active_sessions tests, where each session's active state is set on its own."""
 
     def __init__(self):
         self.session_ids: list[str] = []
@@ -832,12 +751,8 @@ def _count_test_daemon(tmp_path, *, sdk=None, observe=None, codex=None, status_s
 
 @pytest.mark.asyncio
 async def test_count_active_sessions_counts_only_active_true_across_adapters(tmp_path):
-    """R4 (Update Safety plan U3), AE3 + test scenario 4: the pre-check's
-    whole point is a count of sessions an upgrade could actually disrupt -
-    genuinely active ones (active: True) that this daemon runs, not
-    every session this daemon has ever heard of. One inactive session
-    (mirroring a restart-recovered-but-not-yet-reconnected entry -
-    _gather_active_sessions's own docstring) must not be counted."""
+    """The count tells someone about to upgrade how many sessions that would cut, so it takes only the active ones this
+    daemon runs."""
     fake_sdk = _FakeCountAdapter()
     fake_codex = _FakeCountAdapter()
     fake_observe = _FakeCountAdapter()
@@ -853,19 +768,9 @@ async def test_count_active_sessions_counts_only_active_true_across_adapters(tmp
 
 @pytest.mark.asyncio
 async def test_a_status_socket_start_failure_still_tears_down_observe_adapter(tmp_path, monkeypatch):
-    """Code review finding (reliability, U3): status_server.start() sits
-    between observe_adapter.start() and the try/finally that calls
-    observe_adapter.stop() - if it raises (a permission error, or two
-    daemon instances contending for the same default status_socket_path,
-    exactly the scenario status_socket_path's own constructor comment
-    calls out), the exception used to propagate straight out of run()
-    with observe_adapter.stop() never called, leaking its bound Unix
-    socket. Moved status_server.start() inside the try so a failure there
-    still reaches finally. Proven here via a real ObserveAdapter (not the
-    _FakeCountAdapter used elsewhere in this file) so the assertion is
-    "the real hooks socket file is gone", the same observable cleanup
-    ObserveAdapter.stop() itself performs - not a mock-call assertion that
-    could pass without the real teardown path actually running."""
+    """run() must reach its cleanup when the status socket cannot be opened (no permission, say, or a second daemon on
+    the same path). Otherwise the observe adapter's own socket stays behind. A real ObserveAdapter is used so that the
+    check is on the socket file itself."""
     observe_adapter = _test_observe_adapter(tmp_path)
     daemon = CompanionDaemon(
         CompanionConfig(relay_url="ws://127.0.0.1:1/ws/companion", device_token="t"),
@@ -888,9 +793,7 @@ async def test_a_status_socket_start_failure_still_tears_down_observe_adapter(tm
 
 @pytest.mark.asyncio
 async def test_status_socket_reports_the_active_session_count(tmp_path):
-    """Test scenario 1/2: a client connecting to the status socket
-    (companion/cli.py's `precheck`, or a raw client in this test) gets back
-    one JSON line reporting the count - AE3's "reports 2 active sessions"."""
+    """One JSON line per connection, which is what `afk-agents precheck` reads."""
     fake_sdk = _FakeCountAdapter()
     fake_sdk.add_session("sdk-1", active=True)
     fake_sdk.add_session("sdk-2", active=True)
@@ -909,13 +812,8 @@ async def test_status_socket_reports_the_active_session_count(tmp_path):
 
 @pytest.mark.asyncio
 async def test_status_socket_reports_an_error_field_when_counting_raises(tmp_path, monkeypatch):
-    """Code review finding (testing/correctness, U3): a client connecting
-    while _count_active_sessions() itself raises previously got back
-    `{"active_sessions": null}` - indistinguishable from a daemon that
-    can't be reached at all, since precheck's own OSError-catch produces
-    the same null. The response now carries an `error` field in that case
-    so precheck (below) can tell "daemon is up but failed internally"
-    apart from "daemon is unreachable"."""
+    """`error` lets precheck tell a daemon that is running but could not count from one it cannot reach:
+    `active_sessions` is null for both."""
     status_socket_path = _short_socket_path()
     daemon = _count_test_daemon(tmp_path, status_socket_path=status_socket_path)
 
@@ -938,17 +836,9 @@ async def test_status_socket_reports_an_error_field_when_counting_raises(tmp_pat
 
 @pytest.mark.asyncio
 async def test_reclaim_forwarder_hands_a_session_back_to_its_authoritative_adapter(tmp_path):
-    """code-review finding (P1): _forwarding_adapter/_watch_active_sessions/
-    _reclaim_forwarder implement a nontrivial race-condition fix with zero
-    prior test coverage. ObserveAdapter's poll can notice a session_id (it
-    scans the same on-disk transcript directory an SDK-owned session's own
-    transcript lives in) before that session's own resume/connect() call
-    finishes registering it with sdk_adapter - without the reclaim,
-    ObserveAdapter's forwarder would permanently win that session_id's
-    slot (the "already forwarding" guard in _spawn_forwarder never
-    re-checks who actually owns it), and the SDK-owned session's own
-    events would never be forwarded at all, not even after the resume
-    completes."""
+    """ObserveAdapter reads the same transcripts, so it can find a session before that session's own resume has
+    registered it with sdk_adapter. Its forwarder must then be replaced: _spawn_forwarder skips a session that already
+    has one, so the session's own events would never be sent."""
     config = CompanionConfig(
         relay_url="ws://127.0.0.1:1/ws/companion", device_token="t", observe_scan_interval=0.01
     )
@@ -967,9 +857,7 @@ async def test_reclaim_forwarder_hands_a_session_back_to_its_authoritative_adapt
     ws = _FakeWs()
     session_id = "collision-session"
 
-    # ObserveAdapter is first to discover it - a genuine tick of
-    # _watch_active_sessions spawns its forwarder here, the wrong adapter
-    # winning the race this test exists to cover.
+    # ObserveAdapter finds it first, so the forwarder starts on the wrong adapter.
     fake_observe.session_ids.append(session_id)
 
     watcher = asyncio.create_task(daemon._watch_active_sessions(ws))
@@ -977,16 +865,14 @@ async def test_reclaim_forwarder_hands_a_session_back_to_its_authoritative_adapt
         await _wait_until(lambda: daemon._forwarding_adapter.get(session_id) is fake_observe)
         assert fake_observe.subscribed_session_ids == [session_id]
 
-        # The authoritative adapter's own resume/connect completes -
-        # sdk_adapter now discovers the same session_id too.
+        # The session's own resume finishes, and sdk_adapter lists the same id.
         fake_sdk.session_ids.append(session_id)
 
-        # The reclaim: the wrongly-held ObserveAdapter forwarder is
-        # cancelled and replaced by one bound to sdk_adapter instead.
+        # ObserveAdapter's forwarder is cancelled, and one for sdk_adapter takes its place.
         await _wait_until(lambda: daemon._forwarding_adapter.get(session_id) is fake_sdk)
         await _wait_until(lambda: session_id in fake_observe.cancelled_session_ids)
         assert fake_sdk.subscribed_session_ids == [session_id]
-        # Not re-forwarded a second time once already reclaimed.
+        # And it does not come back.
         assert fake_observe.subscribed_session_ids == [session_id]
     finally:
         daemon._stop_event.set()
@@ -1003,14 +889,10 @@ async def test_reclaim_forwarder_hands_a_session_back_to_its_authoritative_adapt
 
 
 class _FakePhone:
-    """A second real WebSocket connection to /ws/phone, standing in for
-    the mobile client - actions are sent phone-shaped
-    (`{"token", "type": "action", "action": {...}}`), and forwarded
-    companion events arrive the same way U7's dashboard will receive them.
-    """
+    """A real websocket to /ws/phone, standing in for the mobile app: it sends actions as the phone does and receives
+    the companion's events as the phone would."""
 
-    # Set/cleared by the companion_token fixture for the duration of each
-    # test - see that fixture's own comment for why this exists.
+    # Set by the companion_token fixture for the length of one test.
     default_device_id: "str | None" = None
 
     def __init__(self, ws, token: str):
@@ -1020,11 +902,7 @@ class _FakePhone:
     @classmethod
     async def connect(cls, port: int, token: str) -> "_FakePhone":
         ws = await websockets.connect(f"ws://127.0.0.1:{port}/ws/phone")
-        # Update Safety plan (U1/R2): the relay now hard-blocks a connect
-        # with no "version" field (treated as below floor) - a
-        # floor-satisfying version keeps this stand-in phone connecting
-        # normally rather than every test using it tripping the new
-        # rejection.
+        # The relay refuses a phone whose version is missing or below its floor.
         await ws.send(json.dumps({"token": token, "version": MIN_SUPPORTED_PHONE_VERSION}))
         reply = json.loads(await ws.recv())
         assert reply["type"] == "ack"
@@ -1036,8 +914,7 @@ class _FakePhone:
         await self._ws.send(json.dumps({"token": self._token, "type": "action", "action": action}))
 
     async def next_event(self, timeout: float = 2.0) -> dict:
-        """Read messages until an `event` arrives, skipping `ack`s for the
-        action this phone itself just sent."""
+        """The next `event` message, skipping the `ack`s for this phone's own actions."""
 
         async def _read():
             while True:
@@ -1052,9 +929,9 @@ class _FakePhone:
 
 
 async def _set_token_on_the_computer(daemon, which: str, token: str) -> None:
-    """What `afk-agents token set claude|codex` does at the computer's own terminal - the only way a
-    personal token gets in (one sent from the phone is refused, see the refusal tests below). Done here directly
-    on the running daemon's config, then saved, so the settings handlers see it."""
+    """What `afk-agents token set claude|codex` does in the computer's own terminal, the only way a personal token
+    gets in: one sent from the phone is refused (see the refusal tests below). Set on the running daemon's config and
+    saved."""
     field = "personal_oauth_token" if which == "claude" else "codex_personal_api_key"
     setattr(daemon.config, field, token)
     await asyncio.to_thread(save_config, daemon.config_path, daemon.config)
@@ -1081,10 +958,7 @@ async def running_daemon(relay, companion_token, tmp_path):
 
 @pytest_asyncio.fixture
 async def running_daemon_with_codex(relay, companion_token, tmp_path):
-    """Multi-Agent Adapter plan (009), U1: same shape as running_daemon
-    above, plus a fake-backed CodexAdapter so agent-routing tests can
-    assert against both adapters without either spawning a real `claude`
-    subprocess or a real Codex client/network call."""
+    """running_daemon with a fake-backed CodexAdapter as well, for tests that need both agents."""
     _app, port, _db_path = relay
     sdk_adapter, fake_sdk_clients = _fake_sdk_adapter()
     codex_adapter, fake_codex_clients = _fake_codex_adapter()
@@ -1137,9 +1011,8 @@ async def test_start_session_action_passes_the_requested_model_through(running_d
 
 @pytest.mark.asyncio
 async def test_start_session_action_passes_the_requested_permission_mode_through(running_daemon, phone_token):
-    """The phone's chosen permission mode reaches ClaudeAgentOptions
-    directly, mirroring how `model` threads through: native SDK behavior
-    alone governs tool-call approval."""
+    """The chosen mode has to reach ClaudeAgentOptions, because the SDK alone decides which tool calls need an
+    approval."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1157,11 +1030,8 @@ async def test_start_session_action_passes_the_requested_permission_mode_through
 
 @pytest.mark.asyncio
 async def test_start_session_action_echoes_client_request_id_through(running_daemon, phone_token):
-    """Bug fix (user report): lets the requesting phone recognize its own
-    freshly-created session on session_started without comparing cwd
-    strings - cwd comparison broke whenever sdk_adapter.py's realpath
-    resolution produced a different string than the raw path requested
-    (e.g. a symlinked project folder)."""
+    """This id is how the phone knows its own new session. The folder would not do: it comes back with symlinks
+    resolved, so it can differ from the path the phone asked for."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1269,10 +1139,7 @@ async def test_a_repeat_of_a_start_that_worked_is_never_reported_as_failed(relay
 async def test_start_session_action_with_agent_codex_echoes_client_request_id_through(
     running_daemon_with_codex, phone_token
 ):
-    """Merge (main): the client_request_id bug fix (2aba83b) applies equally
-    to Codex-started sessions - mobile's reduceEvent() matches ANY
-    session_started event by client_request_id regardless of agent, so a
-    Codex session must echo it back just like an SDK-owned one does above."""
+    """The phone matches its new session by this id whatever the agent, so a Codex session has to carry it too."""
     daemon, port, fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1289,11 +1156,7 @@ async def test_start_session_action_with_agent_codex_echoes_client_request_id_th
 
 @pytest.mark.asyncio
 async def test_start_session_action_with_no_permission_mode_leaves_it_unset(running_daemon, phone_token):
-    """R7: a start_session action that doesn't choose a mode (every
-    session before this feature existed, or any client that hasn't
-    adopted the picker) leaves ClaudeAgentOptions.permission_mode as None
-    - the SDK's own default governs, not a residual app-side policy
-    underneath it."""
+    """With no mode chosen the SDK's own default applies; the companion must not put one of its own in its place."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1307,18 +1170,15 @@ async def test_start_session_action_with_no_permission_mode_leaves_it_unset(runn
         await phone.close()
 
 
-# --- Multi-Agent Adapter plan (009), U1: start_session's `agent` routing --
+# --- start_session's `agent` ------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_start_session_action_with_agent_codex_routes_to_the_codex_adapter(
     running_daemon_with_codex, phone_token
 ):
-    """R1/R2: an explicit agent: "codex" must reach codex_adapter.connect,
-    never sdk_adapter.connect - and the resulting session must be
-    discoverable via _adapter_for (the same registry lookup every other
-    action - send_message, interrupt, etc. - depends on to find its
-    owning adapter)."""
+    """The session must also be found by _adapter_for, which every later action (send_message, interrupt and so on) uses
+    to reach its adapter."""
     daemon, port, fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1341,12 +1201,7 @@ async def test_start_session_action_with_agent_codex_routes_to_the_codex_adapter
 async def test_start_session_action_with_agent_codex_passes_the_requested_sandbox_through(
     running_daemon_with_codex, phone_token
 ):
-    """Codex Model & Sandbox Config plan (001), U2 (R6): sandbox threads
-    through start_session's Codex branch into CodexAdapter.connect exactly
-    like model already does above, reaching thread_start() as the resolved
-    Sandbox enum member (U1), not the raw wire string - a regression back to
-    forwarding the wire string unconverted, or to dropping it entirely,
-    would fail this assertion."""
+    """It must reach thread_start() as the SDK's own Sandbox member, not as the string the phone sent."""
     from openai_codex import Sandbox
 
     daemon, port, fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
@@ -1367,10 +1222,7 @@ async def test_start_session_action_with_agent_codex_passes_the_requested_sandbo
 async def test_start_session_action_with_agent_claude_code_or_omitted_is_unchanged(
     running_daemon_with_codex, phone_token
 ):
-    """R2 regression: today's default behavior (agent omitted, or sent
-    explicitly as "claude_code") must still route to sdk_adapter exactly as
-    it did before this field existed, and must never touch codex_adapter at
-    all."""
+    """A caller that names no agent means Claude."""
     daemon, port, fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1447,11 +1299,8 @@ async def test_start_session_action_with_agent_codex_and_an_unrecognized_sandbox
 async def test_send_message_on_a_live_codex_session_streams_events_back_to_the_phone(
     running_daemon_with_codex, phone_token
 ):
-    """R3/AE2: a Codex-owned session must forward events through the same
-    _spawn_forwarder path an SDK-owned one already uses - proven here with
-    a real openai_codex notification/item shape (mirroring
-    test_codex_adapter.py's own tool_call coverage), not just a
-    connect()-level assertion."""
+    """A Codex session's events go through the same forwarder as a Claude session's. Checked with a notification of the
+    real openai_codex type."""
     from openai_codex.generated.v2_all import (
         CommandExecutionStatus,
         CommandExecutionThreadItem,
@@ -1496,9 +1345,8 @@ async def test_send_message_on_a_live_codex_session_streams_events_back_to_the_p
 
 @pytest.mark.asyncio
 async def test_respond_to_permission_action_forwards_a_durable_resolution_event(running_daemon, phone_token):
-    """U1 (connection-resilience plan): the phone sees permission_resolved
-    over the wire too, not just internally on the adapter - it must
-    survive the full daemon -> _send_event -> relay -> phone path."""
+    """The resolution has to be an event on the wire, not only state in the adapter: it is what tells a phone the
+    request has been answered."""
     from claude_agent_sdk import ToolPermissionContext
 
     daemon, port, fake_clients = running_daemon
@@ -1575,9 +1423,7 @@ async def test_start_session_persists_its_settings_for_a_later_resume(running_da
 
 @pytest.mark.asyncio
 async def test_end_session_marks_the_registry_row_ended(running_daemon, phone_token):
-    """R5: an explicitly-ended session must not be silently resurrected by
-    a later resume attempt - see the ended-session resume test below for
-    the other half of this."""
+    """The ended status is what stops a later message from resuming a session the person ended."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1694,10 +1540,7 @@ async def test_a_fault_while_serving_a_connection_does_not_end_the_daemon_or_its
 async def test_resuming_a_stale_session_restores_its_previously_saved_settings(
     running_daemon, phone_token
 ):
-    """session_registry.py's saved record (written by start_session) is
-    what lets a restart-triggered resume come back with the same
-    permission_mode/model the phone had actually chosen, instead of
-    always falling back to the SDK's own default."""
+    """A resume after a restart must keep the mode and model chosen on the phone, which only the registry still has."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1713,20 +1556,15 @@ async def test_resuming_a_stale_session_restores_its_previously_saved_settings(
         session_id = started["session_id"]
         real_cwd = daemon.sdk_adapter.get_cwd(session_id)
 
-        # Simulate a companion restart: sdk_adapter's in-memory state is
-        # wiped (the FakeSDKClient never wrote a real transcript, so one is
-        # written here by hand), but the saved settings survive on disk.
+        # A companion restart: the adapter's memory is gone and the registry is still on disk. The fake client writes no
+        # transcript, so one is written here.
         project_dir = daemon.observe_adapter.projects_dir / "my-repo"
         project_dir.mkdir(parents=True, exist_ok=True)
         (project_dir / f"{session_id}.jsonl").write_text(
             json.dumps({"type": "user", "cwd": real_cwd, "message": {"role": "user", "content": "hi"}}) + "\n"
         )
-        # A real restart starts self._forwarding empty too (it's a fresh
-        # CompanionDaemon instance) - without also clearing this stale
-        # entry, _spawn_forwarder's "already forwarding" guard would skip
-        # wiring up the resumed session, and the events below would queue
-        # forever with nothing reading them. _simulate_ungraceful_restart
-        # drops both the sdk_adapter session and the forwarder task.
+        # A real restart also starts with no forwarders. One left behind would make _spawn_forwarder skip the resumed
+        # session, and nothing would read its events.
         await _simulate_ungraceful_restart(daemon, session_id)
 
         await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "still there?"})
@@ -1746,10 +1584,7 @@ async def test_resuming_a_stale_session_restores_its_previously_saved_settings(
 async def test_resuming_a_session_with_no_saved_permission_mode_reconnects_with_the_sdk_default(
     running_daemon, phone_token
 ):
-    """R7/AE3: a session started before this feature shipped (or simply
-    started with no mode chosen) has no permission_mode saved at all -
-    resuming it must not error, and must not retroactively assign it a
-    mode; it reconnects exactly like any other None (SDK default)."""
+    """A session started with no mode chosen has none saved. Its resume must not fail, and must not give it one."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1777,10 +1612,7 @@ async def test_resuming_a_session_with_no_saved_permission_mode_reconnects_with_
 async def test_an_ended_session_is_not_resurrected_by_a_later_resume_attempt(
     running_daemon, phone_token
 ):
-    """R5: ending a session doesn't delete its CLI transcript, so a stale
-    phone-side reference to an already-ended session must not resume it
-    just because the transcript still exists on disk - _try_resume_sdk_session
-    checks the registry's status before ever attempting sdk_adapter.connect."""
+    """Ending a session leaves its transcript on disk, so only the registry can tell that it must not be resumed."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1793,12 +1625,9 @@ async def test_an_ended_session_is_not_resurrected_by_a_later_resume_attempt(
         await phone.next_event()  # session_ended
         assert session_registry.get_session(session_id, daemon.session_registry_path).status == "ended"
 
-        # The transcript still exists on disk (ending a session doesn't
-        # delete it) and the daemon has no in-memory adapter for it anymore
-        # (disconnect() already popped it) - exactly the state a stale
-        # phone-side reference to an ended session would find.
-        # Otherwise the observer can pick up the transcript below and own the session as observed before the
-        # send_message arrives, which answers it instead of the resume check this test is about.
+        # What a phone that still lists the ended session finds: a transcript on disk, and no adapter that has the
+        # session. The observer is stopped first, or it could take the transcript below as an observed session, which
+        # would answer the message in place of the resume check.
         watcher = daemon.observe_adapter._watch_task
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
@@ -1821,17 +1650,9 @@ async def test_an_ended_session_is_not_resurrected_by_a_later_resume_attempt(
 async def test_a_second_action_dispatched_right_after_end_session_cannot_resurrect_it(
     running_daemon, phone_token
 ):
-    """code-review finding (adversarial, P0): _receive_loop dispatches every
-    inbound action as its own unordered asyncio.create_task, so a second
-    action for the same session_id sent immediately after end_session -
-    without waiting for the resulting session_ended event - used to be able
-    to race SDKAdapter.disconnect()'s synchronous pop-from-_sessions
-    against the registry's *reactive* 'ended' write (which only happened
-    later, once _forward_events observed the session_ended event). The
-    fix makes the end_session dispatch mark the registry 'ended'
-    synchronously, before disconnect() ever runs - closing that window
-    entirely, not just narrowing it. Both actions are sent back-to-back
-    here, deliberately not synchronized, to exercise exactly that race."""
+    """The daemon runs each action as its own task, so a message sent right after end_session can be handled while the
+    session is being ended. If the registry were marked ended only once session_ended came through, that message would
+    find no adapter and an active row, and would resume the session the person just ended."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1840,28 +1661,20 @@ async def test_a_second_action_dispatched_right_after_end_session_cannot_resurre
         session_id = started["session_id"]
         real_cwd = daemon.sdk_adapter.get_cwd(session_id)
 
-        # A transcript must exist for a resurrection to even be possible -
-        # _try_resume_sdk_session bails out before the status check if it
-        # can't find one at all.
+        # Without a transcript there would be nothing to resume, and the test would pass whatever the daemon did.
         project_dir = daemon.observe_adapter.projects_dir / "my-repo"
         project_dir.mkdir(parents=True, exist_ok=True)
         (project_dir / f"{session_id}.jsonl").write_text(
             json.dumps({"type": "user", "cwd": real_cwd, "message": {"role": "user", "content": "hi"}}) + "\n"
         )
 
-        # Deliberately not synchronized - both actions are in flight before
-        # either is awaited to completion.
+        # Sent back to back on purpose, so that both are in progress at once.
         await phone.send_action({"kind": "end_session", "session_id": session_id})
         await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "still there?"})
 
-        # Collect events for a bounded window rather than an exact count -
-        # the hand-written transcript above also sits in the directory
-        # observe_adapter independently scans, so it can (harmlessly)
-        # notice it as a *new observed session* and emit its own unrelated
-        # session_started (mode=observe_only) in this same window. That's a
-        # side effect of this test's own setup, not a resurrection - the
-        # actual signal under test is a *resumed SDK-owned* session_started
-        # for this session_id, which would mean send_message won the race.
+        # Everything that arrives for a while, not a fixed number of events: the observer may announce the transcript
+        # above as an observed session, which is harmless. Only a session_started of an SDK-owned session would mean the
+        # message brought it back.
         seen = []
         try:
             while True:
@@ -1883,8 +1696,8 @@ async def test_a_second_action_dispatched_right_after_end_session_cannot_resurre
 async def test_set_session_permission_mode_action_applies_live_and_persists_for_a_later_resume(
     running_daemon, phone_token
 ):
-    """The mode is applied live through the session's client, with no reconnect. It is also saved to the
-    registry, but only so a resume after a companion restart keeps it; the save is not what applies it."""
+    """Applied through the session's client, with no reconnect. The save to the registry is only for a resume after a
+    companion restart."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1902,7 +1715,7 @@ async def test_set_session_permission_mode_action_applies_live_and_persists_for_
         assert confirm["data"]["permission_mode"] == "plan"
 
         assert fake_clients[0].permission_mode == "plan"
-        assert fake_clients[0].disconnected is False  # applied live, no reconnect
+        assert fake_clients[0].disconnected is False  # no reconnect
 
         # The change is confirmed to the phone before it is saved, so wait for the save.
         await _wait_until(
@@ -1917,7 +1730,6 @@ async def test_set_session_permission_mode_action_applies_live_and_persists_for_
 async def test_set_session_model_action_applies_live_and_persists_for_a_later_resume(
     running_daemon, phone_token
 ):
-    """The model counterpart of the permission-mode test above: applied live, saved for a later resume."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1935,7 +1747,7 @@ async def test_set_session_model_action_applies_live_and_persists_for_a_later_re
         assert confirm["data"]["model"] == "claude-opus-5"
 
         assert fake_clients[0].model == "claude-opus-5"
-        assert fake_clients[0].disconnected is False  # applied live, no reconnect
+        assert fake_clients[0].disconnected is False  # no reconnect
 
         # The change is confirmed to the phone before it is saved, so wait for the save.
         await _wait_until(
@@ -1950,13 +1762,7 @@ async def test_set_session_model_action_applies_live_and_persists_for_a_later_re
 async def test_set_session_model_dispatched_against_a_codex_owned_session_reaches_codex_adapter(
     running_daemon_with_codex, phone_token
 ):
-    """Codex Model & Sandbox Config plan (001), U2 (KTD5): set_session_model
-    is widened to branch by adapter rather than gaining a Codex-specific
-    action name - a Codex-owned session's dispatch reaches
-    CodexAdapter.set_session_model directly (no await - it's local state,
-    no SDK round-trip - and no session_registry persistence, since a Codex
-    session never gets a registry row in the first place), not
-    SDKAdapter.set_session_model."""
+    """One action serves both agents, and the session's adapter decides which setter runs."""
     daemon, port, fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1972,8 +1778,7 @@ async def test_set_session_model_dispatched_against_a_codex_owned_session_reache
         assert confirm["data"]["model"] == "gpt-5.1-codex-mini"
 
         assert daemon.codex_adapter._sessions[session_id].model == "gpt-5.1-codex-mini"
-        # Never touched sdk_adapter, and nothing was persisted into
-        # session_registry - that registry only ever holds SDK-owned rows.
+        # Codex sessions have no registry row, so there is nothing to save.
         assert not fake_sdk_clients
         assert session_registry.get_session(session_id, daemon.session_registry_path) is None
     finally:
@@ -1984,10 +1789,6 @@ async def test_set_session_model_dispatched_against_a_codex_owned_session_reache
 async def test_set_session_sandbox_dispatched_against_a_codex_owned_session_reaches_codex_adapter(
     running_daemon_with_codex, phone_token
 ):
-    """Codex Model & Sandbox Config plan (001), U2 (R7/KTD5): new
-    set_session_sandbox action, guarded to CodexAdapter only - reaches
-    CodexAdapter.set_session_sandbox and applies live with no reconnect,
-    mirroring set_session_model's own live-apply shape directly above."""
     from openai_codex import Sandbox
 
     daemon, port, fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
@@ -2013,13 +1814,7 @@ async def test_set_session_sandbox_dispatched_against_a_codex_owned_session_reac
 
 @pytest.mark.asyncio
 async def test_set_session_sandbox_is_a_noop_for_a_claude_owned_session(running_daemon, phone_token):
-    """Codex Model & Sandbox Config plan (001), U2 (R6/KTD5): unlike
-    set_session_model (widened above to a shared branch covering both
-    adapters), set_session_sandbox is guarded to `adapter is
-    self.codex_adapter` only, since Claude has no sandbox concept -
-    dispatching it against an SDK-owned (Claude) session must be a clean
-    no-op, matching the existing observe-only-session no-op convention for
-    set_session_permission_mode/set_session_model."""
+    """Claude has no sandbox setting. The action must be ignored, with no event sent."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2041,16 +1836,9 @@ async def test_set_session_sandbox_is_a_noop_for_a_claude_owned_session(running_
 async def test_stop_task_action_calls_the_sdk_client_and_the_resulting_notification_reaches_the_phone(
     running_daemon, phone_token
 ):
-    """Bug fix (user report): a background subagent dispatched via the
-    "Task" tool keeps running after the dispatching turn's own
-    waiting_for_input fires - stop_task lets the phone actually cancel it,
-    unlike interrupt (which only cancels the current live turn). No
-    confirmation event fires directly from the action itself (unlike
-    set_session_permission_mode/set_session_model above) - per
-    ClaudeSDKClient.stop_task()'s own docstring, a task_notification
-    message follows asynchronously once the CLI subprocess actually stops
-    it, which SDKAdapter._handle_message turns into a task_update event
-    through the normal read loop, exercised here end to end."""
+    """A subagent started with the "Task" tool can outlive the turn that started it, and `interrupt` stops only the
+    current turn. The action itself sends the phone nothing: the CLI reports a task_notification once the subagent has
+    stopped, and that is what the phone sees."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2059,9 +1847,7 @@ async def test_stop_task_action_calls_the_sdk_client_and_the_resulting_notificat
         session_id = started["session_id"]
 
         await phone.send_action({"kind": "stop_task", "session_id": session_id, "task_id": "task-1"})
-        # No confirmation event fires from the action dispatch itself -
-        # give the (unordered) dispatch task a moment to actually run
-        # before asserting on the fake client's own recorded state.
+        # The action answers with no event, so wait for the client itself to have been called.
         for _ in range(50):
             if getattr(fake_clients[0], "stopped_task_ids", None):
                 break
@@ -2092,9 +1878,7 @@ async def test_stop_task_action_calls_the_sdk_client_and_the_resulting_notificat
 
 @pytest.mark.asyncio
 async def test_stop_task_action_is_a_noop_for_an_observed_session(running_daemon, phone_token):
-    """SDK-owned only, same guard as set_session_permission_mode/
-    set_session_model above - ObserveAdapter has no client of ours to send
-    this control request to."""
+    """An observed session has no client of ours to send the request to."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2108,9 +1892,7 @@ async def test_stop_task_action_is_a_noop_for_an_observed_session(running_daemon
         session_id = discovered["session_id"]
 
         await phone.send_action({"kind": "stop_task", "session_id": session_id, "task_id": "task-1"})
-        # No crash, no event, no AttributeError propagating - just a clean
-        # no-op, same convention as test_set_session_auto_approve_is_a_noop_
-        # for_an_sdk_owned_session above.
+        # Nothing is sent back, so there is no event to wait for.
         await asyncio.sleep(0.05)
     finally:
         await phone.close()
@@ -2120,24 +1902,9 @@ async def test_stop_task_action_is_a_noop_for_an_observed_session(running_daemon
 async def test_a_read_only_action_for_an_observed_session_with_a_real_transcript_does_not_trigger_an_sdk_resume(
     running_daemon, phone_token
 ):
-    """code-review finding (P1): every existing observe-session test above
-    creates its transcript via `.touch()` (empty file), which makes
-    history.find_transcript_cwd return None and short-circuits
-    _try_resume_sdk_session before it ever reaches sdk_adapter.connect -
-    none of them actually exercised the realistic case of a genuinely
-    observe-only session whose transcript has real content (an actual `cwd`
-    field, exactly like every real Claude Code transcript has). Before the
-    fix, _handle_action's dispatch preamble tried
-    `_adapter_for(session_id, include_observed=False)` first for every
-    action kind, which excludes observe_adapter - for a session_id with no
-    session_registry row (never started via this companion) and a real
-    transcript, that fell through to _try_resume_sdk_session, which found a
-    resolvable cwd and unconditionally called self.sdk_adapter.connect(...),
-    converting a passive observed session into an SDK-owned one as a side
-    effect of a read-only action. The fix restricts that fast path to
-    send_message/respond_to_permission only - git_status (a read-only
-    action) must resolve via the normal include_observed=True lookup and
-    reach observe_adapter directly, with zero SDK client ever created."""
+    """A resume would take over a transcript that a `claude` in someone's terminal is still writing. Only the actions
+    that need a live process (send_message, respond_to_permission) may try one. The transcript here has a real `cwd`,
+    because without one a resume would stop early and the test would prove nothing."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2154,10 +1921,7 @@ async def test_a_read_only_action_for_an_observed_session_with_a_real_transcript
 
         await phone.send_action({"kind": "open_session", "session_id": "session-live"})
         await phone.send_action({"kind": "git_status", "session_id": "session-live"})
-        # A live transcript can also produce extra session_started/no-op
-        # observe-poll events before the git_status result arrives (unlike
-        # the empty-transcript tests above) - drain until it shows up
-        # rather than assuming it's the very next event.
+        # Reading the transcript can produce other events before the git_status one.
         seen = []
         try:
             while not any(e["type"] == "git_status" for e in seen):
@@ -2165,10 +1929,7 @@ async def test_a_read_only_action_for_an_observed_session_with_a_real_transcript
         except asyncio.TimeoutError:
             pass
         assert any(e["type"] == "git_status" for e in seen)
-        # The whole point: no SDK resume attempt happened for this
-        # genuinely observe-only session just because a real transcript
-        # (rather than an empty .touch()'d one) let find_transcript_cwd
-        # resolve a cwd.
+        # No client was created, so nothing was resumed.
         assert fake_clients == {}
     finally:
         await phone.close()
@@ -2176,14 +1937,8 @@ async def test_a_read_only_action_for_an_observed_session_with_a_real_transcript
 
 @pytest.mark.asyncio
 async def test_set_session_auto_approve_is_a_noop_for_an_sdk_owned_session(running_daemon, phone_token):
-    """code-review finding: SDKAdapter no longer defines
-    set_session_auto_approve at all (replaced by set_session_permission_mode/
-    set_session_model above) - only ObserveAdapter still has it, for its own
-    separate, untouched mechanism (R11). Dispatching the legacy action
-    against an SDK-owned session must be a clean no-op (no confirmation
-    event, no crash) rather than an AttributeError caught by the generic
-    per-action exception logger - the connection must stay healthy for a
-    subsequent action afterward."""
+    """Only observed sessions have this setting; SDKAdapter has no such method. A phone that sends the action for an
+    SDK-owned session must not break anything."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2195,9 +1950,7 @@ async def test_set_session_auto_approve_is_a_noop_for_an_sdk_owned_session(runni
             {"kind": "set_session_auto_approve", "session_id": session_id, "auto_approve": True}
         )
 
-        # No confirmation event for the no-op dispatch - prove the
-        # connection is still healthy by sending a real action afterward
-        # and getting its own confirmation.
+        # The ignored action is not answered, so a second one shows that the connection still works.
         await phone.send_action(
             {"kind": "set_session_model", "session_id": session_id, "model": "claude-opus-5"}
         )
@@ -2213,13 +1966,7 @@ async def test_set_session_auto_approve_is_a_noop_for_an_sdk_owned_session(runni
 async def test_set_session_permission_mode_and_set_session_model_are_a_noop_for_an_observed_session(
     running_daemon, phone_token
 ):
-    """R8: ObserveAdapter has no `client` of ours to send a live control
-    request to at all (permission_mode/model are native-SDK concepts,
-    unlike the shared-name set_session_auto_approve action which both
-    adapters happen to implement) - the dispatch branches for both new
-    actions guard on `adapter is self.sdk_adapter`, so an observed
-    session's dispatch must be a clean no-op rather than an
-    AttributeError caught by the generic per-action exception logger."""
+    """An observed session has no client of ours to send either request to."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2240,9 +1987,7 @@ async def test_set_session_permission_mode_and_set_session_model_are_a_noop_for_
             {"kind": "set_session_model", "session_id": "session-live", "model": "claude-opus-5"}
         )
 
-        # No confirmation for either - and no registry row at all, since
-        # session_registry is an SDK-owned-session concept an observed
-        # session was never written into in the first place.
+        # No answer to either, and no registry row: the registry holds only sessions this companion runs.
         seen = []
         try:
             while True:
@@ -2259,29 +2004,12 @@ async def test_set_session_permission_mode_and_set_session_model_are_a_noop_for_
 async def test_a_set_session_permission_mode_dispatched_right_after_end_session_cannot_resurrect_it(
     running_daemon, phone_token
 ):
-    """Mirrors test_a_second_action_dispatched_right_after_end_session_cannot_resurrect_it
-    above for the new live-control-request actions (U3): a
-    concurrently-dispatched end_session must not let
-    set_session_permission_mode's own persistence side effect flip an
-    already-ended registry row back to 'active'.
+    """The live change can still succeed when it is handled just before the session ends, and its save sets the registry
+    row to 'active'. _persist_sdk_session_registry must leave a row marked ended alone, or the session could be resumed
+    later.
 
-    Which side actually wins this race is not deterministic (and not the
-    thing under test here) - SDKAdapter.set_session_permission_mode's own
-    CLIConnectionError catch (test_sdk_adapter.py's own dedicated race
-    test covers that directly) only guards the case where end_session's
-    disconnect() reaches the client first; it can't do anything about
-    set_session_permission_mode's own `session_id in _sessions` lookup
-    winning ahead of end_session's pop, in which case the live change
-    itself genuinely succeeds (a session that's about to end anyway
-    briefly changing mode first is harmless on its own). What must hold
-    regardless of which side wins is the one thing actually asserted
-    below: _persist_sdk_session_registry's own status=='ended' guard
-    (code-review finding, added alongside this test) stops that
-    successful change's persistence write - upsert_session sets
-    status='active' unconditionally by design, for the ordinary resume
-    path - from undoing end_session's own synchronous 'ended' write.
-    Both actions are sent back-to-back here, deliberately not
-    synchronized, to exercise whichever interleaving actually occurs."""
+    Which of the two actions gets there first varies from run to run, so only the final status is checked. A change that
+    reaches a closed client is tested in test_sdk_adapter.py."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2309,10 +2037,7 @@ async def test_a_set_session_permission_mode_dispatched_right_after_end_session_
 async def test_a_set_session_model_dispatched_right_after_end_session_cannot_resurrect_it(
     running_daemon, phone_token
 ):
-    """Model's counterpart to the permission-mode race test directly
-    above - see that test's docstring for the full race explanation,
-    including why only the final registry status (not which side won the
-    live-apply race) is asserted."""
+    """The model counterpart of the test above."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2338,10 +2063,8 @@ async def test_a_set_session_model_dispatched_right_after_end_session_cannot_res
 
 @pytest.mark.asyncio
 async def test_catch_me_up_succeeds_for_a_fresh_session_after_a_restart(running_daemon, phone_token):
-    """End-to-end regression test for the bug this plan exists to fix: a
-    freshly-started (never-before-resumed) session's digest must succeed
-    after a restart, using the registry (not the old JSON file) for its
-    settings and the transcript filed under this session's own id (U1)."""
+    """After a restart the digest needs the session's settings from the registry and its transcript, found by the
+    session's own id."""
     from companion import digest as digest_module
 
     daemon, port, _fake_clients = running_daemon
@@ -2352,8 +2075,7 @@ async def test_catch_me_up_succeeds_for_a_fresh_session_after_a_restart(running_
         session_id = started["session_id"]
         real_cwd = daemon.sdk_adapter.get_cwd(session_id)
 
-        # Simulate a restart, then write the transcript exactly where U1's
-        # fix makes the real CLI file it: under this session's own id.
+        # A restart, with the transcript where the real CLI writes it: under the session's own id.
         project_dir = daemon.observe_adapter.projects_dir / "my-repo"
         project_dir.mkdir(parents=True, exist_ok=True)
         (project_dir / f"{session_id}.jsonl").write_text(
@@ -2375,14 +2097,7 @@ async def test_catch_me_up_succeeds_for_a_fresh_session_after_a_restart(running_
         digest_module.generate_digest = _fake_generate_digest
         try:
             await phone.send_action({"kind": "get_session_digest", "session_id": session_id})
-            # The resume's own session_started (forwarding restarts via
-            # _watch_active_sessions's own poll, a background task
-            # independent of this dispatch) can land before or after the
-            # digest event, and can itself arrive as more than one event -
-            # same pre-existing timing race documented on
-            # test_resuming_a_stale_session_restores_its_previously_saved_settings.
-            # Not this plan's regression to fix; tolerate any number of
-            # leading non-digest events rather than assuming at most one.
+            # The resume's own session_started, and the observer's for the same file, can come before the digest.
             event = await phone.next_event()
             while event["type"] != "session_digest":
                 event = await phone.next_event()
@@ -2400,12 +2115,8 @@ async def test_catch_me_up_succeeds_for_a_fresh_session_after_a_restart(running_
 async def test_send_message_for_a_stale_session_id_resumes_it_from_its_own_transcript(
     running_daemon, phone_token
 ):
-    """Regression test: sdk_adapter's in-memory _sessions is wiped by every
-    companion restart, but the phone doesn't know that - it can still send
-    an action for a session_id from before the restart. Rather than
-    silently dropping it, the daemon should reconnect via the SDK's own
-    resume support (using the transcript's own recorded cwd) and then
-    deliver the action against the now-live session."""
+    """A companion restart empties sdk_adapter's memory, but the phone still has the id. The daemon must resume the
+    session from its transcript, in the transcript's own cwd, and then deliver the message."""
     daemon, port, fake_clients = running_daemon
     projects_dir = daemon.observe_adapter.projects_dir
     project_dir = projects_dir / "my-repo"
@@ -2420,10 +2131,7 @@ async def test_send_message_for_a_stale_session_id_resumes_it_from_its_own_trans
             {"kind": "send_message", "session_id": "old-session-1", "text": "still there?"}
         )
 
-        # connect()'s own session_started fires first (the reconnect), then
-        # the original action actually goes through. _next_sdk_session_started
-        # also filters out observe_adapter's own unrelated session_started
-        # for the same file (see that helper's own docstring).
+        # The resume announces the session before the message goes through.
         await _next_sdk_session_started(phone, "old-session-1")
 
         message_event = await phone.next_event()
@@ -2432,9 +2140,7 @@ async def test_send_message_for_a_stale_session_id_resumes_it_from_its_own_trans
         assert message_event["session_id"] == "old-session-1"
 
         assert fake_clients[0].options.resume == "old-session-1"
-        # os.path.realpath'd by connect() itself (macOS resolves /tmp ->
-        # /private/tmp) - same regression this whole resolution exists to
-        # avoid, see sdk_adapter.py's connect() comment.
+        # connect() resolves symlinks; on macOS /tmp is one.
         assert fake_clients[0].options.cwd == os.path.realpath("/tmp/some-repo")
     finally:
         await phone.close()
@@ -2444,12 +2150,8 @@ async def test_send_message_for_a_stale_session_id_resumes_it_from_its_own_trans
 async def test_send_message_for_a_session_id_with_no_matching_transcript_still_warns_and_drops(
     running_daemon, phone_token
 ):
-    """No transcript anywhere means this was never a real session on this
-    machine - resume must not be attempted, and the underlying action
-    (send_message here) is dropped the same way it always was (logged, no
-    crash). fix(review): the phone now gets an explicit session_unavailable
-    event instead of pure silence - discovered via real-device testing
-    that silence left a real user stuck with no signal at all."""
+    """No transcript and no registry row: nothing to resume. The phone has to be told, or the person is left waiting for
+    an answer that will not come."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2545,8 +2247,7 @@ async def test_a_session_that_had_messages_is_not_started_afresh_when_its_transc
 async def test_compact_action_routes_to_the_owning_sdk_session_without_a_user_message_event(
     running_daemon, phone_token
 ):
-    """Unlike send_message, compact must not surface as a fake chat
-    bubble - it goes straight into the session's outbound queue."""
+    """Unlike send_message, it must not show up in the chat as something the person wrote."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2565,9 +2266,8 @@ async def test_compact_action_routes_to_the_owning_sdk_session_without_a_user_me
 
 @pytest.mark.asyncio
 async def test_git_status_action_returns_a_real_status_snapshot(running_daemon, phone_token, tmp_path):
-    """U10 (R16): the git_status action's result rides the session's own
-    event stream (emit_custom), computed against the session's real cwd -
-    companion/git_status.py's own tests cover the git plumbing itself."""
+    """The answer is an event of the session itself, made in the session's own folder. The git part is tested in
+    test_git_status.py."""
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -2627,10 +2327,7 @@ async def test_git_diff_action_returns_a_real_diff(running_daemon, phone_token, 
 
 @pytest.mark.asyncio
 async def test_get_file_content_action_returns_a_changed_files_real_content(running_daemon, phone_token, tmp_path):
-    """Quick-Edit Changed Files plan, U1: the get_file_content action's
-    result rides the session's own event stream, same shape as
-    git_status/git_diff above - companion/git_status.py's own tests cover
-    the validation/read logic itself."""
+    """The answer is an event of the session itself. Which files may be read is tested in test_git_status.py."""
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -2662,8 +2359,7 @@ async def test_get_file_content_action_returns_a_changed_files_real_content(runn
 async def test_get_file_content_action_missing_path_emits_a_rejection_event_not_a_silent_drop(
     running_daemon, phone_token, tmp_path
 ):
-    """Covers KTD10: diverges from _handle_git_diff's own silent-log-and-
-    drop precedent for a missing path."""
+    """The phone has to hear why, or its editor would wait for ever."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2685,9 +2381,7 @@ async def test_get_file_content_action_missing_path_emits_a_rejection_event_not_
 async def test_write_session_file_action_overwrites_the_file_and_reports_success(
     running_daemon, phone_token, tmp_path
 ):
-    """Quick-Edit Changed Files plan, U2: covers AE1 at the full dispatch
-    level - companion/git_status.py's own tests cover the conflict/
-    rejection logic itself."""
+    """The way through the daemon only; conflicts and refusals are tested in test_git_status.py."""
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -2727,8 +2421,6 @@ async def test_write_session_file_action_overwrites_the_file_and_reports_success
 async def test_write_session_file_action_missing_input_emits_a_rejection_event_not_a_silent_drop(
     running_daemon, phone_token, tmp_path
 ):
-    """Covers KTD10, same convention as get_file_content's own missing-path
-    test above."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -2752,19 +2444,9 @@ async def test_write_session_file_action_missing_input_emits_a_rejection_event_n
 async def test_write_session_file_action_serializes_concurrent_writes_to_the_same_path(
     running_daemon, phone_token, tmp_path, monkeypatch
 ):
-    """code-review finding (P1): write_session_file's own read-compare-write
-    conflict check (git_status.py) is race-safe only *within* one call -
-    nothing serialized two concurrently-dispatched saves for the same
-    (session_id, path) before this fix, so both could pass their own check
-    against the same stale content and one would silently overwrite the
-    other. Directly asserts the daemon's per-(session_id, path) lock
-    enforces mutual exclusion: an artificial delay is injected into
-    git_status.write_session_file itself so two concurrent dispatches
-    would provably overlap in real wall-clock time without the lock, then
-    this checks no more than one call is ever inside it at once - and that
-    the second, now genuinely serialized after the first, correctly sees
-    the first's already-written content as a conflict rather than
-    clobbering it."""
+    """write_session_file refuses a save when the file is no longer what the phone last read. Two saves at once could
+    both pass that check on the same old content, and one would silently overwrite the other. So the daemon lets in one
+    save per file at a time, and the second must see the first one's text and be refused."""
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -2786,7 +2468,7 @@ async def test_write_session_file_action_serializes_concurrent_writes_to_the_sam
             active += 1
             max_active = max(max_active, active)
         try:
-            time.sleep(0.1)  # widen the window a real race would need
+            time.sleep(0.1)  # long enough for the two to overlap if nothing kept them apart
             return real_write(cwd, path, previous_content, new_content)
         finally:
             with counter_lock:
@@ -2825,9 +2507,7 @@ async def test_write_session_file_action_serializes_concurrent_writes_to_the_sam
     finally:
         await phone.close()
 
-    # The lock's whole point: never two calls inside write_session_file for
-    # the same path at once, even though both dispatches were in flight
-    # concurrently and each sleeps long enough to overlap without it.
+    # Never two inside write_session_file at once, although both were asked for together.
     assert max_active == 1
 
     results = [event1["data"]["ok"], event2["data"]["ok"]]
@@ -2835,8 +2515,7 @@ async def test_write_session_file_action_serializes_concurrent_writes_to_the_sam
     failed_event = event1 if event1["data"]["ok"] is False else event2
     assert failed_event["data"]["reason"] == "conflict"
 
-    # The file itself ended up with exactly one writer's content, never a
-    # mix of both and never silently reverted.
+    # One writer's content, never a mix.
     assert (repo / "README.md").read_text() in ("from_a\n", "from_b\n")
 
 
@@ -2847,7 +2526,7 @@ async def test_git_status_with_no_known_cwd_reports_not_a_repo_rather_than_crash
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        # start_session with no cwd at all - SDKAdapter.get_cwd returns None.
+        # A session with no folder: SDKAdapter.get_cwd returns None.
         await phone.send_action({"kind": "start_session", "cwd": None})
         started = await phone.next_event()
         session_id = started["session_id"]
@@ -2863,10 +2542,7 @@ async def test_git_status_with_no_known_cwd_reports_not_a_repo_rather_than_crash
 
 @pytest.mark.asyncio
 async def test_get_session_digest_action_with_no_known_cwd_reports_unavailable(running_daemon, phone_token):
-    """U2 (AFK Digest plan): mirrors git_status's own no-cwd early-return -
-    no cwd means no transcript to read, so this reports unavailable
-    immediately rather than calling history.read_session_history or
-    digest.generate_digest at all."""
+    """With no folder there is no transcript to read, so neither the history nor the model is asked."""
     from companion import digest as digest_module
     from companion import history as history_module
 
@@ -2909,12 +2585,8 @@ async def test_get_session_digest_action_with_no_known_cwd_reports_unavailable(r
 async def test_get_session_digest_action_threads_the_effective_cli_env_through(
     running_daemon, phone_token
 ):
-    """fix(review): discovered via real-device testing - digest generation's
-    one-shot CLI subprocess previously carried no env override at all, so a
-    personal-account companion's CLAUDE_CODE_OAUTH_TOKEN never reached it -
-    "Catch me up" failed with an auth error even though a real session's
-    own connect() (which does pass _effective_cli_env()) worked fine with
-    the same account."""
+    """The digest runs a `claude` of its own. On a personal account it needs the same token a session gets, or "Catch me
+    up" fails to log in while the sessions themselves work."""
     from companion import digest as digest_module
     from companion import history as history_module
 
@@ -2956,8 +2628,6 @@ async def test_get_session_digest_action_threads_the_effective_cli_env_through(
 async def test_get_session_digest_action_with_a_resolvable_cwd_returns_the_generated_text(
     running_daemon, phone_token
 ):
-    """Covers AE1: a resolvable cwd + a successful digest.generate_digest
-    call reports available=True with the generated text."""
     from companion import digest as digest_module
     from companion import history as history_module
 
@@ -3000,9 +2670,7 @@ async def test_get_session_digest_action_with_a_resolvable_cwd_returns_the_gener
 async def test_get_session_digest_action_reports_unavailable_when_generation_fails(
     running_daemon, phone_token
 ):
-    """Covers AE2: digest.generate_digest's own fail-closed None (no
-    ANTHROPIC_API_KEY, timeout, or any other failure) surfaces as
-    available=False, never an exception out of the action dispatch."""
+    """generate_digest answers None for any failure, and the phone must hear that no digest is available."""
     from companion import digest as digest_module
     from companion import history as history_module
 
@@ -3079,14 +2747,12 @@ async def test_sessions_activity_reports_each_session_without_calling_a_model(ru
         await phone.close()
 
 
-# --- Cross-Session Digest plan (010), U1: compose_digest action --------
+# --- compose_digest ---------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_compose_digest_action_responds_on_the_cross_session_digest_sentinel(running_daemon, phone_token):
-    """Covers the plan's own sentinel-session_id convention - not scoped
-    to a real session_id, so this rides a raw event the same way
-    get_account_settings does, not an adapter's emit_custom."""
+    """The digest is about no single session, so it goes out on an id of its own."""
     from companion import digest as digest_module
 
     daemon, port, _fake_clients = running_daemon
@@ -3143,9 +2809,7 @@ async def test_compose_digest_action_reports_unavailable_when_composition_fails(
 async def test_compose_digest_action_with_no_session_summaries_field_defaults_to_an_empty_list(
     running_daemon, phone_token
 ):
-    """A malformed/absent session_summaries must not crash the dispatch -
-    treated as an empty list of active sessions, same fail-soft posture
-    as every other action handler in this file."""
+    """An action that leaves the field out is answered as one with no sessions, not dropped."""
     from companion import digest as digest_module
 
     daemon, port, _fake_clients = running_daemon
@@ -3173,7 +2837,7 @@ async def test_compose_digest_action_with_no_session_summaries_field_defaults_to
 
 @pytest.mark.asyncio
 async def test_start_session_records_the_resolved_cwd_as_recent(running_daemon, phone_token, tmp_path):
-    # Same tmp_path the running_daemon fixture used to build daemon.recents_path.
+    # Where the running_daemon fixture keeps daemon.recents_path.
     recents_path = str(tmp_path / "recent_projects.json")
 
     daemon, port, _fake_clients = running_daemon
@@ -3184,10 +2848,7 @@ async def test_start_session_records_the_resolved_cwd_as_recent(running_daemon, 
 
         await _wait_until(lambda: os.path.exists(recents_path))
         with open(recents_path) as f:
-            # realpath-resolved (see sdk_adapter.py's connect()) - macOS's
-            # /tmp is itself a symlink to /private/tmp, which is exactly
-            # the class of mismatch this resolution exists to avoid (see
-            # history.py's list_project_sessions).
+            # connect() resolves symlinks, and on macOS /tmp is one. history.py compares folders by their resolved path.
             assert json.load(f) == [os.path.realpath("/tmp/some-repo")]
     finally:
         await phone.close()
@@ -3226,11 +2887,7 @@ async def test_a_session_that_runs_is_not_reported_as_failed_when_noting_it_fail
 
 @pytest.mark.asyncio
 async def test_list_active_sessions_action_returns_a_snapshot_of_both_adapters(running_daemon, phone_token):
-    """Regression test: SessionListScreen.tsx has no other way to learn
-    what's already running once its own component instance has been
-    unmounted and remounted (it only ever finds out about a session by
-    witnessing its session_started event live) - this snapshot is what
-    lets it repopulate on mount instead of showing nothing."""
+    """session_started is sent once. A session list that opens later has only this snapshot to learn what is running."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3252,11 +2909,7 @@ async def test_list_active_sessions_action_returns_a_snapshot_of_both_adapters(r
         assert by_id[sdk_session_id]["mode"] == "sdk_owned"
         assert by_id[sdk_session_id]["cwd"] == os.path.realpath("/tmp/some-repo")
         assert by_id[sdk_session_id]["active"] is True
-        # Cross-Session Digest plan (010): the one field that snapshot path
-        # was missing (unlike the live session_started event, which already
-        # carries it per Multi-Agent Adapter plan KTD4) - needed so the
-        # phone's own cross-session orchestration can label each collected
-        # session by agent, per R2.
+        # The phone labels each session by its agent.
         assert by_id[sdk_session_id]["agent"] == "claude_code"
         assert by_id["observed-session-1"]["mode"] == "observe_only"
         assert by_id["observed-session-1"]["active"] is True
@@ -3267,12 +2920,7 @@ async def test_list_active_sessions_action_returns_a_snapshot_of_both_adapters(r
 
 @pytest.mark.asyncio
 async def test_list_active_sessions_includes_a_live_codex_session(running_daemon_with_codex, phone_token):
-    """Code-review finding: this snapshot previously only knew about
-    sdk_adapter/observe_adapter (from before codex_adapter was wired into
-    the live registry) - a live Codex session was entirely absent from
-    it, disappearing from the phone's list on any remount that lost
-    live-witnessed state (nav away/back, app background/kill + reopen),
-    even though the daemon was still actively forwarding its events."""
+    """Without it a running Codex session would vanish from the phone's list each time the list is opened again."""
     daemon, port, _fake_sdk_clients, _fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3295,10 +2943,7 @@ async def test_list_active_sessions_includes_a_live_codex_session(running_daemon
 async def test_list_active_sessions_labels_an_observed_codex_session_correctly(
     relay, companion_token, phone_token, tmp_path
 ):
-    """Code-review finding: the observe_adapter half of this snapshot used
-    to hardcode "agent": "claude_code" unconditionally, which was correct
-    only back when Claude Code was the only agent ObserveAdapter could
-    ever discover. An observed session can genuinely be Codex now."""
+    """ObserveAdapter finds both agents' sessions, so the label has to come from the session."""
     _app, port, _db_path = relay
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
@@ -3344,14 +2989,8 @@ async def test_list_active_sessions_labels_an_observed_codex_session_correctly(
 async def test_starting_a_codex_session_never_creates_a_session_registry_row(
     running_daemon_with_codex, phone_token
 ):
-    """Code-review finding: a session_registry row only exists to support
-    _try_resume_sdk_session after a restart, which resolves cwd via
-    observe_adapter.projects_dir (~/.claude/projects) - a Codex
-    session_id can never match there, so a Codex row could never actually
-    be resumed. Writing one anyway would leave it permanently 'active'
-    forever, since the end-marking gates are (correctly) sdk_adapter-only
-    - simplest fix is to never create the row for codex_adapter sessions
-    in the first place."""
+    """A row is there so that a Claude session can be resumed from its transcript after a restart. A Codex session
+    cannot be, and nothing would ever mark its row ended, so it would stay in the phone's list for good."""
     daemon, port, _fake_sdk_clients, _fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3368,10 +3007,8 @@ async def test_starting_a_codex_session_never_creates_a_session_registry_row(
 async def test_list_active_sessions_includes_a_registry_known_session_not_yet_reconnected(
     running_daemon, phone_token
 ):
-    """R4/KTD3: a session known from before a restart must still show up
-    in the list (visible), even though "stay lazy" means it hasn't been
-    reconnected to a live CLI process yet (not active) - proactive
-    visibility without proactive reconnection."""
+    """After a restart a session is not started again until someone needs it, but the phone still has to list it, as not
+    active."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3379,7 +3016,7 @@ async def test_list_active_sessions_includes_a_registry_known_session_not_yet_re
         started = await phone.next_event()
         session_id = started["session_id"]
 
-        # Simulate a restart: in-memory state gone, registry row survives.
+        # A restart: the memory is gone, the registry row is not.
         await _simulate_ungraceful_restart(daemon, session_id)
 
         await phone.send_action({"kind": "list_active_sessions"})
@@ -3438,10 +3075,8 @@ async def test_list_active_sessions_excludes_an_ended_registry_row(running_daemo
 async def test_list_active_sessions_omits_a_session_ended_via_end_session(
     running_daemon, phone_token
 ):
-    """U5: end_session -> SDKAdapter.disconnect() removes the session from
-    _sessions entirely (unlike interrupt(), which now leaves it in place
-    and still active - see the sibling test below) - it must not reappear
-    in a later snapshot at all, active or not."""
+    """An ended session is gone from the list, not shown as inactive, unlike one whose turn was only cancelled (the test
+    below)."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3466,8 +3101,8 @@ async def test_list_active_sessions_omits_a_session_ended_via_end_session(
 async def test_list_active_sessions_reports_a_cancelled_turn_as_still_active(
     running_daemon, phone_token
 ):
-    """U5: Cancel (interrupt) is turn-only - the session stays open and
-    usable, so it must still read as active afterward."""
+    """Cancel stops the turn only. The session stays open for the next message, so the phone must still show it as
+    active."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3476,9 +3111,7 @@ async def test_list_active_sessions_reports_a_cancelled_turn_as_still_active(
         session_id = started["session_id"]
 
         await phone.send_action({"kind": "interrupt", "session_id": session_id})
-        # _handle_action runs as its own unordered asyncio.create_task (see
-        # its own comment) - wait for the fake client to actually observe
-        # the interrupt before trusting the snapshot below reflects it.
+        # Each action runs as its own task, so wait for the client to have been interrupted before asking for the list.
         await _wait_until(lambda: fake_clients[0].interrupted is True)
 
         await phone.send_action({"kind": "list_active_sessions"})
@@ -3568,8 +3201,7 @@ async def test_get_observe_settings_action_reports_known_and_currently_selected_
 async def test_set_observe_entrypoints_action_updates_the_adapter_and_persists_to_config(
     running_daemon, phone_token
 ):
-    """R: 'give an ability to choose what clients to use' - the choice
-    must survive a daemon restart, not just apply in memory."""
+    """The choice has to survive a restart of the daemon."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3590,12 +3222,8 @@ async def test_set_observe_entrypoints_action_updates_the_adapter_and_persists_t
 async def test_set_observe_entrypoints_action_rejects_a_bare_string_instead_of_a_list(
     running_daemon, phone_token
 ):
-    """code-review finding (P2): a bare string instead of a list must be
-    rejected outright, not passed to frozenset() - frozenset() happily
-    iterates a str's individual characters instead of raising, which would
-    silently corrupt the configured entrypoint set (e.g. "claude-desktop"
-    becoming the single-character set {'c','l','a',...}) rather than
-    failing loudly."""
+    """frozenset() takes a string too and splits it into letters, which would replace the chosen clients with single
+    characters and raise nothing."""
     daemon, port, _fake_clients = running_daemon
     original = daemon.observe_adapter.get_required_entrypoints()
     phone = await _FakePhone.connect(port, phone_token)
@@ -3604,7 +3232,7 @@ async def test_set_observe_entrypoints_action_rejects_a_bare_string_instead_of_a
 
         event = await phone.next_event()
         assert event["type"] == "observe_settings"
-        # Unchanged - the malformed payload never reached frozenset().
+        # Unchanged.
         assert daemon.observe_adapter.get_required_entrypoints() == original
         assert set(event["data"]["selected_entrypoints"]) == original
     finally:
@@ -3629,9 +3257,7 @@ async def test_get_auto_approve_settings_action_reports_the_current_global_polic
 async def test_set_auto_approve_settings_action_applies_globally_and_persists_to_config(
     running_daemon, phone_token
 ):
-    """This is a global switch, not per-session - it must apply to
-    ObserveAdapter (terminal-started sessions) immediately, and survive a
-    daemon restart, not just apply in memory for this connection."""
+    """The switch is for the whole computer: sessions found later start with it, also after a restart of the daemon."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3648,7 +3274,7 @@ async def test_set_auto_approve_settings_action_applies_globally_and_persists_to
         await phone.close()
 
 
-# --- U4: per-Mac CLI binary/profile setting -------------------------------
+# --- The Claude CLI's path and environment, set per computer ----------------
 
 
 @pytest.mark.asyncio
@@ -3668,12 +3294,8 @@ async def test_get_cli_settings_action_reports_the_current_defaults(running_daem
 
 @pytest.mark.asyncio
 async def test_set_cli_settings_action_persists_to_config_and_reflects_back(running_daemon, phone_token):
-    # sys.executable (the running Python interpreter) is a real, absolute,
-    # executable path on any machine these tests run on - _is_valid_remote_cli_path
-    # (companion/daemon.py) now requires that of a phone-supplied cli_path,
-    # so a fixed made-up path like "/usr/local/bin/claude-custom" would be
-    # rejected here rather than exercising the persist-and-reflect-back path
-    # this test is actually about (see the rejection tests below for that).
+    # A path from the phone must name a real executable on this computer. The running Python is one on every machine
+    # that runs these tests.
     daemon, port, _fake_clients = running_daemon
     real_cli_path = sys.executable
     phone = await _FakePhone.connect(port, phone_token)
@@ -3694,8 +3316,7 @@ async def test_set_cli_settings_action_persists_to_config_and_reflects_back(runn
         persisted = load_config(daemon.config_path)
         assert persisted.cli_path == real_cli_path
 
-        # A subsequent get_cli_settings reflects the persisted values too,
-        # not just the immediate confirmation reply above.
+        # And it is what a later question is answered with.
         await phone.send_action({"kind": "get_cli_settings"})
         confirm = await phone.next_event()
         assert confirm["data"]["cli_path"] == real_cli_path
@@ -3705,8 +3326,7 @@ async def test_set_cli_settings_action_persists_to_config_and_reflects_back(runn
 
 @pytest.mark.asyncio
 async def test_set_cli_settings_with_a_blank_path_puts_the_default_back(running_daemon, phone_token):
-    # The phone's own hint says "leave blank to use the default"; without this a path, once set,
-    # could never be cleared from the phone.
+    # The phone says "leave blank to use the default", so a blank path has to clear the one set before.
     daemon, port, _fake_clients = running_daemon
     daemon.config.cli_path = sys.executable
     phone = await _FakePhone.connect(port, phone_token)
@@ -3724,11 +3344,8 @@ async def test_set_cli_settings_with_a_blank_path_puts_the_default_back(running_
 
 @pytest.mark.asyncio
 async def test_set_cli_settings_rejects_a_path_that_does_not_exist_on_this_mac(running_daemon, phone_token):
-    """A phone action is a code-execution-adjacent primitive once accepted
-    (cli_path feeds straight into the subprocess spawned for every later
-    session) - a path with nothing on disk at it is rejected outright
-    rather than persisted and left to fail confusingly at the next
-    start_session."""
+    """Every later session runs this path as a program. One that is not there would only fail at the next start, where
+    nothing points back to the setting."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3793,19 +3410,14 @@ async def test_set_cli_settings_refuses_every_environment_name(running_daemon, p
 
 @pytest.mark.asyncio
 async def test_set_cli_settings_rejects_a_non_dict_cli_env_instead_of_crashing(running_daemon, phone_token):
-    """code-review finding (P2): cli_env had no shape check before
-    `dict(cli_env)`, which raises ValueError uncaught for a list (or other
-    non-dict-shaped) payload - dropping the whole action with no
-    confirm-back event at all, unlike every other rejection path in this
-    method. A malformed cli_env must be rejected the same
-    reject-but-still-confirm-back way an invalid cli_path already is."""
+    """The phone needs an answer for a refused value too, also when it has the wrong shape."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
         await phone.send_action({"kind": "set_cli_settings", "cli_env": ["not", "a", "dict"]})
 
         confirm = await phone.next_event()
-        assert confirm["type"] == "cli_settings"  # confirm-back still fires
+        assert confirm["type"] == "cli_settings"  # the phone still gets an answer
         assert confirm["data"]["cli_env"] == {}
         assert daemon.config.cli_env == {}
     finally:
@@ -3828,7 +3440,7 @@ async def test_an_action_that_fails_is_logged_without_its_values(running_daemon,
             await phone.send_action(
                 {"kind": "set_cli_settings", "cli_env": {"SOME_SECRET": "s3cr3t-value"}}
             )
-            await asyncio.sleep(0.2)  # let the dispatch task's exception logger run
+            await asyncio.sleep(0.2)  # let the failure be logged
     finally:
         await phone.close()
 
@@ -3856,7 +3468,7 @@ async def test_a_message_or_file_for_a_session_this_computer_lacks_is_not_writte
     assert "'send_message'" in caplog.text and "previous_content" in caplog.text
 
 
-# --- U2: account-settings actions and custom-token setup ---
+# --- Account settings and personal tokens -----------------------------------
 
 
 @pytest.mark.asyncio
@@ -3977,10 +3589,8 @@ async def test_clear_personal_account_token_removes_it_and_reports_unconfigured(
 
 @pytest.mark.asyncio
 async def test_clear_personal_account_token_resets_active_account_when_it_was_personal(running_daemon, phone_token):
-    """Design fix (user report): a cleared token can't be left as the
-    active identity - the next session would silently fall back to
-    whatever the CLI's own ambient auth resolves to, with nothing on this
-    screen ever telling the user their chosen identity stopped applying."""
+    """Left on "personal" with no token, the next session would run on whatever account the CLI itself is logged in to,
+    and nothing would tell the person."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -4014,13 +3624,12 @@ async def test_clear_personal_account_token_leaves_vscode_active_account_untouch
         await phone.close()
 
 
-# --- Codex Agent Integration plan (002), U2: Codex account settings -------
+# --- Codex account settings -------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_get_account_settings_action_reports_codex_defaults_too(running_daemon, phone_token):
-    """R8: the same account_settings event now also carries Codex's own,
-    independent fields, alongside Claude's own (still present, unchanged)."""
+    """One event answers for both agents."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -4115,9 +3724,7 @@ async def test_clear_personal_codex_account_token_resets_active_account_when_it_
 
 @pytest.mark.asyncio
 async def test_clear_personal_codex_account_token_never_touches_claudes_own_fields(running_daemon, phone_token):
-    """R10: clearing Codex's key must never affect Claude's own
-    personal_oauth_token/active_account, even when Claude's own personal
-    identity is active at the time."""
+    """The two accounts are separate, even when Claude's personal one is the active one."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -4173,9 +3780,6 @@ async def test_set_active_codex_account_rejects_an_unknown_value(running_daemon,
 async def test_set_active_codex_account_rejects_personal_before_any_token_is_configured(
     running_daemon, phone_token
 ):
-    """Test scenario 1: mirrors
-    test_set_active_account_rejects_personal_before_any_token_is_configured
-    exactly, one level over."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -4192,9 +3796,6 @@ async def test_set_active_codex_account_rejects_personal_before_any_token_is_con
 async def test_setting_codexs_personal_token_and_active_account_leaves_claudes_own_account_untouched(
     running_daemon, phone_token
 ):
-    """Test scenario 2 (AE4/R10), half A: configuring and switching Codex's
-    account must never write to Claude's own active_account/
-    personal_oauth_token fields."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -4216,9 +3817,6 @@ async def test_setting_codexs_personal_token_and_active_account_leaves_claudes_o
 async def test_setting_claudes_personal_token_and_active_account_leaves_codexs_own_account_untouched(
     running_daemon, phone_token
 ):
-    """Test scenario 2 (AE4/R10), half B: the reverse direction - Claude's
-    own existing account-switch actions must never write to Codex's
-    codex_active_account/codex_personal_api_key fields."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -4238,9 +3836,6 @@ async def test_setting_claudes_personal_token_and_active_account_leaves_codexs_o
 async def test_start_session_codex_branch_passes_the_configured_personal_api_key(
     running_daemon_with_codex, phone_token
 ):
-    """PKTD3: when codex_active_account is "personal", start_session's
-    codex_adapter.connect call must pass the configured
-    codex_personal_api_key through."""
     daemon, port, _fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
     daemon.config.codex_active_account = "personal"
     daemon.config.codex_personal_api_key = "sk-codex-personal-test"
@@ -4259,8 +3854,7 @@ async def test_start_session_codex_branch_passes_the_configured_personal_api_key
 async def test_start_session_codex_branch_passes_no_api_key_under_vscode_mode(
     running_daemon_with_codex, phone_token
 ):
-    """PKTD3: the default "vscode" mode must reach codex_adapter.connect
-    with no api_key at all - today's implicit-default behavior, unchanged."""
+    """With "vscode" chosen, Codex uses the login already on this computer, so no key may be passed."""
     daemon, port, _fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
 
     phone = await _FakePhone.connect(port, phone_token)
@@ -4273,13 +3867,11 @@ async def test_start_session_codex_branch_passes_no_api_key_under_vscode_mode(
         await phone.close()
 
 
-# --- U3: active-account-aware cli_env for new session spawns ---
+# --- cli_env for the active account -----------------------------------------
 
 
 def _bare_daemon(tmp_path, **config_kwargs) -> CompanionDaemon:
-    """A CompanionDaemon that's never connected/run - _effective_cli_env
-    only touches self.config and os.environ, so this avoids the full
-    relay/websocket harness for tests that only exercise it directly."""
+    """A daemon that is never run: _effective_cli_env reads only self.config and os.environ, so no relay is needed."""
     config = CompanionConfig(
         relay_url="ws://127.0.0.1:1/ws/companion",
         device_token="t",
@@ -4329,10 +3921,8 @@ def test_effective_cli_env_strips_a_configured_precedence_key_only_for_personal(
 
 
 def test_effective_cli_env_neutralizes_a_precedence_key_ambient_in_the_daemons_own_environment(tmp_path, monkeypatch):
-    """KTD3's real bite: claude_agent_sdk merges cli_env ON TOP of this
-    process's own inherited os.environ, so a precedence key set in the
-    daemon's own environment (not phone-set cli_env) would otherwise still
-    reach the spawned CLI unless explicitly neutralized here."""
+    """The SDK puts cli_env on top of the environment the daemon itself runs in. A key set there would reach the CLI and
+    win over the personal token, unless cli_env blanks it."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-inherited-from-daemon-process")
     daemon = _bare_daemon(tmp_path, active_account="personal", personal_oauth_token="sk-ant-oat-test")
 
@@ -4346,10 +3936,7 @@ def test_effective_cli_env_neutralizes_a_precedence_key_ambient_in_the_daemons_o
 async def test_switching_active_account_does_not_retroactively_affect_an_already_running_session(
     running_daemon, phone_token
 ):
-    """R3: _effective_cli_env() is only consulted at the two connect() call
-    sites (session start / resume) - it has no mechanism to reach back into
-    an already-spawned SDK client, so a later account switch must only be
-    visible to the *next* start_session call, not the one already running."""
+    """The account is chosen when a session starts. A switch is for the next one."""
     daemon, port, fake_clients = running_daemon
     daemon.config.active_account = "personal"
     daemon.config.personal_oauth_token = "sk-ant-oat-first"
@@ -4372,9 +3959,7 @@ async def test_switching_active_account_does_not_retroactively_affect_an_already
 async def test_start_session_action_threads_the_configured_cli_settings_into_the_sdk_adapter(
     running_daemon, phone_token
 ):
-    """Unlike model/permission_mode, cli_path/cli_env have no phone-side
-    per-request equivalent (KTD5) - start_session must read them straight
-    from self.config, not from the action payload."""
+    """These are settings of the computer, so they come from its config and not from the action."""
     daemon, port, fake_clients = running_daemon
     daemon.config.cli_path = "/usr/local/bin/claude-custom"
     daemon.config.cli_env = {"ANTHROPIC_API_KEY": "sk-test"}
@@ -4392,10 +3977,8 @@ async def test_start_session_action_threads_the_configured_cli_settings_into_the
 
 @pytest.mark.asyncio
 async def test_resumed_sdk_session_also_threads_the_configured_cli_settings(running_daemon, phone_token):
-    """_try_resume_sdk_session is the other of the two connect() call
-    sites (KTD5) - it must also read cli_path/cli_env from self.config
-    directly, since there's no saved SessionSettings equivalent for a
-    Mac-level setting."""
+    """A resume starts a CLI too. The registry has no copy of these settings, so they come from the computer's
+    config."""
     daemon, port, fake_clients = running_daemon
     daemon.config.cli_path = "/usr/local/bin/claude-custom"
     daemon.config.cli_env = {"ANTHROPIC_API_KEY": "sk-test"}
@@ -4577,9 +4160,7 @@ async def test_action_for_unknown_session_is_ignored_without_crashing(running_da
     phone = await _FakePhone.connect(port, phone_token)
     try:
         await phone.send_action({"kind": "send_message", "session_id": "no-such-session", "text": "hi"})
-        # No crash - just confirm the daemon connection survives (still
-        # answers a subsequent heartbeat-triggered ack cycle) rather than
-        # asserting a negative on timing.
+        # The daemon is still connected.
         await asyncio.sleep(0.1)
         assert daemon.state == "connected"
     finally:
@@ -4588,14 +4169,9 @@ async def test_action_for_unknown_session_is_ignored_without_crashing(running_da
 
 @pytest.mark.asyncio
 async def test_action_for_unresumable_session_emits_session_unavailable(running_daemon, phone_token):
-    """fix(review): discovered via real-device testing - a session_id the
-    phone still references that neither adapter knows about AND
-    _try_resume_sdk_session can't resume (no matching on-disk transcript,
-    e.g. the companion restarted before the session ever wrote one)
-    previously left the phone with zero signal - "End Session"/"Catch me
-    up" both just silently did nothing forever. The daemon must now emit
-    an explicit session_unavailable event on this session's own stream so
-    the phone can tell the user plainly rather than leave them stuck."""
+    """Without an answer, "End session" and "Catch me up" would do nothing when tapped, and the person would not learn
+    why. This happens for a session the phone still lists after a restart, when there is no transcript to resume it
+    from."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -4629,9 +4205,8 @@ async def test_observe_session_is_auto_discovered_and_forwarded(running_daemon, 
 async def test_open_session_action_lets_a_discovered_observe_session_start_forwarding_content(
     running_daemon, phone_token
 ):
-    """R: 'do not connect automatically to opened session, just show that
-    it exists' - discovery alone only gets the phone session_started;
-    content requires the phone to explicitly open_session first."""
+    """Until the person opens a session on the phone, all that is sent about it is that it exists and what it waits
+    for."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -4684,16 +4259,8 @@ async def _send_hook_async(socket_path: str, event: str, payload: dict) -> dict:
 async def test_set_auto_approve_settings_does_not_retroactively_affect_an_already_discovered_session(
     running_daemon, phone_token
 ):
-    """End-to-end: an observed session's auto_approve is
-    snapshotted once, at discovery time (ObserveAdapter._get_or_create) -
-    not read live from the global setting on every hook call anymore.
-    Turning the global switch on from the phone, via
-    set_auto_approve_settings, changes what *new* sessions get; a session
-    already discovered before that keeps prompting until either it's
-    individually overridden (see the next test) or it's re-discovered
-    fresh. This matches how a phone-started session's own auto_approve
-    has always worked (frozen at start_session time) - the two session
-    types are now consistent instead of one being "live" and one not."""
+    """Whether an observed session approves by itself is fixed when it is found, as it is at the start of a session from
+    the phone. The switch for the whole computer is for sessions found later."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -4721,7 +4288,7 @@ async def test_set_auto_approve_settings_does_not_retroactively_affect_an_alread
 
         permission_event = await phone.next_event(timeout=2.0)
         assert permission_event["type"] == "permission_request"
-        assert "auto_approved" not in permission_event["data"]  # still a real prompt, not auto-approved
+        assert "auto_approved" not in permission_event["data"]  # the person is still asked
 
         await phone.send_action(
             {"kind": "respond_to_permission", "session_id": "session-live", "request_id": "tool-1", "decision": "allow"}
@@ -4734,11 +4301,7 @@ async def test_set_auto_approve_settings_does_not_retroactively_affect_an_alread
 
 @pytest.mark.asyncio
 async def test_set_session_auto_approve_overrides_just_that_one_observed_session(running_daemon, phone_token):
-    """The per-session override (companion/adapters/observe_adapter.py's
-    set_session_auto_approve) is how you actually change an
-    already-discovered session's behavior mid-conversation - unlike the
-    global setting (previous test), this takes effect immediately for
-    the specific session it targets."""
+    """The setting of one session applies at once, unlike the switch for the whole computer (the test above)."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -4750,10 +4313,8 @@ async def test_set_session_auto_approve_overrides_just_that_one_observed_session
         started = await phone.next_event(timeout=3.0)
         assert started["type"] == "session_started"
 
-        # Matches the real mobile flow (SessionDashboardScreen sends this on
-        # mount, before the auto-approve toggle is ever reachable) - a
-        # session must be opened before non-lifecycle events like
-        # session_auto_approve forward to the phone (_ObserveSession.emit).
+        # As the phone does before its auto-approve switch can be reached. Until then the answer below would not be
+        # sent.
         await phone.send_action({"kind": "open_session", "session_id": "session-live"})
 
         await phone.send_action(
@@ -4782,14 +4343,8 @@ async def test_set_session_auto_approve_overrides_just_that_one_observed_session
 async def test_an_exception_in_one_of_the_new_sentinel_actions_does_not_kill_the_connection(
     running_daemon, phone_token, monkeypatch
 ):
-    """Regression test: list_project_sessions/read_session_history/
-    open_session/get_observe_settings/set_observe_entrypoints previously
-    ran outside any try/except, unlike the session-scoped actions below
-    them - an exception there would propagate out of the fire-and-forget
-    _handle_action task uncaught (only asyncio's own "exception was never
-    retrieved" warning, never our logging) rather than being caught and
-    logged, and would have no test coverage proving the connection itself
-    survives it."""
+    """These actions belong to no session. A fault in one of them has to be caught and logged, not end its task or the
+    connection."""
     from companion import history
 
     def _boom(cwd, projects_dir=None):
@@ -4801,9 +4356,8 @@ async def test_an_exception_in_one_of_the_new_sentinel_actions_does_not_kill_the
     phone = await _FakePhone.connect(port, phone_token)
     try:
         await phone.send_action({"kind": "list_project_sessions", "cwd": "/Users/x/app"})
-        await asyncio.sleep(0.05)  # let the failing action run and get caught
+        await asyncio.sleep(0.05)  # let the action fail
 
-        # The connection itself must still be usable afterward.
         await phone.send_action({"kind": "get_observe_settings"})
         event = await phone.next_event(timeout=3.0)
         assert event["type"] == "observe_settings"
@@ -4811,7 +4365,7 @@ async def test_an_exception_in_one_of_the_new_sentinel_actions_does_not_kill_the
         await phone.close()
 
 
-# --- U6: secret redaction from forwarded event content ---
+# --- Secrets are taken out of what goes to the phone ------------------------
 
 from companion.daemon import _redact_secrets  # noqa: E402
 
@@ -4906,14 +4460,11 @@ async def test_read_session_history_redacts_secrets_from_the_replayed_transcript
         await phone.close()
 
 
-# --- Multi-Agent Adapter plan (009), U2: registry-based dispatch -------
+# --- Which adapter has a session --------------------------------------------
 
 
 def test_adapters_registry_holds_all_three_named_adapters_in_the_original_order(tmp_path):
-    """Multi-Agent Adapter plan (009), U1 (R1): codex_adapter joins the
-    registry as the third member, appended after sdk_adapter/observe_adapter
-    - existing short-circuit order (SDK-owned sessions resolve before
-    observed ones) is preserved, Codex-owned ones resolve last."""
+    """The order matters: a session this companion runs has to be found before the same one read from its transcript."""
     daemon = _bare_daemon(tmp_path)
 
     assert daemon.adapters == [daemon.sdk_adapter, daemon.observe_adapter, daemon.codex_adapter]
@@ -4942,7 +4493,7 @@ def test_adapter_for_returns_none_for_an_unknown_session_id(tmp_path):
     assert daemon._adapter_for("no-such-session") is None
 
 
-# --- Agent Limit Handoff plan, U2: offer detection, escalation, dismissal --
+# --- Offers to go on with the other agent near a usage limit ----------------
 
 
 def _push_rate_limit(
@@ -4952,13 +4503,8 @@ def _push_rate_limit(
     status: str,
     rate_limit_type: str = "five_hour",
     utilization=None,
-    # A comfortably-future epoch (2100-01-01T00:00:00Z) - _agent_limit_window_has_reset
-    # treats any resets_at <= now as an already-passed window (KTD5), so
-    # this must stay ahead of the real wall clock for every test below
-    # that means "this window hasn't reset yet", unlike
-    # test_sdk_adapter.py's own 1700000000 fixture value (2023), which
-    # exists only to prove the field round-trips, never to model "not yet
-    # reset" against a real clock.
+    # 2100-01-01. A reset time that has passed means the window has started over, so this one must stay ahead of the
+    # real clock.
     resets_at=4102444800,
     uuid="rl-1",
 ) -> None:
@@ -5004,12 +4550,8 @@ async def test_a_real_approaching_reading_raises_an_agent_limit_offer(running_da
 
 @pytest.mark.asyncio
 async def test_a_rate_limit_estimate_event_never_raises_an_offer(running_daemon, phone_token):
-    """Key Decision (R2): only a real "rate_limit" reading can trigger an
-    offer - a calibrated "rate_limit_estimate" alone never does. Proven the
-    same way test_sdk_adapter.py's own
-    test_task_started_message_does_not_end_the_session proves an absence:
-    send a distinguishable follow-up action and confirm it's the very next
-    event, rather than racing a timeout against a negative assertion."""
+    """An estimate is this companion's own guess, and only a real reading may raise an offer. The message sent
+    afterwards must be the next event, which shows that no offer came first."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -5032,10 +4574,7 @@ async def test_a_rate_limit_estimate_event_never_raises_an_offer(running_daemon,
 
 @pytest.mark.asyncio
 async def test_a_rejected_reading_with_no_prior_warning_raises_an_offer_directly(running_daemon, phone_token):
-    """State-diagram's own last transition: None --(rejected, no prior
-    warning)--> Exceeded, skipping Approaching entirely - a session can go
-    straight from no offer to a hard-limit offer if the first reading it
-    ever sees for this key is already "rejected"."""
+    """The first reading of a window can already be "rejected", with no warning before it."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -5057,14 +4596,8 @@ async def test_a_rejected_reading_with_no_prior_warning_raises_an_offer_directly
 async def test_a_codex_usage_limit_exceeded_error_notification_raises_an_offer_end_to_end(
     running_daemon_with_codex, phone_token
 ):
-    """Code-review fix (P2): a Codex hard usage/budget rejection reaching
-    the daemon via ErrorNotification.codex_error_info (not the
-    AccountRateLimitsUpdatedNotification path U1's other tests exercise)
-    used to emit rate_limit_type=None, which _handle_rate_limit_reading
-    silently drops - so this exact scenario, the hard-rejection case the
-    whole Agent Limit Handoff feature exists for on the Codex side, never
-    raised an offer at all. Exercises the real end-to-end path (turn error
-    -> rate_limit -> agent_limit_offer), not codex_adapter.py in isolation."""
+    """Codex can report a used-up limit as an error of the turn instead of a usage reading. That refusal names no
+    window, and must still lead to an offer."""
     from openai_codex.generated.v2_all import CodexErrorInfo, CodexErrorInfoValue, TurnError
     from openai_codex.models import ErrorNotification
 
@@ -5095,13 +4628,8 @@ async def test_a_codex_usage_limit_exceeded_error_notification_raises_an_offer_e
         assert rate_limit_event["type"] == "rate_limit"
         assert rate_limit_event["data"]["rate_limit_type"] == "usage_limit"
 
-        # "error" arrives next (codex_adapter.py's own ErrorNotification
-        # handling emits it right after "rate_limit", per KTD1) - the
-        # daemon's reaction to "rate_limit" (raising agent_limit_offer)
-        # queues behind it. subscribe()'s own post-"error" drain (a
-        # follow-on fix - "error" used to end the subscription immediately,
-        # permanently orphaning whatever the daemon had just queued in
-        # reaction to the preceding "rate_limit") is what still delivers it.
+        # The adapter sends "error" right after "rate_limit", and the daemon's offer only then. So the session's events
+        # must go on being read past "error".
         error_event = await asyncio.wait_for(phone.next_event(), timeout=2)
         assert error_event["type"] == "error"
 
@@ -5137,9 +4665,7 @@ async def test_a_harder_reading_escalates_the_same_offer_instead_of_raising_a_se
         assert escalated_offer["type"] == "agent_limit_offer"
         assert escalated_offer["data"]["status"] == "rejected"
 
-        # One logical offer, not two - the very next thing on the wire
-        # after the escalation is an unrelated action's own event, not a
-        # second agent_limit_offer trailing behind it.
+        # Exactly one more: the next event is the message sent below, not a second offer.
         await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "ok"})
         next_event = await phone.next_event()
         assert next_event["type"] == "user_message"
@@ -5178,10 +4704,8 @@ async def test_a_fresh_allowed_reading_clears_an_unresolved_offer_with_no_resolv
 async def test_a_resets_at_in_the_past_reading_also_clears_an_active_offer_before_evaluating_fresh(
     running_daemon, phone_token
 ):
-    """KTD5's clearing condition (resets_at in the past) and a fresh raise
-    from that same reading's own (still-elevated) status aren't mutually
-    exclusive - this isolates that judgment call from the plain
-    fresh-allowed-status case covered above."""
+    """A reset time that has passed means a new window, so the old offer goes. The same reading can already be near the
+    new window's limit, and then raises an offer of its own."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -5195,9 +4719,7 @@ async def test_a_resets_at_in_the_past_reading_also_clears_an_active_offer_befor
         first_offer = await phone.next_event()
         assert first_offer["type"] == "agent_limit_offer"
 
-        # This reading's own resets_at (epoch 1) has already passed, even
-        # though its status is still elevated - a brand-new window already
-        # past its own threshold at read time.
+        # Its reset time has passed, and it is still a warning.
         _push_rate_limit(client, session_id, status="allowed_warning", utilization=0.5, resets_at=1, uuid="rl-2")
         await phone.next_event()  # rate_limit
         cleared_event = await phone.next_event()
@@ -5214,9 +4736,7 @@ async def test_a_resets_at_in_the_past_reading_also_clears_an_active_offer_befor
 async def test_dismissing_an_offer_on_one_session_also_resolves_it_on_a_concurrent_sharing_session(
     running_daemon, phone_token
 ):
-    """AE3/R4: two sessions sharing the same (agent, rate_limit_type) key
-    (the same account-wide window) both see the resolution, not just the
-    session the dismiss action was dispatched against."""
+    """The limit is the account's, so an answer on one session has to take the offer away on the others too."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -5263,10 +4783,7 @@ async def test_dismissing_an_offer_on_one_session_also_resolves_it_on_a_concurre
 async def test_a_claude_and_codex_rate_limit_type_collision_keeps_their_offers_independent(
     running_daemon_with_codex, phone_token
 ):
-    """The `agent` component of the offer key is what keeps this apart -
-    without it, Claude's and Codex's own independent "primary" vocabularies
-    (a coincidental string collision) would conflate two unrelated
-    windows."""
+    """Both agents can name a window "primary", and those are two separate limits."""
     daemon, port, fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -5306,10 +4823,8 @@ async def test_a_claude_and_codex_rate_limit_type_collision_keeps_their_offers_i
         assert resolved["session_id"] == claude_session_id
         assert resolved["data"]["agent"] == "claude_code"
 
-        # The Codex key for the same rate_limit_type string is untouched -
-        # proven by a harder Codex reading still escalating normally (it
-        # would be silently suppressed if the Claude dismiss above had
-        # wrongly resolved the Codex key too).
+        # Codex's offer is still open: a harder reading raises it again, which it would not if the dismissal had counted
+        # for Codex too.
         codex_client._client.push(_rate_limits_notification(primary_used_percent=100, resets_at=4102444800))
         await phone.next_event()  # rate_limit (codex, rejected)
         codex_escalated = await phone.next_event()
@@ -5348,24 +4863,21 @@ async def test_a_dismissed_key_can_raise_a_new_offer_once_a_fresh_allowed_readin
         assert resolved["type"] == "agent_limit_offer_resolved"
         assert resolved["data"]["resolution"] == "dismissed"
 
-        # Suppressed while dismissed - another approaching reading raises
-        # nothing further.
+        # After a dismissal another warning raises nothing.
         _push_rate_limit(client, session_id, status="allowed_warning", utilization=0.85, uuid="rl-2")
         await phone.next_event()  # rate_limit
         await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "still suppressed?"})
         next_event = await phone.next_event()
         assert next_event["type"] == "user_message"
 
-        # A fresh "allowed" reading clears the remembered dismissal (KTD5) -
-        # silently, since there was no active offer left to clear (it was
-        # already resolved, not merely raised).
+        # "allowed" ends the dismissal. Nothing is sent about it, because no offer was open.
         _push_rate_limit(client, session_id, status="allowed", utilization=0.1, uuid="rl-3")
         await phone.next_event()  # rate_limit
         await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "cleared now"})
         after_clear_event = await phone.next_event()
         assert after_clear_event["type"] == "user_message"
 
-        # A subsequent approaching reading raises a brand-new offer.
+        # So the next warning raises a new offer.
         _push_rate_limit(client, session_id, status="allowed_warning", utilization=0.85, uuid="rl-4")
         await phone.next_event()  # rate_limit
         new_offer = await phone.next_event()
@@ -5411,8 +4923,7 @@ async def test_resolve_agent_limit_offer_dismiss_only_emits_resolved_with_no_han
         assert resolved["data"]["resolution"] == "dismissed"
         assert handoff_calls == []
 
-        # No agent_handoff_result trails behind it either - the next event
-        # on the wire is an unrelated action's own event.
+        # And no agent_handoff_result either: the next event is the message sent below.
         await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "done"})
         next_event = await phone.next_event()
         assert next_event["type"] == "user_message"
@@ -5459,7 +4970,7 @@ async def test_resolve_agent_limit_offer_accept_emits_resolved_then_calls_the_u3
         await phone.close()
 
 
-# --- Agent Limit Handoff plan, U3: actual handoff orchestration ----------
+# --- The handoff itself -----------------------------------------------------
 
 
 def _git(cwd, *args) -> None:
@@ -5467,11 +4978,7 @@ def _git(cwd, *args) -> None:
 
 
 def _init_handoff_repo(repo_dir) -> None:
-    """A minimal real git repo (mirrors test_git_status.py's own `repo`
-    fixture) with one committed file, then changed - just enough for
-    _compose_handoff_diff to have real diff content to fold into a
-    handoff's seed message. No mocking of `git` itself, matching
-    test_git_status.py's own test scenarios."""
+    """A real git repo with one committed file, changed since, so that a handoff has a diff to carry."""
     repo_dir.mkdir()
     _git(repo_dir, "init", "-q")
     _git(repo_dir, "config", "user.email", "test@example.com")
@@ -5486,14 +4993,8 @@ def _init_handoff_repo(repo_dir) -> None:
 async def test_accepted_claude_originated_handoff_seeds_new_codex_session_with_digest_and_diff(
     running_daemon_with_codex, phone_token, tmp_path, monkeypatch
 ):
-    """Scenarios 1 & 6: a Claude-originated handoff that's accepted starts
-    a fresh Codex session on the same cwd, reports ok=True + the new
-    session's id back on the *origin* session's own stream, and seeds the
-    new session's first message with both the digest and the diff - driven
-    end to end through the real resolve_agent_limit_offer dispatch path
-    (offer -> resolve -> handoff -> result), the same way U2's own tests
-    exercise resolve_agent_limit_offer, rather than calling
-    daemon._start_agent_handoff directly."""
+    """The whole way, from the offer to the result. The new session gets both the summary and the diff, and the outcome
+    is reported on the session that was handed off."""
     from companion import digest as digest_module
     from companion import history as history_module
 
@@ -5531,13 +5032,8 @@ async def test_accepted_claude_originated_handoff_seeds_new_codex_session_with_d
             }
         )
 
-        # The remaining 4 events (resolved + the new session's own
-        # session_started/user_message + the origin's own final
-        # agent_handoff_result) can interleave across the two sessions'
-        # independent forwarder tasks - collected as a flat batch and
-        # partitioned by session_id rather than assumed in a fixed global
-        # order. Order *within* one session's own stream is still causal
-        # (single queue, single forwarder) and asserted below.
+        # Events of the two sessions can arrive in any order, but those of one session keep theirs. So take all four and
+        # sort them by session.
         events = [await phone.next_event() for _ in range(4)]
         by_session: dict = {}
         for event in events:
@@ -5553,7 +5049,7 @@ async def test_accepted_claude_originated_handoff_seeds_new_codex_session_with_d
         result = origin_events[1]["data"]
         assert result["ok"] is True
         assert result["new_session_id"] == new_session_id
-        assert result["agent"] == "codex"  # differs from the origin's own "claude_code" (scenario 6)
+        assert result["agent"] == "codex"  # the other agent, not the one handed off from
 
         new_events = by_session[new_session_id]
         assert [e["type"] for e in new_events] == ["session_started", "user_message"]
@@ -5570,11 +5066,7 @@ async def test_accepted_claude_originated_handoff_seeds_new_codex_session_with_d
 async def test_accepted_codex_originated_handoff_seeds_new_claude_session_with_diff_only_no_digest(
     running_daemon_with_codex, phone_token, tmp_path, monkeypatch
 ):
-    """Scenarios 2 & 6: a Codex-originated handoff skips the digest
-    entirely - permanently, not as a failure case, since Codex sessions
-    have no persisted on-disk transcript generate_digest could read (see
-    _compose_handoff_seed_message's own docstring) - but still succeeds,
-    seeding the new Claude session with just the diff."""
+    """A Codex session keeps no transcript here that a summary could be made from, so the diff alone goes along."""
     from companion import digest as digest_module
 
     daemon, port, _fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
@@ -5622,7 +5114,7 @@ async def test_accepted_codex_originated_handoff_seeds_new_claude_session_with_d
         result = origin_events[1]["data"]
         assert result["ok"] is True
         assert result["new_session_id"] == new_session_id
-        assert result["agent"] == "claude_code"  # differs from the origin's own "codex" (scenario 6)
+        assert result["agent"] == "claude_code"  # the other agent, not the one handed off from
 
         new_events = by_session[new_session_id]
         assert [e["type"] for e in new_events] == ["session_started", "user_message"]
@@ -5698,7 +5190,7 @@ async def test_a_handoff_without_a_summary_still_says_what_the_user_asked_and_wh
         new_session_id = other_ids[0]
 
         result = by_session[session_id][1]["data"]
-        assert result["ok"] is True  # a fail-closed digest never fails the handoff itself
+        assert result["ok"] is True  # a missing summary never fails the handoff
 
         seed_text = by_session[new_session_id][1]["data"]["text"]
         no_summary = agent_limit_coordinator_module._HANDOFF_NO_DIGEST_LINE
@@ -5718,19 +5210,15 @@ async def test_a_handoff_without_a_summary_still_says_what_the_user_asked_and_wh
 async def test_accepted_handoff_reports_ok_false_when_the_destination_session_fails_to_start(
     running_daemon_with_codex, phone_token, tmp_path, monkeypatch
 ):
-    """Scenario 5: _start_session_for_agent raising for the destination
-    agent (simulated here by making codex_adapter.connect blow up) must
-    surface as a specific, user-facing ok=False reason on the *origin*
-    session's own stream - never an unanswered accept, and never a raw
-    exception message leaking into the reason string."""
+    """An accepted offer must never stay unanswered. The reason is a sentence for the user, without the exception's
+    text."""
     from companion import history as history_module
 
     daemon, port, fake_sdk_clients, _fake_codex_clients = running_daemon_with_codex
     repo_dir = tmp_path / "handoff-repo"
     _init_handoff_repo(repo_dir)
 
-    # No digest work is needed to prove this failure path - a bare None
-    # keeps this test focused on the destination-start failure alone.
+    # No transcript, so no digest is asked for.
     monkeypatch.setattr(history_module, "read_session_history", lambda *a, **k: None)
 
     async def _raise_on_connect(*args, **kwargs):
@@ -5769,9 +5257,7 @@ async def test_accepted_handoff_reports_ok_false_when_the_destination_session_fa
         assert "RuntimeError" not in result_event["data"]["reason"]
         assert "thread_start blew up" not in result_event["data"]["reason"]
 
-        # No event is left unsent afterward - the very next event on the
-        # wire is an unrelated, later action's own event, not some
-        # trailing/duplicate handoff artifact.
+        # Nothing more about the handoff: the next event is the message sent below.
         await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "still alive?"})
         next_event = await phone.next_event()
         assert next_event["type"] == "user_message"
@@ -5783,15 +5269,8 @@ async def test_accepted_handoff_reports_ok_false_when_the_destination_session_fa
 async def test_a_duplicate_accept_while_a_handoff_is_in_flight_does_not_start_a_second_handoff(
     running_daemon_with_codex, phone_token, tmp_path, monkeypatch
 ):
-    """Code-review fix (P1): a Retry tap (AgentLimitOfferCard's own
-    handleRetry has no server-independent guard) or any other re-dispatch of
-    resolve_agent_limit_offer(accept) for a key whose handoff hasn't
-    finished yet must not launch a second, independent _start_agent_handoff
-    - see _resolve_agent_limit_offer's own in-flight guard
-    (_agent_limit_handoffs_in_progress). Uses a digest call that blocks on
-    an asyncio.Event to deterministically catch the first handoff mid-flight
-    before dispatching the duplicate, rather than racing on scheduling
-    order."""
+    """A second accept, from a Retry tap say, would otherwise start a second session with the same work. The digest
+    waits on an event here, so the first handoff is still running when the second accept is sent."""
     from companion import digest as digest_module
     from companion import history as history_module
 
@@ -5836,16 +5315,13 @@ async def test_a_duplicate_accept_while_a_handoff_is_in_flight_does_not_start_a_
         assert resolved["type"] == "agent_limit_offer_resolved"
         assert resolved["data"]["resolution"] == "accepted"
 
-        # The first handoff has now genuinely reached its async digest call
-        # - _agent_limit_handoffs_in_progress holds the key at this point.
+        # The first handoff is under way.
         await asyncio.wait_for(digest_started.wait(), timeout=1)
 
-        # A duplicate accept for the same key arrives while that handoff is
-        # still in flight - must produce nothing at all (no re-emitted
-        # resolved event, no second handoff).
+        # The second accept must produce nothing at all.
         await phone.send_action(accept_action)
 
-        digest_release.set()  # let the one legitimate handoff finish
+        digest_release.set()  # let the first handoff finish
 
         events = [await phone.next_event() for _ in range(3)]
         by_session: dict = {}
@@ -5859,7 +5335,7 @@ async def test_a_duplicate_accept_while_a_handoff_is_in_flight_does_not_start_a_
         assert [e["type"] for e in origin_events] == ["agent_handoff_result"]
         assert origin_events[0]["data"]["ok"] is True
 
-        # Nothing else was left queued by the duplicate accept.
+        # And no other event is waiting.
         await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "still just one"})
         next_event = await phone.next_event()
         assert next_event["type"] == "user_message"
@@ -5871,9 +5347,7 @@ async def test_a_duplicate_accept_while_a_handoff_is_in_flight_does_not_start_a_
 async def test_a_retry_after_the_first_handoff_has_already_finished_proceeds_normally(
     running_daemon_with_codex, phone_token, tmp_path, monkeypatch
 ):
-    """The in-flight guard must not block a genuine retry dispatched AFTER
-    the first handoff has already completed (successfully or not) - only a
-    duplicate arriving WHILE one is still running is rejected."""
+    """Only an accept during a handoff is ignored. Once it has ended, well or not, a retry has to go through."""
     from companion import history as history_module
 
     daemon, port, fake_sdk_clients, _fake_codex_clients = running_daemon_with_codex
@@ -5916,9 +5390,7 @@ async def test_a_retry_after_the_first_handoff_has_already_finished_proceeds_nor
         assert first_result["type"] == "agent_handoff_result"
         assert first_result["data"]["ok"] is False
 
-        # The first handoff has fully finished (in-flight set cleared) - a
-        # fresh accept for the same key (the card's own Retry) must proceed
-        # normally, not be silently swallowed by the duplicate-accept guard.
+        # The first one is over, so the retry goes through.
         await phone.send_action(accept_action)
         second_resolved = await phone.next_event()
         assert second_resolved["type"] == "agent_limit_offer_resolved"
@@ -5931,7 +5403,6 @@ async def test_a_retry_after_the_first_handoff_has_already_finished_proceeds_nor
 
 @pytest.mark.asyncio
 async def test_compose_handoff_diff_reports_a_clean_working_tree_when_nothing_changed(tmp_path):
-    """Scenario 4 (zero changed files)."""
     daemon = _bare_daemon(tmp_path)
     repo_dir = tmp_path / "clean-repo"
     repo_dir.mkdir()
@@ -5949,7 +5420,6 @@ async def test_compose_handoff_diff_reports_a_clean_working_tree_when_nothing_ch
 
 @pytest.mark.asyncio
 async def test_compose_handoff_diff_includes_a_single_changed_files_unified_diff(tmp_path):
-    """Scenario 4 (one changed file)."""
     daemon = _bare_daemon(tmp_path)
     repo_dir = tmp_path / "one-change-repo"
     _init_handoff_repo(repo_dir)
@@ -5963,7 +5433,6 @@ async def test_compose_handoff_diff_includes_a_single_changed_files_unified_diff
 
 @pytest.mark.asyncio
 async def test_compose_handoff_diff_concatenates_diffs_for_every_changed_file(tmp_path):
-    """Scenario 4 (many changed files, mixing modified and added)."""
     daemon = _bare_daemon(tmp_path)
     repo_dir = tmp_path / "many-changes-repo"
     repo_dir.mkdir()
@@ -5986,12 +5455,12 @@ async def test_compose_handoff_diff_concatenates_diffs_for_every_changed_file(tm
     assert "a.txt changed" in diff_text
     assert "b.txt changed" in diff_text
     assert "brand new" in diff_text
-    assert "c.txt" not in diff_text  # unchanged file never enters the diff at all
+    assert "c.txt" not in diff_text  # unchanged, so not in the diff
 
 
 @pytest.mark.asyncio
 async def test_compose_handoff_diff_falls_back_to_a_file_list_summary_over_the_char_cap(tmp_path):
-    """Scenario 4 (a changeset exceeding _MAX_HANDOFF_DIFF_CHARS)."""
+    """Half a diff would leave the other agent guessing, so a large one is replaced by the list of files."""
     daemon = _bare_daemon(tmp_path)
     repo_dir = tmp_path / "huge-change-repo"
     repo_dir.mkdir()
@@ -6001,9 +5470,7 @@ async def test_compose_handoff_diff_falls_back_to_a_file_list_summary_over_the_c
     (repo_dir / "big.txt").write_text("line\n" * 10)
     _git(repo_dir, "add", "big.txt")
     _git(repo_dir, "commit", "-q", "-m", "init")
-    # A diff comfortably over _MAX_HANDOFF_DIFF_CHARS (20_000) - every line
-    # changed, each long enough that the unified diff itself (not just the
-    # raw file content) clears the cap.
+    # Every line changed and each one long, so the diff is well over _MAX_HANDOFF_DIFF_CHARS (20 000).
     (repo_dir / "big.txt").write_text(("x" * 200 + "\n") * 200)
 
     diff_text = await daemon.agent_limits._compose_handoff_diff(str(repo_dir))
@@ -6011,7 +5478,7 @@ async def test_compose_handoff_diff_falls_back_to_a_file_list_summary_over_the_c
     assert "diff omitted" in diff_text
     assert "20000-character handoff cap" in diff_text
     assert "- big.txt" in diff_text
-    assert "diff --git" not in diff_text  # the actual diff content itself never leaks through
+    assert "diff --git" not in diff_text  # nothing of the diff itself
 
 
 # --- list_project_files: browsing the whole project, a folder at a time ---------------------------------

@@ -1,9 +1,5 @@
-"""Tests for companion/adapters/observe_adapter.py.
-
-Uses a real filesystem transcript directory and a real Unix domain socket
-(no mocks for the tail/socket boundary) - only the wall-clock polling
-intervals are sped up for test speed.
-"""
+"""Tests for companion/adapters/observe_adapter.py, with real transcript files and a real Unix socket. Only the polling
+is faster than in the daemon."""
 from __future__ import annotations
 
 import asyncio
@@ -21,9 +17,7 @@ FAST_POLL = 0.01
 
 
 def _short_socket_path() -> str:
-    # AF_UNIX paths are capped at ~104 bytes on macOS/BSD - pytest's
-    # tmp_path is nested too deep to use directly for the socket file
-    # (though it's fine for the projects_dir, which is opened normally).
+    # AF_UNIX paths are capped at about 104 bytes on macOS and BSD, and pytest's tmp_path is longer than that.
     return f"/tmp/rc-{uuid.uuid4().hex[:8]}.sock"
 
 
@@ -79,26 +73,19 @@ async def _send_hook_async(socket_path: str, event: str, payload: dict) -> dict:
 
 @pytest.mark.asyncio
 async def test_session_started_is_not_duplicated_when_both_hook_and_file_discovery_fire(adapter, tmp_path):
-    """Regression test: a real session is normally noticed by *both* the
-    SessionStart hook and the JSONL file watcher for the same session_id
-    (hooks_installer.py registers SessionStart for every watched repo, and
-    _watch_projects_dir independently discovers the new transcript file
-    shortly after) - previously each path emitted its own session_started
-    unconditionally, so every real session showed two "Session started"
-    events in the mobile feed."""
+    """Both the SessionStart hook and the file watcher notice a new session, and the phone must hear of it once."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
     transcript = project_dir / "session-dup.jsonl"
 
-    # Hook fires first (as it would in practice - SessionStart precedes
-    # the first transcript write).
+    # The hook comes first, as in practice: it runs before anything is written to the transcript.
     await _send_hook_async(adapter.socket_path, "SessionStart", {"session_id": "session-dup"})
     events = adapter.subscribe("session-dup")
     started = await events.__anext__()
     assert started.type == "session_started"
     adapter.open_session("session-dup")
 
-    # File discovery now also notices the same session.
+    # Now the file watcher finds it too.
     transcript.touch()
     await _wait_until(lambda: "session-dup" in adapter.discover_sessions())
     _write_line(
@@ -106,18 +93,14 @@ async def test_session_started_is_not_duplicated_when_both_hook_and_file_discove
         {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "hi"}]}},
     )
 
-    # The next event must be the real content, not a second session_started.
+    # The next event is the content, not a second session_started.
     next_event = await events.__anext__()
     assert next_event.type == "assistant_message"
 
 
 @pytest.mark.asyncio
 async def test_content_events_are_not_forwarded_until_the_session_is_opened(adapter, tmp_path):
-    """R: 'do not connect automatically to opened session, just show that
-    it exists' - a discovered session's conversation content must not
-    reach a phone that never asked to look at it. Only session_started/
-    session_ended (the Sessions list's 'this exists' signal) forward
-    unconditionally."""
+    """Every session on the computer is announced, but its conversation goes only to a phone that has opened it."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
     transcript = project_dir / "session-unopened.jsonl"
@@ -132,14 +115,11 @@ async def test_content_events_are_not_forwarded_until_the_session_is_opened(adap
         transcript,
         {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "should stay unforwarded"}]}},
     )
-    await asyncio.sleep(FAST_POLL * 20)  # give the tail loop time to pick up and process the line
-    # Never queued at all - checking the queue directly (rather than
-    # racing events.__anext__() against a timeout) avoids cancelling the
-    # subscribe() generator, which would leave it unusable afterward.
+    await asyncio.sleep(FAST_POLL * 20)  # long enough for the line to be read
+    # Look at the queue itself: a time-out on the subscription would end it, and it is needed below.
     assert adapter._sessions["session-unopened"].events.qsize() == 0
 
-    # Opening now only surfaces *new* content from this point forward -
-    # the earlier, unforwarded line never arrives.
+    # From here on new content arrives. The line from before does not.
     adapter.open_session("session-unopened")
     _write_line(
         transcript,
@@ -190,10 +170,8 @@ async def test_answers_to_a_request_are_forwarded_even_before_the_session_is_ope
 
 @pytest.mark.asyncio
 async def test_session_started_is_re_announced_with_cwd_once_known_even_if_unopened(adapter, tmp_path):
-    """The Sessions list needs a project name (R: 'name would be good to
-    have to differentiate') even before the phone opens the session - cwd
-    isn't known at the original session_started (mere file discovery), so
-    it rides a second, always-forwarded session_started instead."""
+    """The list on the phone names a session by its folder, which the transcript tells only with its first message. So
+    session_started goes out again then, also for a session nobody has opened."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
     transcript = project_dir / "session-named.jsonl"
@@ -226,8 +204,8 @@ async def test_discovers_transcript_and_streams_normalized_events(adapter, tmp_p
     events = adapter.subscribe("session-abc")
     started = await events.__anext__()
     assert started.type == "session_started"
-    assert started.data["mode"] == "observe_only"  # U7 disables send/interrupt using this
-    adapter.open_session("session-abc")  # R: content only forwards once opened
+    assert started.data["mode"] == "observe_only"  # the phone offers no Send or Stop for this mode
+    adapter.open_session("session-abc")  # content is sent only from here on
 
     _write_line(
         transcript,
@@ -320,8 +298,8 @@ async def test_the_end_of_a_turn_is_announced_from_the_transcript_once(adapter, 
 
 @pytest.mark.asyncio
 async def test_a_subscription_outlives_an_error_and_ends_after_what_is_behind_the_end(adapter, tmp_path):
-    """An error is a failed turn, and the session goes on. The end of the session is the end of the subscription, but the
-    daemon may have added an event in answer to one just before it."""
+    """An error is a failed turn, and the session goes on. The end of the session is the end of the subscription, but
+    the daemon may have added an event in answer to one just before it."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
     (project_dir / "session-abc.jsonl").touch()
@@ -343,8 +321,7 @@ async def _types_until_the_end(events) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_tool_result_duration_computed_from_entry_timestamps(adapter, tmp_path):
-    """U9 (R14): unlike U3's SDK-owned session (a monotonic clock),
-    duration here comes from the JSONL entries' own `timestamp` fields."""
+    """The transcript can be read long after the fact, so the times in it count, not the clock here."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
     transcript = project_dir / "session-timed.jsonl"
@@ -661,8 +638,7 @@ async def test_concurrent_partial_write_does_not_double_emit_or_drop(adapter, tm
     adapter.open_session("session-partial")
 
     line = json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "partial-safe"}]}})
-    # Write in two chunks with no trailing newline on the first, simulating
-    # a reader catching the file mid-write.
+    # The first part has no newline, like a file read in the middle of a write.
     with open(transcript, "a") as f:
         f.write(line[: len(line) // 2])
     await asyncio.sleep(FAST_POLL * 3)
@@ -703,9 +679,8 @@ async def test_permission_request_hook_round_trips_through_socket(adapter, tmp_p
 
 @pytest.mark.asyncio
 async def test_respond_to_permission_emits_a_durable_resolution_event(adapter, tmp_path):
-    """U1 (connection-resilience plan): parity with SDKAdapter - an
-    observe-only session's manually-resolved permission is durable too,
-    not only held in the answering phone's own memory."""
+    """The answer goes out as an event of its own, so that a phone that connects later, or another one, sees that the
+    request is settled."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
     transcript = project_dir / "session-perm-resolved.jsonl"
@@ -735,11 +710,7 @@ async def test_respond_to_permission_emits_a_durable_resolution_event(adapter, t
 
 @pytest.mark.asyncio
 async def test_auto_approve_policy_allows_an_allowlisted_command_without_a_phone_round_trip(tmp_path):
-    """A terminal-started session's PermissionRequest hook gets the same
-    treatment as a phone-started one once the observed-session policy is
-    enabled (ObserveAdapter(auto_approve=True)) - the hook response comes
-    back "allow" immediately, with no respond_to_permission call needed,
-    for a command companion/auto_approve.py's allowlist covers."""
+    """The hook gets its answer at once, for a command that companion/auto_approve.py allows."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -760,11 +731,8 @@ async def test_auto_approve_policy_allows_an_allowlisted_command_without_a_phone
         events = a.subscribe("session-auto")
         await events.__anext__()  # session_started (no cwd yet)
 
-        # Content written before start() is treated as pre-existing history
-        # and skipped (see test_preexisting_transcript_content_is_not_replayed)
-        # - the cwd-bearing line has to land after discovery, like any other
-        # "new" transcript content, and re-announces session_started once
-        # picked up (note_cwd_known).
+        # The folder is in a line written after the start, because what is in the file before is skipped as old. It
+        # makes session_started go out again.
         _write_line(transcript, {"type": "assistant", "cwd": str(project_dir), "message": {"role": "assistant", "content": []}})
         await _wait_until(lambda: a.get_cwd("session-auto") == str(project_dir))
         await events.__anext__()  # session_started (cwd now known)
@@ -786,8 +754,6 @@ async def test_auto_approve_policy_allows_an_allowlisted_command_without_a_phone
 
 @pytest.mark.asyncio
 async def test_auto_approve_policy_still_blocks_a_denylisted_command_for_observed_sessions(tmp_path):
-    """The denylist wins for observed sessions too - git push always
-    prompts, regardless of the observed-session auto_approve setting."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -828,9 +794,6 @@ async def test_auto_approve_policy_still_blocks_a_denylisted_command_for_observe
 
 @pytest.mark.asyncio
 async def test_auto_approve_off_by_default_still_prompts_for_observed_sessions(adapter, tmp_path):
-    """The default ObserveAdapter() (as built by the `adapter` fixture,
-    with no auto_approve kwarg) behaves exactly as before this feature -
-    every permission request blocks on a phone response."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
     transcript = project_dir / "session-default.jsonl"
@@ -895,12 +858,7 @@ async def test_a_denylisted_observed_session_command_goes_to_the_phone_even_with
 
 @pytest.mark.asyncio
 async def test_auto_approve_never_resolves_a_structured_question(tmp_path):
-    """AskUserQuestion must always fall through to the blocking
-    human-prompt path, even with auto_approve on - "is this safe" is the
-    wrong question for it (the real answer is the phone's chosen option,
-    which only respond_to_permission can carry back). Auto-approving it
-    would resolve the question with a bare allow before the phone ever
-    chose."""
+    """A question needs the option the person chooses, and "allow" alone would answer it with none."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -940,7 +898,7 @@ async def test_auto_approve_never_resolves_a_structured_question(tmp_path):
         permission_event = await events.__anext__()
         assert permission_event.type == "permission_request"
         assert "auto_approved" not in permission_event.data
-        assert not hook_task.done()  # still blocked - not silently auto-resolved
+        assert not hook_task.done()  # it still waits for the person
 
         await a.respond_to_permission("session-question", "tool-1", "allow", message="Last commit")
         response = await asyncio.wait_for(hook_task, timeout=2)
@@ -977,25 +935,21 @@ async def test_send_message_and_interrupt_return_unsupported_result(adapter, tmp
     assert compact_result.operation == "compact"
     assert "not supported" in compact_result.reason
 
-    # U5: End Session isn't this phone's call to make for a session it's
-    # only observing - server-side backstop alongside the mobile gate.
+    # The phone offers no End Session here either; this answers one that asks all the same.
     disconnect_result = await adapter.disconnect("session-ro")
     assert disconnect_result.operation == "end_session"
     assert "not supported" in disconnect_result.reason
 
 
-# --- Safeguards for watching the real ~/.claude/projects (not just test
-# fixtures) - reproducing the CPU-storm incident at unit-test scale would
-# mean tailing a real multi-MB history, so these instead assert the
-# mechanism directly: existing content is skipped, old files are ignored,
-# and the watched-session count is capped. -------------------------------
+# --- Limits on what is watched ----------------------------------------------
+# ~/.claude/projects can hold months of transcripts, and following them all keeps the processor busy for minutes. So old
+# content is skipped, old files are left alone, and only so many sessions are watched at once.
 
 
 @pytest.mark.asyncio
 async def test_preexisting_transcript_content_is_not_replayed(tmp_path):
-    """Only new lines written after discovery show up - a transcript that
-    already has megabytes of history by the time we notice it must not be
-    read and emitted as if it just happened."""
+    """What was written before the daemon started is history, and must not reach the phone as if it had just
+    happened."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -1022,10 +976,7 @@ async def test_preexisting_transcript_content_is_not_replayed(tmp_path):
 
 @pytest.mark.asyncio
 async def test_stale_transcript_is_never_watched(tmp_path):
-    """A transcript untouched for longer than stale_after_seconds is old
-    history, not a live session - real usage points this at ~/.claude/projects,
-    which can hold months of dormant sessions across every project ever
-    touched."""
+    """The folder holds every session ever run on the computer, and only the recent ones can still be going."""
     import os
     import time
 
@@ -1116,11 +1067,8 @@ async def test_a_session_left_idle_gives_its_place_to_a_newer_one(tmp_path, monk
 
 @pytest.mark.asyncio
 async def test_a_session_from_a_client_not_in_required_entrypoints_is_never_watched(tmp_path):
-    """~/.claude/projects is shared machine-wide across every client and
-    project - required_entrypoints (R: 'give an ability to choose what
-    clients to use') lets a session from an unrelated repo opened in a
-    different client (e.g. the VS Code extension) stay out of the phone's
-    Sessions list."""
+    """Every Claude Code client on the computer writes to the same folder, and the person chooses which ones to see on
+    the phone."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "other-repo"
@@ -1145,8 +1093,8 @@ async def test_a_session_from_a_client_not_in_required_entrypoints_is_never_watc
 
 @pytest.mark.asyncio
 async def test_a_transcript_that_has_not_named_its_client_yet_is_looked_at_again(tmp_path):
-    """A transcript can start with bookkeeping lines and only name its client (`entrypoint`) with the first message;
-    turning it away for good at that point hid the session for as long as the daemon ran."""
+    """A transcript can start with bookkeeping lines and name its client (`entrypoint`) only with the first message.
+    Turned away for good before that, the session would never show on the phone."""
     projects_dir = tmp_path / "projects"
     project_dir = projects_dir / "my-repo"
     project_dir.mkdir(parents=True)
@@ -1299,16 +1247,13 @@ def test_is_active_for_unknown_session_returns_none(adapter):
 
 @pytest.mark.asyncio
 async def test_set_session_auto_approve_overrides_a_specific_sessions_snapshotted_state(adapter, tmp_path):
-    """The per-session override lets the phone flip a single already-
-    discovered session's behavior without touching the adapter-wide
-    default or any other session - see ObserveAdapter.set_session_auto_approve."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
     (project_dir / "session-a.jsonl").touch()
     await _wait_until(lambda: "session-a" in adapter.discover_sessions())
 
     session = adapter._sessions["session-a"]
-    assert session.auto_approve is False  # snapshotted from the adapter default (False)
+    assert session.auto_approve is False  # taken from the adapter when the session was found
 
     assert adapter.set_session_auto_approve("session-a", auto_approve=True) is True
     assert session.auto_approve is True
@@ -1325,7 +1270,7 @@ async def test_set_session_auto_approve_none_leaves_that_field_untouched(adapter
     adapter.set_session_auto_approve("session-b", auto_approve=True)
     assert session.auto_approve is True
 
-    # None leaves it at its current value - same convention as daemon.py's set_auto_approve_settings.
+    # As with set_auto_approve_settings in the daemon.
     adapter.set_session_auto_approve("session-b", auto_approve=None)
     assert session.auto_approve is True
 
@@ -1350,10 +1295,7 @@ async def test_set_session_auto_approve_for_unknown_session_returns_false_withou
 
 @pytest.mark.asyncio
 async def test_set_session_auto_approve_emits_a_confirmation_event_once_opened(adapter, tmp_path):
-    """The confirmation event only reaches the phone once the session is
-    opened (same forwarding rule as any other non-lifecycle event, see
-    _ObserveSession.emit) - matches the real mobile flow, where the
-    per-session toggle only appears inside an already-opened session."""
+    """The phone shows this switch only in a session that is open, and nothing is sent about the switch before that."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
     (project_dir / "session-e.jsonl").touch()
@@ -1370,14 +1312,8 @@ async def test_set_session_auto_approve_emits_a_confirmation_event_once_opened(a
     assert confirm.data == {"auto_approve": True}
 
 
-# --- U6 (Codex agent integration plan): observe-only Codex discovery -------
-#
-# A Codex session started outside the app (e.g. in a terminal) writes its
-# transcript to ~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl
-# - structurally analogous to Claude Code's own ~/.claude/projects/*/*.jsonl,
-# one directory level deeper for the year/month/day nesting. These tests use
-# the same tmp_path fixture-directory-injection convention as the
-# projects_dir tests above, via the new codex_sessions_dir constructor param.
+# --- Codex sessions started outside the app ---------------------------------
+# Codex writes its transcripts to ~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl.
 
 
 def _begin_codex_transcript(path, originator="some_client") -> None:
@@ -1386,12 +1322,7 @@ def _begin_codex_transcript(path, originator="some_client") -> None:
 
 
 def _today_codex_day_dir(codex_sessions_dir):
-    """Code-review fix: _codex_candidate_date_dirs() (observe_adapter.py)
-    only globs a trailing window from *today* - a hardcoded past-dated
-    fixture would silently fall outside that window and start failing
-    these tests on some future run with no code change involved.
-    Computing "today" here keeps the fixture inside the watched window
-    regardless of when the suite actually runs."""
+    """Today's folder, because only the last few days are searched: a fixed date would fall out of them one day."""
     today = datetime.now().date()
     day_dir = codex_sessions_dir / today.strftime("%Y") / today.strftime("%m") / today.strftime("%d")
     timestamp = today.strftime("%Y-%m-%dT12-00-00")
@@ -1400,12 +1331,8 @@ def _today_codex_day_dir(codex_sessions_dir):
 
 @pytest.mark.asyncio
 async def test_discovers_a_codex_rollout_transcript_and_tags_it_agent_codex(tmp_path):
-    """R12/KTD5: an externally-started Codex session is discoverable the
-    same way an externally-started Claude Code session already is - surfaced
-    by discover_sessions() and tagged agent="codex" on its session_started
-    event, mirroring how the live CodexAdapter tags its own sessions (see
-    codex_adapter.py), for consistency with the mobile agent badge that
-    reads this field."""
+    """The phone shows which agent a session belongs to from this field, for its own Codex sessions and for observed
+    ones alike."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     codex_sessions_dir = tmp_path / "codex-sessions"
@@ -1505,12 +1432,7 @@ async def test_codex_session_content_normalizes_user_and_assistant_messages(tmp_
 
 @pytest.mark.asyncio
 async def test_claude_code_and_codex_discovery_coexist_without_interfering(tmp_path):
-    """Regression test: the Codex watch (codex_sessions_dir) is a second
-    root watched alongside the existing ~/.claude/projects watch, not a
-    replacement for it - both a Claude Code transcript and a Codex rollout
-    transcript, dropped at the same time, must each be discovered and
-    tagged correctly (Claude sessions carry no `agent` field at all, same
-    as before this unit; only Codex sessions get agent="codex")."""
+    """Both folders are watched at once. A Claude session carries no `agent`; only a Codex one does."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -1549,7 +1471,7 @@ async def test_claude_code_and_codex_discovery_coexist_without_interfering(tmp_p
         assert codex_started.type == "session_started"
         assert codex_started.data["agent"] == "codex"
 
-        # Content still flows correctly for the pre-existing Claude path too.
+        # And the Claude session's content still arrives.
         a.open_session(claude_session_id)
         _write_line(
             claude_transcript,
@@ -1564,14 +1486,7 @@ async def test_claude_code_and_codex_discovery_coexist_without_interfering(tmp_p
 
 @pytest.mark.asyncio
 async def test_a_codex_transcript_from_yesterday_is_still_discovered(tmp_path):
-    """Code-review finding: the days_back>0 branch of
-    _codex_candidate_date_dirs() (observe_adapter.py) - which is what makes
-    a transcript from a day other than today discoverable at all - was
-    previously only exercised by calendar accident (a hardcoded fixture
-    date happening to land at offset=1), never deliberately. This pins the
-    behavior down directly: a transcript dated yesterday, well within the
-    default 6-hour staleness window's 2-day glob margin, must still be
-    found."""
+    """A session started before midnight stays in the folder of that day."""
     from datetime import timedelta
 
     projects_dir = tmp_path / "projects"
@@ -1606,12 +1521,8 @@ async def test_a_codex_transcript_from_yesterday_is_still_discovered(tmp_path):
 
 @pytest.mark.asyncio
 async def test_a_full_claude_budget_does_not_starve_codex_discovery(tmp_path):
-    """Code-review finding: before this fix, both roots shared one
-    _max_watched_sessions counter, Claude-first - a burst of Claude
-    transcripts alone could fill the whole cap and permanently (until
-    restart) block every Codex candidate from ever being watched. Each
-    agent must get its own independent budget of the same size an
-    existing Claude-only user already had."""
+    """Each agent has its own limit. With a shared one, many Claude sessions would leave no place for any Codex
+    session."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -1635,9 +1546,7 @@ async def test_a_full_claude_budget_does_not_starve_codex_discovery(tmp_path):
     await a.start()
     try:
         codex_session_id = f"rollout-{ts}-mno345"
-        # A full Claude budget (max_watched_sessions=1, two Claude
-        # candidates competing for it) must not block the Codex session
-        # from also being watched under its own separate budget.
+        # Two Claude sessions compete for the one Claude place, and the Codex session has its own.
         await _wait_until(lambda: codex_session_id in a.discover_sessions())
         await asyncio.sleep(FAST_POLL * 10)
         claude_watched = [s for s in a.discover_sessions() if s.startswith("session-")]
@@ -1647,17 +1556,13 @@ async def test_a_full_claude_budget_does_not_starve_codex_discovery(tmp_path):
         await a.stop()
 
 
-# --- Code-review fixes (2026-08 audit) ------------------------------------
+# --- Faults, and the end of a session ---------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_watch_loop_survives_an_exception_mid_scan_and_keeps_discovering_later(tmp_path, monkeypatch):
-    """P1 fix: _watch_projects_dir previously had no exception handling at
-    all, unlike every other background loop in this codebase (read_loop,
-    _drive_turn, _tail_file). Any unexpected error (a transient OSError, a
-    weird filename, a disk hiccup) killed the task silently and
-    permanently - no new sessions would ever be discovered again until a
-    full daemon restart, with no log line to explain why."""
+    """A passing error, such as a file that cannot be read, must not end the watching: no new session would show on the
+    phone until the daemon was started again."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -1684,8 +1589,7 @@ async def test_watch_loop_survives_an_exception_mid_scan_and_keeps_discovering_l
     await a.start()
     try:
         await _wait_until(lambda: calls["n"] >= 1)
-        # The loop must still be alive after that first failing pass - a
-        # transcript created afterward is still discovered on a later poll.
+        # A transcript made after the error is found.
         (project_dir / "session-after-error.jsonl").touch()
         await _wait_until(lambda: "session-after-error" in a.discover_sessions())
         assert not a._watch_task.done()
@@ -1695,11 +1599,8 @@ async def test_watch_loop_survives_an_exception_mid_scan_and_keeps_discovering_l
 
 @pytest.mark.asyncio
 async def test_ended_sessions_no_longer_count_toward_the_watched_cap(tmp_path):
-    """P1 fix: _watched_count_for_agent previously counted every session
-    ever created for an agent, ended or not, turning max_watched_sessions
-    into a lifetime cap per agent instead of a concurrent-session cap -
-    once enough terminal sessions had ever finished for an agent, every
-    subsequent real session for that agent was silently skipped forever."""
+    """The limit is on sessions at the same time. If ended ones counted, no new session would be watched once enough of
+    them had finished."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -1718,12 +1619,11 @@ async def test_ended_sessions_no_longer_count_toward_the_watched_cap(tmp_path):
     try:
         await _wait_until(lambda: "session-a" in a.discover_sessions())
 
-        # End it the same way a real terminal session closing does.
+        # As when the session in the terminal is closed.
         await _send_hook_async(socket_path, "SessionEnd", {"session_id": "session-a"})
         await _wait_until(lambda: a.is_active("session-a") is False)
 
-        # A fresh session should now fit within the same cap of 1 - the
-        # already-ended one must not still be occupying the budget.
+        # Its place is free for the next one.
         (project_dir / "session-b.jsonl").touch()
         await _wait_until(lambda: "session-b" in a.discover_sessions())
     finally:
@@ -1732,12 +1632,7 @@ async def test_ended_sessions_no_longer_count_toward_the_watched_cap(tmp_path):
 
 @pytest.mark.asyncio
 async def test_session_end_denies_a_pending_permission_request_instead_of_hanging_forever(adapter, tmp_path):
-    """P2 fix: a pending permission-request Future was never resolved when
-    the session it belonged to ended, unlike SDKAdapter/CodexAdapter's own
-    disconnect paths (both explicitly walk pending requests and deny them
-    before tearing down). A PermissionRequest hook call blocking on `await
-    future` was left permanently suspended if the observed session ended
-    before the phone answered, leaking the real CLI's hook script forever."""
+    """The hook script waits for the answer, so without one it would hang for good."""
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()
     transcript = project_dir / "session-end-pending.jsonl"
@@ -1764,10 +1659,7 @@ async def test_session_end_denies_a_pending_permission_request_instead_of_hangin
 
 @pytest.mark.asyncio
 async def test_adapter_stop_denies_any_still_pending_permission_request(tmp_path):
-    """Same P2 fix as the session-end case above, for the other trigger
-    named in the audit: the whole adapter shutting down (daemon stop)
-    while a permission request is still unanswered must not leave it
-    hanging either."""
+    """The same when the daemon stops."""
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     project_dir = projects_dir / "my-repo"
@@ -1804,10 +1696,7 @@ async def test_adapter_stop_denies_any_still_pending_permission_request(tmp_path
 
 @pytest.mark.asyncio
 async def test_a_dispatch_hook_failure_is_logged_and_still_returns_the_fallback_response(adapter, monkeypatch, caplog):
-    """P3 fix: _handle_hook_connection previously wrapped _dispatch_hook in
-    only try/finally - a failure inside it sent the hook script a bare {}
-    (no permissionDecision, same as today) but then propagated unhandled
-    with no application-level log line at all."""
+    """The empty answer decides nothing, so Claude Code asks in the terminal, and the log says what went wrong."""
     async def boom(payload):
         raise RuntimeError("dispatch exploded")
 

@@ -30,7 +30,7 @@ class _RecordingAdapter:
 
 
 class _TextOnlyAdapter(_RecordingAdapter):
-    """An adapter whose `send_message` predates attachments: a text-only message must still reach it."""
+    """An adapter whose `send_message` takes no attachments: a text-only message must still reach it."""
 
     async def send_message(self, session_id, text, *, client_action_id=None):
         self.sent.append((session_id, text))

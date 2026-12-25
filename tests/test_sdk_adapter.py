@@ -1,14 +1,7 @@
 """Tests for companion/adapters/sdk_adapter.py.
 
-There's no `claude` CLI in this environment to spawn a real subprocess
-against, so these tests inject a fake client that speaks the same async
-interface as `claude_agent_sdk.ClaudeSDKClient` (connect/receive_messages/
-interrupt/disconnect) and yields *real* SDK message dataclasses
-(AssistantMessage, ToolUseBlock, ToolResultBlock, ResultMessage) - only the
-transport boundary is faked, not the message shapes the adapter has to
-handle, so the normalization logic under test is exercised against the
-real contract.
-"""
+No `claude` process and no network: most tests put a fake in place of ClaudeSDKClient, and the last ones drive the real
+SDK client with a stub CLI. The messages are the SDK's own types, so a change in those shows up here."""
 from __future__ import annotations
 
 import asyncio
@@ -50,9 +43,8 @@ from companion.rate_limit_estimator import RateLimitEstimator
 
 
 class FakeSDKClient:
-    """Stands in for ClaudeSDKClient. `options.can_use_tool` is the real
-    callback the adapter wired up - tests invoke it directly to simulate
-    what a real subprocess does when a tool needs permission."""
+    """Stands in for ClaudeSDKClient. `options.can_use_tool` is the adapter's own callback, so a test calls it the way
+    the CLI does when a tool needs permission."""
 
     def __init__(self, options):
         self.options = options
@@ -65,7 +57,6 @@ class FakeSDKClient:
         self.connected_prompt = prompt
 
     def push(self, message) -> None:
-        """Test helper: queue a message for receive_messages() to yield."""
         self._outbox.put_nowait(message)
 
     async def receive_messages(self):
@@ -84,12 +75,8 @@ class FakeSDKClient:
         self.disconnected = True
 
     async def set_permission_mode(self, mode: str) -> None:
-        # Mirrors the real ClaudeSDKClient: a control request against an
-        # already-disconnected client raises CLIConnectionError rather
-        # than silently no-op'ing - this is what lets
-        # test_set_session_permission_mode_returns_false_when_a_racing_end_session_already_disconnected_the_client
-        # below simulate that race deterministically, just by calling
-        # disconnect() directly instead of going through adapter.disconnect().
+        # As the real client does once it is disconnected. That lets a test have a request arrive just after End
+        # Session, by disconnecting the client and nothing else.
         if self.disconnected:
             raise CLIConnectionError("client is disconnected")
         self.permission_mode = mode
@@ -100,10 +87,6 @@ class FakeSDKClient:
         self.model = model
 
     async def stop_task(self, task_id: str) -> None:
-        # Same disconnected-client contract as set_permission_mode/set_model
-        # above - mirrors the real ClaudeSDKClient.stop_task() raising
-        # CLIConnectionError against an already-disconnected client, per its
-        # own docstring ("only works with streaming mode").
         if self.disconnected:
             raise CLIConnectionError("client is disconnected")
         self.stopped_task_ids = getattr(self, "stopped_task_ids", [])
@@ -143,16 +126,13 @@ async def test_connect_emits_session_started(adapter):
     event, _gen = await _next_event(adapter, "s1")
     assert event.type == "session_started"
     assert event.session_id == "s1"
-    assert event.data["mode"] == "sdk_owned"  # U7 uses this to enable full remote control
+    assert event.data["mode"] == "sdk_owned"  # the phone offers full control for this mode only
 
 
 @pytest.mark.asyncio
 async def test_connect_echoes_client_request_id_on_session_started(adapter):
-    """Bug fix (user report): the phone matches a fresh session to its own
-    start_session tap via this echoed value, not by comparing cwd strings -
-    cwd-string matching breaks whenever realpath's symlink resolution (see
-    connect()'s own cwd handling) produces a different string than what the
-    phone requested."""
+    """This id is how the phone knows its own new session. The folder would not do: it comes back with symlinks
+    resolved."""
     await adapter.connect("s1", client_request_id="req-123")
 
     event, _gen = await _next_event(adapter, "s1")
@@ -161,9 +141,7 @@ async def test_connect_echoes_client_request_id_on_session_started(adapter):
 
 @pytest.mark.asyncio
 async def test_connect_without_client_request_id_emits_none(adapter):
-    """A caller with no phone-initiated request (e.g. daemon.py's
-    _try_resume_sdk_session after a restart) leaves this unset rather than
-    crashing or omitting the key entirely."""
+    """A resume after a restart was not asked for by any phone."""
     await adapter.connect("s1")
 
     event, _gen = await _next_event(adapter, "s1")
@@ -191,10 +169,7 @@ async def test_connect_with_no_model_leaves_claude_agent_options_default(adapter
 
 @pytest.mark.asyncio
 async def test_connect_with_resume_passes_the_same_session_id_through_to_claude_agent_options(adapter):
-    """daemon.py's _try_resume_sdk_session reconnects a session_id that
-    survived only as a transcript on disk - fork_session defaults to
-    False, so this must keep the same session_id rather than forking a
-    new one, or the phone's existing reference to it would go stale too."""
+    """The phone still knows the session by this id, so a resume must keep it."""
     await adapter.connect("s1", resume="s1")
 
     client = adapter._test_clients["latest"]
@@ -211,12 +186,8 @@ async def test_connect_with_no_resume_leaves_claude_agent_options_default(adapte
 
 @pytest.mark.asyncio
 async def test_connect_with_no_resume_forces_the_daemons_session_id_on_the_cli(adapter):
-    """Root-cause fix: without this, the CLI subprocess spawned for a fresh
-    session invents its own internal session id and writes its transcript
-    under that different id, so every transcript-based lookup keyed on the
-    daemon's own session_id (companion/history.py) silently finds nothing -
-    confirmed via real-device testing (a session tracked as one uuid had its
-    real transcript filed under a completely different one)."""
+    """Left to itself, the CLI would invent an id and file its transcript under that one, and history.py would find
+    nothing under ours."""
     await adapter.connect("s1")
 
     client = adapter._test_clients["latest"]
@@ -225,15 +196,8 @@ async def test_connect_with_no_resume_forces_the_daemons_session_id_on_the_cli(a
 
 @pytest.mark.asyncio
 async def test_connect_with_resume_leaves_claude_agent_options_session_id_unset(adapter):
-    """claude_agent_sdk's own ClaudeAgentOptions.session_id docstring: this
-    field "Cannot be used with continue_conversation or resume unless
-    fork_session is also set" - and fork_session forks the resumed
-    conversation onto a *new* id, which is exactly wrong here (this
-    adapter's own bookkeeping keys on the caller-supplied session_id staying
-    the same across a resume). Combining the two would either be rejected
-    by the CLI or silently fork - so session_id must stay unset whenever
-    resume is set; `resume` alone already resolves to the correct
-    transcript once a fresh session's id lines up per the test above."""
+    """The SDK allows session_id beside `resume` only with fork_session, which gives the resumed session a new id.
+    `resume` alone keeps the one it had."""
     await adapter.connect("s1", resume="s1")
 
     client = adapter._test_clients["latest"]
@@ -242,8 +206,6 @@ async def test_connect_with_resume_leaves_claude_agent_options_session_id_unset(
 
 @pytest.mark.asyncio
 async def test_connect_passes_the_configured_cli_path_to_claude_agent_options(adapter):
-    """U4/KTD5: a Mac-level CLI binary/profile setting, threaded straight
-    into ClaudeAgentOptions.cli_path."""
     await adapter.connect("s1", cli_path="/usr/local/bin/claude-custom")
 
     client = adapter._test_clients["latest"]
@@ -268,13 +230,7 @@ async def test_connect_passes_the_configured_cli_env_to_claude_agent_options(ada
 
 @pytest.mark.asyncio
 async def test_connect_with_no_cli_env_passes_an_empty_dict_never_none(adapter):
-    """CRITICAL regression coverage: ClaudeAgentOptions.env is dict-typed
-    (default_factory=dict), not Optional, on the SDK side - the real
-    subprocess transport unconditionally dict-unpacks it (**self._options.env)
-    when building the child process's environment. Passing env=None would
-    raise a TypeError on every single session start, not just when a CLI
-    profile is configured. This must stay a dict even when cli_env is
-    unset - never collapse an empty cli_env to None anywhere in the chain."""
+    """The SDK unpacks `env` into the CLI's environment, so None would fail every start."""
     await adapter.connect("s1")
 
     client = adapter._test_clients["latest"]
@@ -285,13 +241,8 @@ async def test_connect_with_no_cli_env_passes_an_empty_dict_never_none(adapter):
 
 @pytest.mark.asyncio
 async def test_connect_resolves_a_symlinked_cwd(adapter, tmp_path):
-    """Regression test: the real `claude` CLI subprocess resolves symlinks
-    before recording its transcript's own cwd (confirmed empirically -
-    macOS's own /tmp resolves to /private/tmp). session.cwd (exposed via
-    get_cwd, and what later feeds companion/history.py's transcript
-    lookup) must agree with that resolved form, or a real session's
-    history becomes unfindable purely from a path-string mismatch - see
-    companion/tests/test_history.py's matching regression test."""
+    """The CLI writes the resolved folder into its transcript (on macOS /tmp becomes /private/tmp), and history.py
+    compares the two. Unresolved, the session's history would not be found."""
     real_dir = tmp_path / "real-project"
     real_dir.mkdir()
     symlinked_dir = tmp_path / "project-via-symlink"
@@ -304,10 +255,8 @@ async def test_connect_resolves_a_symlinked_cwd(adapter, tmp_path):
 
 @pytest.mark.asyncio
 async def test_connect_passes_the_requested_permission_mode_to_claude_agent_options(adapter):
-    """R2/R3: the phone's chosen permission mode reaches ClaudeAgentOptions
-    directly (and is echoed back in session_started so the phone knows the
-    state without a round-trip) - native SDK behavior alone now governs
-    tool-call approval, mirroring how `model` already threads through."""
+    """The SDK alone decides which tool calls need an approval, so the mode has to reach it. The phone gets it back, to
+    show it."""
     await adapter.connect("s1", permission_mode="bypassPermissions")
 
     client = adapter._test_clients["latest"]
@@ -319,10 +268,7 @@ async def test_connect_passes_the_requested_permission_mode_to_claude_agent_opti
 
 @pytest.mark.asyncio
 async def test_connect_with_no_permission_mode_leaves_claude_agent_options_default(adapter):
-    """R7: a session that never chose a mode (every session before this
-    feature existed, or simply omitting the picker) leaves
-    ClaudeAgentOptions.permission_mode as None - the SDK's own default
-    governs, not a residual app-side policy underneath it."""
+    """With no mode chosen the SDK's own default applies; the adapter must not put one in its place."""
     await adapter.connect("s1")
 
     client = adapter._test_clients["latest"]
@@ -334,10 +280,6 @@ async def test_connect_with_no_permission_mode_leaves_claude_agent_options_defau
 
 @pytest.mark.asyncio
 async def test_set_session_permission_mode_applies_live_and_emits_confirmation(adapter):
-    """R8/R9: applies via the SDK's own control-request mechanism
-    (session.client.set_permission_mode) - no reconnect, no fresh
-    session_started. Replaces set_session_auto_approve, which U1/U2 had
-    already made inert for tool-call behavior."""
     await adapter.connect("s1")
     event, gen = await _next_event(adapter, "s1")
     assert event.type == "session_started"
@@ -448,29 +390,15 @@ async def test_set_session_permission_mode_for_unknown_session_returns_false_wit
 async def test_set_session_permission_mode_returns_false_when_a_racing_end_session_already_disconnected_the_client(
     adapter, caplog
 ):
-    """R9's own edge case: daemon.py dispatches every phone action as its
-    own unordered asyncio.create_task (see
-    test_a_second_action_dispatched_right_after_end_session_cannot_resurrect_it
-    in test_daemon.py for the analogous resurrection race) - a
-    concurrently-dispatched End Session can disconnect this session's
-    client before this control request reaches it. The real SDK surfaces
-    that as CLIConnectionError (our own `session_id in _sessions` lookup
-    above already succeeded, so it's not a KeyError) - this must be caught
-    and turned into a clean False with its own distinct log line, not left
-    to propagate into daemon.py's generic per-action exception logger,
-    which would log an indistinguishable crash.
-
-    Forcing the exact two-task interleaving that produces this race
-    non-deterministically would be flaky, so it's simulated directly here:
-    disconnect the underlying client without going through
-    adapter.disconnect() (which would also pop the session_id out of
-    _sessions and mask this specific code path behind the plain
-    unknown-session return above)."""
+    """The daemon runs each action as its own task, so the session can be ended while this request is on its way, and
+    the SDK then raises CLIConnectionError. That is a plain "not applied", not a failure. Two real tasks would not meet
+    at that point every time, so only the client is disconnected here: adapter.disconnect() would also drop the session,
+    which is the unknown-session case above."""
     await adapter.connect("s1")
     await _next_event(adapter, "s1")  # session_started
 
     client = adapter._test_clients["latest"]
-    await client.disconnect()  # simulates a racing end_session's effect on the client only
+    await client.disconnect()  # the client only, as when End Session has just run
 
     with caplog.at_level(logging.INFO):
         result = await adapter.set_session_permission_mode("s1", "plan")
@@ -482,9 +410,6 @@ async def test_set_session_permission_mode_returns_false_when_a_racing_end_sessi
 
 @pytest.mark.asyncio
 async def test_set_session_model_applies_live_and_emits_confirmation(adapter):
-    """R10: model's counterpart to set_session_permission_mode above - no
-    disconnect, no session_started re-emit, just the live control request
-    plus a confirmation event."""
     await adapter.connect("s1")
     event, gen = await _next_event(adapter, "s1")
     assert event.type == "session_started"
@@ -499,8 +424,7 @@ async def test_set_session_model_applies_live_and_emits_confirmation(adapter):
     assert confirm.type == "session_model"
     assert confirm.data["model"] == "claude-opus-5"
 
-    # No second session_started - nothing else should have been emitted
-    # in between session_started and this confirmation.
+    # No second session_started, or anything else.
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(gen.__anext__(), timeout=0.05)
 
@@ -514,8 +438,7 @@ async def test_set_session_model_for_unknown_session_returns_false_without_raisi
 async def test_set_session_model_returns_false_when_a_racing_end_session_already_disconnected_the_client(
     adapter, caplog
 ):
-    """Model's counterpart to the permission-mode race test above - see
-    that test's docstring for the full race explanation."""
+    """The model counterpart of the permission-mode test above."""
     await adapter.connect("s1")
     await _next_event(adapter, "s1")  # session_started
 
@@ -532,9 +455,6 @@ async def test_set_session_model_returns_false_when_a_racing_end_session_already
 
 @pytest.mark.asyncio
 async def test_context_usage_is_emitted_after_each_completed_turn(adapter):
-    """SDKAdapter._emit_context_usage polls ClaudeSDKClient.get_context_usage()
-    once a turn finishes (ResultMessage) - matches what the CLI's own
-    /context command would report at that point."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
 
@@ -562,9 +482,7 @@ async def test_context_usage_is_emitted_after_each_completed_turn(adapter):
         )
     )
 
-    # waiting_for_input (the turn's own lifecycle signal) goes out first,
-    # ahead of the context usage poll - the phone shouldn't wait on an
-    # extra round-trip just to know Claude is ready for the next message.
+    # The end of the turn comes first: the phone should not wait for the reading to know that Claude is ready.
     waiting_event = await events.__anext__()
     assert waiting_event.type == "waiting_for_input"
 
@@ -670,10 +588,8 @@ async def test_disconnect_cancels_a_pending_connect_time_context_poll(adapter):
 
 @pytest.mark.asyncio
 async def test_context_usage_poll_failure_does_not_crash_the_read_loop(adapter):
-    """FakeSDKClient doesn't implement get_context_usage by default (same
-    as an older real CLI that predates this control request) - the read
-    loop must swallow that and keep the session alive rather than crash
-    over what's a nice-to-have status update."""
+    """An older CLI does not know this request, and neither does FakeSDKClient. The reading is an extra, so the session
+    has to go on without it."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -688,9 +604,7 @@ async def test_context_usage_poll_failure_does_not_crash_the_read_loop(adapter):
     waiting_event = await events.__anext__()
     assert waiting_event.type == "waiting_for_input"
 
-    # No context_usage follows, and the session is still alive - confirmed
-    # by sending another message and getting a reply, rather than racing
-    # events.__anext__() with a timeout.
+    # No reading follows, and the session still answers.
     await adapter.send_message("s1", "still alive?")
     user_event = await events.__anext__()
     assert user_event.type == "user_message"
@@ -698,9 +612,6 @@ async def test_context_usage_poll_failure_does_not_crash_the_read_loop(adapter):
 
 @pytest.mark.asyncio
 async def test_rate_limit_event_is_emitted_when_the_cli_reports_one(adapter):
-    """The CLI pushes a RateLimitEvent whenever a rate-limit window's status
-    changes (not on a fixed poll, unlike context_usage) - the adapter just
-    has to forward it, normalized into the shared event model."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -728,7 +639,7 @@ async def test_rate_limit_event_is_emitted_when_the_cli_reports_one(adapter):
     assert rate_limit_event.data["resets_at"] == 1700000000
 
 
-# --- Bug fix (user report): rate_limit_estimate between real readings ----
+# --- Estimates between two usage readings -----------------------------------
 
 
 def _rate_limit_event(rate_limit_type: str, utilization: float, session_id: str = "s1") -> RateLimitEvent:
@@ -753,9 +664,7 @@ def _result_message(model_usage: dict) -> ResultMessage:
 
 @pytest.mark.asyncio
 async def test_no_rate_limit_estimate_is_emitted_with_only_one_real_reading(adapter):
-    """Nothing to calibrate a slope from yet - see
-    RateLimitEstimator.estimate's own docstring for why this is None, not
-    a guessed zero."""
+    """One reading says nothing yet about how many tokens make up a percent."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -768,7 +677,6 @@ async def test_no_rate_limit_estimate_is_emitted_with_only_one_real_reading(adap
     client.push(_result_message({"m": {"inputTokens": 1000, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}}))
     waiting_event = await events.__anext__()
     assert waiting_event.type == "waiting_for_input"
-    # No rate_limit_estimate follows - nothing calibrated yet.
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(events.__anext__(), timeout=0.05)
 
@@ -783,9 +691,9 @@ async def test_a_second_turn_after_two_real_readings_emits_a_calibrated_estimate
     client.push(_rate_limit_event("five_hour", 0.40))
     await events.__anext__()  # rate_limit
     client.push(_result_message({"m": {"inputTokens": 1000, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}}))
-    await events.__anext__()  # waiting_for_input (no estimate yet - uncalibrated)
+    await events.__anext__()  # waiting_for_input, and no estimate yet
     client.push(_rate_limit_event("five_hour", 0.50))
-    await events.__anext__()  # rate_limit - now calibrated: 10,000 tokens/1.0
+    await events.__anext__()  # rate_limit; 1000 tokens were 0.10 of the window
 
     # The CLI reports the session's running total: 500 more than after the first turn.
     client.push(_result_message({"m": {"inputTokens": 1500, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}}))
@@ -798,9 +706,7 @@ async def test_a_second_turn_after_two_real_readings_emits_a_calibrated_estimate
 
 @pytest.mark.asyncio
 async def test_a_background_task_notification_also_contributes_to_the_estimate(adapter):
-    """Bug fix (user report): this is the actual case reported - a
-    dispatched subagent's own token usage must count toward the estimate
-    the same way a main-session turn's does."""
+    """What a subagent uses counts against the same limit."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -811,7 +717,7 @@ async def test_a_background_task_notification_also_contributes_to_the_estimate(a
     client.push(_result_message({"m": {"inputTokens": 1000, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}}))
     await events.__anext__()  # waiting_for_input
     client.push(_rate_limit_event("five_hour", 0.50))
-    await events.__anext__()  # rate_limit - calibrated: 10,000 tokens/1.0
+    await events.__anext__()  # rate_limit; 1000 tokens were 0.10 of the window
 
     client.push(
         TaskNotificationMessage(
@@ -835,9 +741,7 @@ async def test_a_background_task_notification_also_contributes_to_the_estimate(a
 
 @pytest.mark.asyncio
 async def test_compact_sends_slash_compact_without_a_user_message_event(adapter):
-    """Unlike send_message, compact must not show up as a fake chat bubble
-    - it goes straight to the outbound queue that feeds prompt_stream(),
-    bypassing send_message's own user_message emit entirely."""
+    """Unlike send_message, it must not show up in the chat as something the person wrote."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -846,8 +750,7 @@ async def test_compact_sends_slash_compact_without_a_user_message_event(adapter)
 
     await adapter.compact("s1")
 
-    # Drains the same generator connect() was given - exercises the real
-    # prompt_stream() shape rather than reaching into private state.
+    # Read from the generator the client was given, which is how the CLI gets it.
     queued = await client.connected_prompt.__anext__()
     assert queued["message"]["content"] == "/compact"
 
@@ -891,11 +794,9 @@ async def test_send_message_then_assistant_reply_then_waiting_for_input(adapter)
     assert lifecycle_event.type == "waiting_for_input"
 
 
-# --- Bug fix (user report): background-Task lifecycle -> task_update -----
-# A subagent dispatched via the "Task" tool keeps running after the
-# dispatching turn's own ResultMessage/waiting_for_input fires - these four
-# claude_agent_sdk.SystemMessage subclasses are the CLI's own lifecycle
-# reporting for that subagent, independent of the turn that dispatched it.
+# --- What the CLI reports about its tasks -----------------------------------
+# A subagent started with the "Task" tool can go on after the turn that started it has ended. The CLI reports on it with
+# messages of their own.
 
 
 @pytest.mark.asyncio
@@ -945,7 +846,7 @@ async def test_task_started_forwards_the_task_type_when_the_sdk_reports_one(adap
     )
     event = await events.__anext__()
     assert event.data["task_type"] == "local_bash"
-    # The fields an older phone reads are unchanged.
+    # What a phone that does not know `task_type` reads stays the same.
     assert event.data["phase"] == "started"
     assert event.data["task_id"] == "task-1"
     assert event.data["description"] == "npm test"
@@ -1089,9 +990,7 @@ async def test_a_task_updated_to_a_finished_status_counts_as_ended(adapter):
 
 @pytest.mark.asyncio
 async def test_task_notification_message_forwards_status_and_summary(adapter):
-    """The authoritative "this task is over" signal - stop_task()'s own
-    docstring says a stopped task always reports here with status
-    'stopped'; a naturally-finished one reports 'completed' or 'failed'."""
+    """The message that says a task is over: "completed", "failed", or "stopped" after stop_task()."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1118,7 +1017,7 @@ async def test_task_notification_message_forwards_status_and_summary(adapter):
     assert event.data["summary"] == "Found 3 issues"
 
 
-# --- Bug fix (user report): stop_task() -----------------------------------
+# --- stop_task() ------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1137,9 +1036,7 @@ async def test_stop_task_for_unknown_session_returns_false_without_raising(adapt
 
 @pytest.mark.asyncio
 async def test_stop_task_returns_false_when_a_racing_end_session_already_disconnected_the_client(adapter, caplog):
-    """Same race as set_session_permission_mode's own test above - a
-    concurrently-dispatched End Session can disconnect this session's
-    client before this control request reaches it."""
+    """The session can be ended while this request is on its way, as in the permission-mode test above."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     client.disconnected = True
@@ -1278,9 +1175,7 @@ async def test_result_inside_an_assistant_message_still_emits(adapter):
 
 @pytest.mark.asyncio
 async def test_large_tool_result_content_is_truncated(adapter):
-    """U9 (R14): a very large tool result (e.g. a long test run's output)
-    is truncated with an explicit marker rather than reaching the relay's
-    bounded event cache untruncated."""
+    """The relay keeps only so much of a session, and one long test run would fill it."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1549,9 +1444,7 @@ async def test_permission_request_blocks_until_respond_to_permission_allow(adapt
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
 
-    # Simulate the real subprocess asking the wired-up can_use_tool callback
-    # for permission - run it as a background task since it blocks until
-    # respond_to_permission resolves it.
+    # The CLI calls can_use_tool when a tool needs permission. The call waits for the answer, so it runs as a task.
     from claude_agent_sdk import ToolPermissionContext
 
     call_task = asyncio.create_task(
@@ -1594,10 +1487,8 @@ async def test_permission_request_deny_rejects_tool_back_to_claude(adapter):
 
 @pytest.mark.asyncio
 async def test_respond_to_permission_allow_emits_a_durable_resolution_event(adapter):
-    """U1 (connection-resilience plan): resolving a permission must be a
-    durable, replayable fact (R5/R6), not only held in the phone's own
-    memory - respond_to_permission's existing allow path now also emits
-    permission_resolved, in order right after permission_request."""
+    """The answer goes out as an event of its own, so that a phone that connects later, or another one, sees that the
+    request is settled."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1645,11 +1536,7 @@ async def test_respond_to_permission_deny_emits_a_durable_resolution_event(adapt
 
 @pytest.mark.asyncio
 async def test_structured_question_answer_carries_through_onto_the_resolution_event(adapter):
-    """The chosen option text (sent as decision="allow", message=<option>)
-    must reach permission_resolved verbatim - resolve_permission emits
-    before can_use_tool's own structured-question reinterpretation of the
-    Future's result, so the durable record reflects what the phone
-    actually sent, not the internal deny-translation."""
+    """For Claude the answer becomes a "deny" (below). The phone has to get what the person chose."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1675,11 +1562,8 @@ async def test_structured_question_answer_carries_through_onto_the_resolution_ev
 
 
 def test_sdk_adapter_no_longer_uses_the_removed_approval_stack():
-    """can_use_tool calls into no app-side policy: the rule-based
-    denylist/allowlist (auto_approve.py) belongs to observed sessions only,
-    and the session's native permission mode alone decides what reaches
-    the phone. Checked against the module's namespace: only the
-    structured-question helper is imported."""
+    """The session's own permission mode decides what is asked. The rules in auto_approve.py are for observed sessions
+    only."""
     from companion.adapters import sdk_adapter
 
     assert not hasattr(sdk_adapter, "approval_policy")
@@ -1738,16 +1622,14 @@ async def test_denying_a_tool_does_not_auto_allow_it_later(adapter):
         client.options.can_use_tool("Bash", {"command": "ls"}, ToolPermissionContext(tool_use_id="tool-2"))
     )
     second_permission = await asyncio.wait_for(events.__anext__(), timeout=1)
-    assert second_permission.type == "permission_request"  # still prompts
+    assert second_permission.type == "permission_request"  # it still asks
     await adapter.respond_to_permission("s1", "tool-2", "allow")
     await asyncio.wait_for(second_call, timeout=1)
 
 
 @pytest.mark.asyncio
 async def test_structured_questions_are_never_auto_allowed(adapter):
-    """Each AskUserQuestion has different content, so "allowed" never
-    applies to it as a tool-name category the way it does for Bash/Edit -
-    every one must still prompt even after a prior one was answered."""
+    """Every question is a different one, so an earlier answer says nothing about the next."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1769,7 +1651,7 @@ async def test_structured_questions_are_never_auto_allowed(adapter):
         client.options.can_use_tool("AskUserQuestion", second_input, ToolPermissionContext(tool_use_id="tool-2"))
     )
     second_permission = await asyncio.wait_for(events.__anext__(), timeout=1)
-    assert second_permission.type == "permission_request"  # still prompts
+    assert second_permission.type == "permission_request"  # it still asks
     await adapter.respond_to_permission("s1", "tool-2", "allow", message="Cat")
     second_result = await asyncio.wait_for(second_call, timeout=1)
     assert second_result.message == "User answered: Cat"
@@ -1777,11 +1659,8 @@ async def test_structured_questions_are_never_auto_allowed(adapter):
 
 @pytest.mark.asyncio
 async def test_structured_question_answer_rides_back_as_a_deny_reason(adapter):
-    """Regression test: AskUserQuestion can't be truly "allowed" through in
-    a headless SDK session (no interactive terminal for it to read a real
-    answer from - allowing it just returns empty). The phone's chosen
-    option must come back as the deny-reason message instead, which is
-    the only channel this callback has for returning free-form text."""
+    """Allowed, AskUserQuestion would look for a terminal to read the answer from, and return nothing. The reason of a
+    "deny" is the only text this callback can hand to Claude."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1795,9 +1674,7 @@ async def test_structured_question_answer_rides_back_as_a_deny_reason(adapter):
     )
     await events.__anext__()  # permission_request
 
-    # The mobile client always sends decision="allow" for a tapped option
-    # (StructuredOptions.tsx) - the fix is that this callback must not
-    # honor that literally for a structured question.
+    # The phone sends "allow" with the option that was tapped.
     await adapter.respond_to_permission("s1", "tool-9", "allow", message="Red")
 
     result = await asyncio.wait_for(call_task, timeout=1)
@@ -1807,9 +1684,7 @@ async def test_structured_question_answer_rides_back_as_a_deny_reason(adapter):
 
 @pytest.mark.asyncio
 async def test_structured_question_with_no_answer_falls_back_to_plain_allow_deny(adapter):
-    """A regular Allow/Deny tap (no chosen option) on a structured-question
-    tool call - e.g. the raw permission card, if ever shown for one - still
-    behaves like any other tool: allow really allows."""
+    """A plain Allow with no option chosen is an ordinary permission."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1830,12 +1705,7 @@ async def test_structured_question_with_no_answer_falls_back_to_plain_allow_deny
 
 @pytest.mark.asyncio
 async def test_structured_question_deny_with_a_reason_is_not_misread_as_an_answer(adapter):
-    """Regression test: a real deny-with-reason on a structured question
-    (message set, decision == "deny") must fall through to the plain deny
-    path with its own reason intact - the earlier `if _is_structured_question(...)
-    and message` check (no decision guard) would have rewritten a deny
-    reason as "User answered: <deny reason>", misrepresenting a rejection
-    as an answered question."""
+    """Claude must not read the reason for a refusal as the person's answer."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1857,8 +1727,7 @@ async def test_structured_question_deny_with_a_reason_is_not_misread_as_an_answe
 
 @pytest.mark.asyncio
 async def test_interrupt_cancels_the_turn_but_leaves_the_session_open(adapter):
-    """U5: Cancel is turn-only now - unlike disconnect() (see below), it
-    must not end the session, so a subsequent send_message still works."""
+    """Cancel stops the turn only."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1875,11 +1744,8 @@ async def test_interrupt_cancels_the_turn_but_leaves_the_session_open(adapter):
 
 @pytest.mark.asyncio
 async def test_interrupt_is_a_clean_noop_when_end_session_already_won_the_race(adapter):
-    """Regression test: daemon.py dispatches every phone action as its own
-    unordered asyncio.create_task - if a concurrently-dispatched End
-    Session's disconnect() pops the session first, a losing Cancel tap's
-    interrupt() must not raise (previously KeyError via _get(), silently
-    swallowed by daemon.py with no signal back to the phone)."""
+    """The person can tap Cancel just as the session ends, and that action may run first. Nothing is left to stop
+    then."""
     await adapter.connect("s1")
     await adapter.disconnect("s1")
 
@@ -1888,8 +1754,8 @@ async def test_interrupt_is_a_clean_noop_when_end_session_already_won_the_race(a
 
 @pytest.mark.asyncio
 async def test_a_subscription_outlives_an_error_and_ends_after_what_is_behind_the_end(adapter):
-    """An error is a failed turn, and the session goes on. The end of the session is the end of the subscription, but the
-    daemon may have added an event in answer to one just before it."""
+    """An error is a failed turn, and the session goes on. The end of the session is the end of the subscription, but
+    the daemon may have added an event in answer to one just before it."""
     await adapter.connect("s1")
     session = adapter._sessions["s1"]
     session.emit("error", message="boom")
@@ -1986,8 +1852,7 @@ async def test_disconnect_announces_the_end_before_the_slow_shutdown_of_the_cli_
 
 @pytest.mark.asyncio
 async def test_disconnect_denies_a_pending_permission_request_first(adapter):
-    """F3/R5: ending a session must durably deny any still-open permission
-    request on it, same as interrupt()'s own deny-pending loop."""
+    """Otherwise a phone that replays this session would show the request as still waiting."""
     from claude_agent_sdk import ToolPermissionContext
 
     await adapter.connect("s1")
@@ -2018,8 +1883,6 @@ async def test_disconnect_denies_a_pending_permission_request_first(adapter):
 
 @pytest.mark.asyncio
 async def test_is_active_is_true_after_interrupt_since_the_session_stays_open(adapter):
-    """U5: interrupt() (unlike disconnect()) no longer ends the session or
-    removes it from _sessions - a cancelled turn still reads as active."""
     await adapter.connect("s1")
     assert adapter.is_active("s1") is True
 
@@ -2047,11 +1910,8 @@ async def test_is_active_for_unknown_session_returns_none(adapter):
 
 @pytest.mark.asyncio
 async def test_interrupt_denies_a_pending_permission_request_first(adapter):
-    """Regression test: tapping Stop while a tool call (e.g. a structured
-    question) is still awaiting an answer used to leave can_use_tool's own
-    Future dangling through the interrupt, which the real CLI reported
-    back as a ResultMessage with subtype error_during_execution instead of
-    a clean cancellation. interrupt() must resolve it (deny) first."""
+    """An interrupt does not settle an open question, and the CLI would then report the turn as failed
+    (error_during_execution) instead of cancelled."""
     from claude_agent_sdk import ToolPermissionContext
 
     await adapter.connect("s1")
@@ -2067,19 +1927,16 @@ async def test_interrupt_denies_a_pending_permission_request_first(adapter):
 
     await adapter.interrupt("s1")
 
-    # can_use_tool returns (denied) rather than staying blocked through
-    # the interrupt.
     result = await asyncio.wait_for(call_task, timeout=1)
     assert result.behavior == "deny"
 
-    # U1 (connection-resilience plan): the deny-pending loop's own
-    # resolve_permission call durably records the denial too.
+    # And the phone is told that the request is settled.
     resolved_event = await events.__anext__()
     assert resolved_event.type == "permission_resolved"
     assert resolved_event.data["request_id"] == "tool-1"
     assert resolved_event.data["decision"] == "deny"
 
-    # U5: Cancel is turn-only now - no session_ended follows.
+    # The session itself goes on.
     assert adapter.is_active("s1") is True
 
 
@@ -2090,48 +1947,38 @@ async def test_client_crash_emits_error_event_not_silence(adapter):
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
 
-    client.push(RuntimeError("subprocess died"))  # simulate the SDK stream blowing up
+    client.push(RuntimeError("subprocess died"))  # the CLI's process dies
 
     error_event = await events.__anext__()
     assert error_event.type == "error"
     assert "subprocess died" in error_event.data["message"]
 
 
-# --- Code-review fixes (2026-08 audit) ------------------------------------
+# --- Crashes, and starts that meet an end -----------------------------------
 
 
 @pytest.mark.asyncio
 async def test_client_crash_marks_the_session_ended_and_a_reconnect_then_succeeds(adapter):
-    """P1 fix: only the normal-completion path used to call
-    self.end("completed") - the crash (except Exception) branch just
-    emitted an error event and left `_ended` False forever, so is_active()
-    reported True forever, the session stayed in _sessions, and any
-    reconnect attempt for that session_id hit connect()'s "already
-    connected" guard, permanently blocking recovery until a full daemon
-    restart."""
+    """A crashed session must not pass for a running one: messages would go to a process that is no longer there, and a
+    start under the same id would be refused as already connected."""
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
 
-    client.push(RuntimeError("subprocess died"))  # simulate the SDK stream blowing up
+    client.push(RuntimeError("subprocess died"))  # the CLI's process dies
     await events.__anext__()  # error
 
     assert adapter.is_active("s1") is False
 
-    # A later reconnect for the same session_id must succeed rather than
-    # raising "session already connected".
+    # And it can be started again under the same id.
     await adapter.connect("s1")
     assert adapter.is_active("s1") is True
 
 
 @pytest.mark.asyncio
 async def test_connect_with_no_cli_env_never_shares_state_between_sessions(adapter):
-    """P3 fix: cli_env's parameter default used to be a mutable {}
-    literal - created once at function-definition time and shared across
-    every call that omits it. Latent (daemon.py's own callers always pass
-    an explicit fresh dict) but a landmine for any future/test caller that
-    doesn't."""
+    """A default dict in the signature would be one and the same for every session started without cli_env."""
     await adapter.connect("s1")
     client1 = adapter._test_clients["latest"]
     client1.options.env["LEAKED"] = "yes"
@@ -2144,13 +1991,8 @@ async def test_connect_with_no_cli_env_never_shares_state_between_sessions(adapt
 
 @pytest.mark.asyncio
 async def test_connect_backs_out_cleanly_when_a_racing_disconnect_pops_the_session_mid_client_connect():
-    """P3 fix (narrow race): connect() inserted into _sessions before
-    awaiting client.connect(), unguarded - if disconnect() ran in that
-    window and popped the entry, connect() used to still finish anyway,
-    creating an untracked, never-cancelled reader_task nothing would ever
-    await or cancel. daemon.py's own unordered per-action
-    asyncio.create_task dispatch is exactly what makes this reachable in
-    practice (a fast End Session racing a still-in-flight start_session)."""
+    """The person can end the session while its client is still connecting, as every action is a task of its own. Going
+    on would leave a CLI and a reader that nothing can stop."""
     connect_started = asyncio.Event()
     release_connect = asyncio.Event()
     created_clients = []
@@ -2176,8 +2018,7 @@ async def test_connect_backs_out_cleanly_when_a_racing_disconnect_pops_the_sessi
     release_connect.set()
     await asyncio.wait_for(connect_task, timeout=1)
 
-    # connect() must have backed out rather than resurrecting the session
-    # disconnect() already tore down.
+    # The session does not come back, and its client is let go.
     assert a.discover_sessions() == []
     assert a.is_active("s1") is None
     assert created_clients[0].disconnected is True

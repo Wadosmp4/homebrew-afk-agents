@@ -1,7 +1,4 @@
-"""Tests companion/hook_bridge.py as a real subprocess talking to a real
-Unix socket server - this is the actual code path Claude Code invokes as a
-hook command, so it's worth exercising as a subprocess rather than only
-via a Python import."""
+"""companion/hook_bridge.py run as Claude Code runs a hook: as a program of its own, talking to a real Unix socket."""
 from __future__ import annotations
 
 import asyncio

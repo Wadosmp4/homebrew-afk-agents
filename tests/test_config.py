@@ -1,7 +1,5 @@
-"""Tests for companion/config.py's SQLite-backed storage (Companion-Local
-Token Entry & SQLite Config plan). `path` throughout means the SQLite db
-path (mirroring session_registry.py's own test conventions), not a JSON
-file - see config.py's own module docstring for why."""
+"""Tests for companion/config.py. `path` is the SQLite database the config is stored in. An early version kept a JSON
+file, which load_config still imports."""
 import contextlib
 import json
 import os
@@ -147,10 +145,7 @@ def test_calling_save_config_twice_updates_the_same_row_not_a_second_one(tmp_pat
 
 
 def test_a_json_fixture_missing_fields_added_later_still_loads_with_dataclass_defaults(tmp_path, monkeypatch):
-    """Forward-compatibility: a config.json written before observe_entrypoints/
-    cli_path/active_account/codex_* existed must still migrate cleanly,
-    defaulting every missing field - same guarantee the pre-migration
-    CompanionConfig(**json.load(f)) construction already provided."""
+    """An early version's file has none of the settings that came after it."""
     legacy_json_path = tmp_path / "config.json"
     legacy_json_path.write_text(json.dumps({"relay_url": "ws://x/ws/companion", "device_token": "t"}))
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(legacy_json_path))
@@ -168,11 +163,7 @@ def test_a_json_fixture_missing_fields_added_later_still_loads_with_dataclass_de
 
 
 def test_load_config_with_no_row_and_no_legacy_json_raises_file_not_found(tmp_path, monkeypatch):
-    """Matches the pre-migration behavior exactly: opening a config that
-    has genuinely never been written yet raised FileNotFoundError (a
-    nonexistent JSON file) - there is no meaningful "fresh default"
-    CompanionConfig to synthesize instead, since relay_url/device_token
-    have no default value at all."""
+    """The address and the token have no defaults, so there is nothing to start from."""
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(tmp_path / "config.json"))
     db_path = str(tmp_path / "session_registry.db")
 
@@ -180,7 +171,7 @@ def test_load_config_with_no_row_and_no_legacy_json_raises_file_not_found(tmp_pa
         load_config(db_path)
 
 
-# --- Migration (AE2) -------------------------------------------------------
+# --- Importing the JSON file of an early version ----------------------------
 
 
 def test_migrating_an_existing_json_config_preserves_device_token_and_personal_oauth_token(tmp_path, monkeypatch):
@@ -207,8 +198,7 @@ def test_migrating_an_existing_json_config_preserves_device_token_and_personal_o
     conn.close()
     assert rows == [(1,)]
 
-    # The original file exists renamed to config.json.migrated immediately
-    # after migration.
+    # The file is kept under another name until the next save.
     assert not legacy_json_path.exists()
     migrated_path = tmp_path / "config.json.migrated"
     assert migrated_path.exists()
@@ -230,8 +220,7 @@ def test_the_migrated_recovery_copy_is_deleted_after_the_next_successful_save(tm
 
 
 def test_a_second_load_config_call_after_migration_reads_directly_from_sqlite(tmp_path, monkeypatch):
-    """Simulates a daemon restart after migration already happened - no
-    re-read or re-migration of the (now-renamed) JSON file."""
+    """What a restarted daemon does: the row is there, so the file is not read again."""
     legacy_json_path = tmp_path / "config.json"
     legacy_json_path.write_text(json.dumps({"relay_url": "ws://x/ws/companion", "device_token": "original"}))
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(legacy_json_path))
@@ -240,9 +229,7 @@ def test_a_second_load_config_call_after_migration_reads_directly_from_sqlite(tm
     first = load_config(db_path)
     assert first.device_token == "original"
 
-    # Mutate the SQLite row directly (bypassing save_config) so a second
-    # load_config that re-read the (gone) JSON instead would return the
-    # stale "original" value rather than this one.
+    # Changed in the database only, so an answer taken from the file would still say "original".
     conn = sqlite3.connect(db_path)
     conn.execute("UPDATE config SET device_token = ? WHERE id = 1", ("changed-after-migration",))
     conn.commit()
@@ -255,10 +242,8 @@ def test_a_second_load_config_call_after_migration_reads_directly_from_sqlite(tm
 def test_os_rename_failing_after_the_migration_insert_committed_still_returns_correct_config(
     tmp_path, monkeypatch
 ):
-    """KTD3: the SQLite row is already durable and correct the moment the
-    transaction commits - a rename failure right after (process killed,
-    permission error, whatever) must not lose or corrupt the migrated
-    data, and a subsequent load_config must not attempt to re-migrate."""
+    """The row is stored before the file is renamed. When the renaming fails, or the process dies before it, the config
+    must be right all the same, now and at the next start."""
     legacy_json_path = tmp_path / "config.json"
     legacy_json_path.write_text(json.dumps({"relay_url": "ws://x/ws/companion", "device_token": "t"}))
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(legacy_json_path))
@@ -268,20 +253,16 @@ def test_os_rename_failing_after_the_migration_insert_committed_still_returns_co
         m.setattr(os, "rename", lambda *a, **k: (_ for _ in ()).throw(OSError("simulated rename failure")))
         loaded = load_config(db_path)
         assert loaded.device_token == "t"
-        # The un-renamed config.json is left in place - an accepted outcome.
+        # The file keeps its old name, which does no harm.
         assert legacy_json_path.exists()
-    # os.rename is back to normal here (the `with` block above scoped the
-    # patch to just the failing call) - DEFAULT_CONFIG_PATH is still
-    # patched, from the outer monkeypatch fixture.
+    # os.rename works again from here on.
 
     second = load_config(db_path)
     assert second.device_token == "t"
 
 
 def test_two_concurrent_load_config_calls_racing_the_first_migration_produce_exactly_one_row(tmp_path, monkeypatch):
-    """KTD3's own race-safety guarantee: two processes calling load_config
-    for the first time after an upgrade, at roughly the same moment,
-    cannot both insert a row."""
+    """The daemon and a command can both be the first to start after an update."""
     legacy_json_path = tmp_path / "config.json"
     legacy_json_path.write_text(json.dumps({"relay_url": "ws://x/ws/companion", "device_token": "raced-value"}))
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(legacy_json_path))
@@ -293,7 +274,7 @@ def test_two_concurrent_load_config_calls_racing_the_first_migration_produce_exa
     def worker():
         try:
             results.append(load_config(db_path))
-        except Exception as exc:  # pragma: no cover - only fires on a genuine race bug
+        except Exception as exc:  # pragma: no cover - only when the race is lost
             errors.append(exc)
 
     threads = [threading.Thread(target=worker) for _ in range(2)]
@@ -312,7 +293,7 @@ def test_two_concurrent_load_config_calls_racing_the_first_migration_produce_exa
     assert rows == [(1,)]
 
 
-# --- update_config_field (code-review finding, P1) --------------------------
+# --- update_config_field ----------------------------------------------------
 
 
 def test_update_config_field_sets_only_the_named_column(tmp_path):
@@ -326,8 +307,6 @@ def test_update_config_field_sets_only_the_named_column(tmp_path):
 
     loaded = load_config(path)
     assert loaded.personal_oauth_token == "sk-ant-oat-new"
-    # Every other field survives untouched - the whole point versus
-    # save_config's full-row upsert.
     assert loaded.relay_url == "ws://x/ws/companion"
     assert loaded.device_token == "t"
     assert loaded.observe_entrypoints == ["claude"]
@@ -344,9 +323,7 @@ def test_update_config_field_rejects_a_name_that_is_not_a_config_field(tmp_path)
 
 
 def test_update_config_field_does_not_clobber_a_concurrent_change_to_a_different_field(tmp_path):
-    """The exact race the finding describes: two independent single-field
-    updates for different columns, in either order, must both survive -
-    neither one reads or rewrites a column it wasn't asked to touch."""
+    """Two processes can change different settings, and neither may undo the other's."""
     path = str(tmp_path / "session_registry.db")
     save_config(path, CompanionConfig(relay_url="ws://x/ws/companion", device_token="t"))
 
@@ -368,7 +345,7 @@ def test_update_config_field_is_owner_only_readable(tmp_path):
     assert mode == stat.S_IRUSR | stat.S_IWUSR
 
 
-# --- Permissions (KTD4) -----------------------------------------------------
+# --- Permissions ------------------------------------------------------------
 
 
 def test_save_config_is_owner_only_readable(tmp_path):
@@ -422,54 +399,38 @@ def test_programs_the_companion_starts_make_files_as_they_would_in_a_terminal(tm
 
 
 def test_a_leftover_journal_sidecar_is_also_chmodded_after_a_write(tmp_path):
-    """secure_delete + journal_mode=DELETE (KTD4) mean the -journal file is
-    normally deleted at commit, not left behind - this asserts the chmod
-    call site itself is correct (a no-op via _chmod_if_exists's own
-    existence check) rather than depending on a journal file actually
-    surviving to be found, which would be flaky/implementation-detail-
-    dependent across SQLite versions."""
+    """The journal holds what the database held, secrets included. SQLite deletes it at commit (journal_mode=DELETE), so
+    nothing is left whose permissions could be wrong."""
     path = str(tmp_path / "session_registry.db")
     save_config(path, CompanionConfig(relay_url="ws://x/ws/companion", device_token="t"))
 
-    # journal_mode=DELETE removes the sidecar on a clean commit - confirms
-    # this test's premise (nothing should be left over to leak permissions
-    # on) rather than asserting a specific mode on a file that may not exist.
     assert not os.path.exists(path + "-journal")
 
 
 def test_load_config_chmods_the_db_on_the_existing_row_fast_path(tmp_path):
-    """code-review finding (P0-equivalent): load_config's existing-row
-    fast path - the one every daemon startup actually hits - must chmod the
-    db back to owner-only-readable even if its permissions were loosened
-    by something outside this module's own write paths (a backup/restore,
-    `cp -p`, a manual edit), not just leave it as found."""
+    """Something else can loosen the permissions: a restored backup, `cp -p`, an edit by hand. Every start of the daemon
+    reads the config, and puts them right."""
     path = str(tmp_path / "session_registry.db")
     save_config(path, CompanionConfig(relay_url="ws://x/ws/companion", device_token="t"))
 
-    # Loosen the permissions to simulate an externally-touched file.
     os.chmod(path, 0o644)
     assert stat.S_IMODE(os.stat(path).st_mode) != (stat.S_IRUSR | stat.S_IWUSR)
 
-    load_config(path)  # existing-row fast path, not the migration branch
+    load_config(path)  # the row is there, so nothing is imported or written
 
     mode = stat.S_IMODE(os.stat(path).st_mode)
     assert mode == stat.S_IRUSR | stat.S_IWUSR
 
 
-# --- Duplicate-column ALTER race (P2) ---------------------------------------
+# --- Two processes adding the same column -----------------------------------
 
 
 def test_two_concurrent_connects_racing_a_forward_migration_do_not_raise(tmp_path, monkeypatch):
-    """Two processes (simulated here as two threads) racing _connect()'s
-    forward-migration ALTER TABLE ADD COLUMN for the same missing column
-    can both see "column doesn't exist yet" - the loser must treat SQLite's
-    "duplicate column name" error as a harmless no-op (someone else already
-    added it), not crash."""
+    """Both can see that a column is missing before either has added it. The slower one then gets SQLite's "duplicate
+    column name", which means that the work is done."""
     path = str(tmp_path / "session_registry.db")
 
-    # Pre-create the table with every column except one, simulating an
-    # on-disk db from before that field existed - exactly the scenario
-    # _connect's own forward-migration loop exists for.
+    # A table made before this field existed.
     missing_field = "codex_personal_api_key"
     present_fields = [f for f in config_module._CONFIG_FIELDS if f != missing_field]
     columns_ddl = ", ".join(f"{name} {config_module._column_type(name)}" for name in present_fields)
@@ -478,13 +439,8 @@ def test_two_concurrent_connects_racing_a_forward_migration_do_not_raise(tmp_pat
     setup_conn.commit()
     setup_conn.close()
 
-    # Force both threads' ALTER TABLE calls to line up at (almost) the same
-    # instant, so one genuinely races the other's already-committed change
-    # instead of just happening to run sequentially. sqlite3.Connection is
-    # an immutable C type (can't monkeypatch its `execute` directly), so a
-    # thin subclass plugged in via sqlite3.connect's own `factory` param -
-    # itself reached through a patched `sqlite3.connect`, since config.py
-    # calls that as a plain module-level function - does the same job.
+    # Makes both threads reach ALTER TABLE together. sqlite3.Connection's own `execute` cannot be patched, so a subclass
+    # goes in through the `factory` argument of sqlite3.connect.
     barrier = threading.Barrier(2)
     real_connect = sqlite3.connect
 
@@ -506,7 +462,7 @@ def test_two_concurrent_connects_racing_a_forward_migration_do_not_raise(tmp_pat
         try:
             conn = config_module._connect(path)
             conn.close()
-        except Exception as exc:  # pragma: no cover - only fires on a genuine race bug
+        except Exception as exc:  # pragma: no cover - only when the race is lost
             errors.append(exc)
 
     threads = [threading.Thread(target=worker) for _ in range(2)]
@@ -517,38 +473,22 @@ def test_two_concurrent_connects_racing_a_forward_migration_do_not_raise(tmp_pat
 
     assert errors == []
 
-    # And the column really is there afterwards - the race didn't silently
-    # skip adding it altogether.
+    # And the column is there.
     conn = sqlite3.connect(path)
     existing_columns = {row[1] for row in conn.execute("PRAGMA table_info(config)")}
     conn.close()
     assert missing_field in existing_columns
 
 
-# --- Schema migration data preservation (R7/R8/AE5) -------------------------
+# --- A database made by an earlier version ----------------------------------
 
 
 def test_an_existing_config_db_with_the_old_schema_gains_codex_personal_api_key_without_losing_data(tmp_path):
-    """Regression test mirroring test_session_registry.py's own additive-
-    migration test (KTD4): a real installation's on-disk config table can
-    predate codex_personal_api_key entirely - it's the newest field on
-    CompanionConfig, added by the Codex Agent Integration plan's U2 (see
-    config.py's own dataclass comment) - so `CREATE TABLE IF NOT EXISTS` is
-    a no-op against the already-existing table (it only ever fires for a
-    brand-new file). _connect()'s ensure_table_columns call must therefore
-    ALTER TABLE the column onto a table that already exists, not just rely
-    on the updated CREATE TABLE statement.
-
-    This writes the OLD schema directly via a bare sqlite3 connection -
-    bypassing config.py's own _connect()/save_config entirely - to prove
-    the migration path itself survives real pre-existing data, rather than
-    only exercising a fresh empty database (which CREATE TABLE IF NOT
-    EXISTS would already handle trivially, proving nothing about ALTER
-    TABLE)."""
+    """CREATE TABLE IF NOT EXISTS does nothing for a table that is there already, so a new column has to be added to it.
+    The old table is made here with plain sqlite3, because config.py would make the current one."""
     path = str(tmp_path / "session_registry.db")
 
-    # The immediately-prior schema: every current column except the newest
-    # one (codex_personal_api_key) and the encryption fields added after it.
+    # Every column but codex_personal_api_key and the ones added after it.
     newer = {"codex_personal_api_key", "e2ee_private_key", "e2ee_epochs", "e2ee_phones", "computer_id"}
     old_fields = [f for f in config_module._CONFIG_FIELDS if f not in newer]
     columns_ddl = ", ".join(f"{name} {config_module._column_type(name)}" for name in old_fields)
@@ -583,20 +523,15 @@ def test_an_existing_config_db_with_the_old_schema_gains_codex_personal_api_key_
     finally:
         conn.close()
 
-    # The next real access to this file (not a fresh CREATE TABLE IF NOT
-    # EXISTS - that path is a no-op here) must add codex_personal_api_key
-    # without disturbing the pre-existing row, and R7 says the old row's
-    # data is never translated into a value for a column that didn't exist
-    # when it was written - the migrated column reads as None (dataclass
-    # default), not backfilled.
+    # The row keeps its data (all but cli_env, which is never taken from a stored row), and the new column reads as the
+    # default.
     loaded = load_config(path)
     expected = CompanionConfig(**{**old_data, "cli_env": {}})  # codex_personal_api_key defaults to None
     assert loaded == expected
 
 
 def test_a_table_with_the_removed_judge_columns_loads_and_saves_with_the_digest_switch_off(tmp_path):
-    """A database written while the AI judge existed has its two columns and no digest_use_api: it must load,
-    read the new switch as off, and save again."""
+    """An older database has two columns that are not used any more, and no digest_use_api."""
     path = str(tmp_path / "session_registry.db")
     old_fields = [f for f in config_module._CONFIG_FIELDS if f != "digest_use_api"]
     columns = [*old_fields, "observe_llm_judge", "risk_judge_use_api"]
@@ -626,16 +561,8 @@ def test_a_table_with_the_removed_judge_columns_loads_and_saves_with_the_digest_
 
 
 def test_load_configs_own_default_parameter_points_at_the_shared_session_registry_path():
-    """R5/KTD2: load_config's `path` default is a literal default-argument
-    expression (`path: str = DEFAULT_SESSION_REGISTRY_PATH`), matching the
-    original JSON-era signature's exact style (`path: str =
-    DEFAULT_CONFIG_PATH`) - only which constant it points at changed. A
-    literal default-argument expression binds once, at function-definition
-    time (module import), so it can't be exercised via monkeypatch-then-
-    call-with-no-args the way session_registry.py's own Optional[str] =
-    None + body-level lookup can - this checks the actual bound default
-    value directly instead, which is what R5's "unchanged call shape,
-    changed default path" really requires."""
+    """A default argument is set when the module is imported, so no test can point it elsewhere and call load_config()
+    without a path. This looks at the default itself."""
     import inspect
 
     default = inspect.signature(load_config).parameters["path"].default

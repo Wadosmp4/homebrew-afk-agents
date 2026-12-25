@@ -1,10 +1,5 @@
-"""Tests for companion/digest.py - the real claude_agent_sdk.query() is
-never invoked here (that would spawn a real `claude` CLI subprocess);
-`generate_digest`'s `query_fn` parameter is injected with a fake async
-generator that yields the same message shapes the real SDK does. The
-direct-API fast path is exercised
-the same way, via an injected fake `api_client`.
-"""
+"""Tests for companion/digest.py. No `claude` and no API call: `query_fn` and `api_client` are fakes, and the fake query
+answers with the SDK's own message types."""
 from __future__ import annotations
 
 import asyncio
@@ -18,9 +13,7 @@ from companion import digest
 
 @pytest.fixture(autouse=True)
 def _reset_api_client_cache():
-    """get_api_client() caches its resolved client at module scope - reset
-    it before and after every test here so one test's state never leaks
-    into the next."""
+    """get_api_client() keeps its client for the whole process, so one test's client would be there for the next."""
     digest._api_client = None
     yield
     digest._api_client = None
@@ -104,7 +97,7 @@ async def test_an_empty_response_fails_closed_to_none():
 
 @pytest.mark.asyncio
 async def test_no_tools_are_offered_to_the_digest_session():
-    """This summarizes, it never acts."""
+    """A summary only reads what it is given."""
     captured = {}
 
     async def query_fn(*, prompt, options):
@@ -129,9 +122,7 @@ async def test_a_very_long_event_list_is_bounded_to_the_tail_in_the_prompt():
 
     await digest.generate_digest(long_events, query_fn=query_fn)
 
-    # The bound keeps the prompt from growing unbounded with session length -
-    # the earliest events (cmd-0) must be dropped in favor of the most
-    # recent ones (cmd-499), not the other way around.
+    # The prompt holds only so many events, and the latest ones matter most.
     assert "cmd-499" in captured["prompt"]
     assert "cmd-0" not in captured["prompt"]
 
@@ -172,15 +163,8 @@ async def test_without_an_api_client_argument_the_cli_subprocess_path_runs_as_be
 
 @pytest.mark.asyncio
 async def test_the_configured_cli_env_is_threaded_into_the_cli_subprocess_call(monkeypatch):
-    """fix(review): discovered via real-device testing - generate_digest's
-    ClaudeAgentOptions never carried an `env` at all, so its one-shot CLI
-    subprocess got none of _effective_cli_env()'s personal-account
-    CLAUDE_CODE_OAUTH_TOKEN override - it fell back to the CLI's own
-    default keychain session instead, which can be (and, live, was)
-    expired even though the same account's token works fine for a real
-    session's own connect(). "Catch me up" specifically failed with an
-    auth error while regular messaging worked, because only send_message's
-    path (SDKAdapter.connect) ever passed cli_env through."""
+    """The summary runs a `claude` of its own. On a personal account it needs the same token a session gets, or "Catch
+    me up" fails to log in while the sessions themselves work."""
     captured_env = {}
 
     async def _capturing_query(*, prompt, options):
@@ -198,9 +182,7 @@ async def test_the_configured_cli_env_is_threaded_into_the_cli_subprocess_call(m
 
 @pytest.mark.asyncio
 async def test_with_no_env_argument_the_cli_subprocess_still_gets_a_dict_never_none():
-    """Mirrors sdk_adapter.py's own CRITICAL regression coverage - the real
-    subprocess transport unconditionally dict-unpacks ClaudeAgentOptions.env
-    (**self._options.env); passing env=None would raise a TypeError."""
+    """The SDK unpacks `env` into the CLI's environment, so None would fail every summary."""
     captured_env = {}
 
     async def _capturing_query(*, prompt, options):
@@ -253,23 +235,20 @@ def test_get_api_client_returns_none_without_an_api_key(monkeypatch):
 
 
 def test_get_api_client_returns_none_when_anthropic_is_not_installed(monkeypatch):
-    # `anthropic` is an optional dependency, not installed in this project's
-    # own test environment: a key is set, but the package isn't there.
+    # `anthropic` is optional, and not installed where these tests run.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-fake-key")
     assert digest.get_api_client() is None
 
 
 def test_get_api_client_returns_the_cached_client_without_re_checking_the_environment(monkeypatch):
-    """Only a successful resolution is cached; seeding the cache exercises
-    the hit without constructing a real client (`anthropic` isn't installed
-    here)."""
+    """The client is put in place by hand, because `anthropic` is not installed where these tests run."""
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     sentinel = object()
     digest._api_client = sentinel
     assert digest.get_api_client() is sentinel
 
 
-# --- Cross-Session Digest plan (010), U1: compose_cross_session_digest --
+# --- compose_cross_session_digest -------------------------------------------
 
 _SAMPLE_SESSION_SUMMARIES = [
     {"device_label": "Vadym's MacBook Pro", "cwd": "/repo/app", "agent": "claude_code", "text": "Adding tests, all passing."},
@@ -327,9 +306,7 @@ async def test_compose_cross_session_digest_falls_back_to_query_fn_when_the_api_
 
 @pytest.mark.asyncio
 async def test_compose_cross_session_digest_with_an_empty_list_still_calls_through():
-    """No active sessions anywhere is a real (if unlikely) input the phone
-    could send - must not raise, same fail-closed contract as any other
-    input."""
+    """A phone with no session to report can still ask."""
     result = await digest.compose_cross_session_digest([], query_fn=_fake_query("Nothing active right now."))
 
     assert result == "Nothing active right now."

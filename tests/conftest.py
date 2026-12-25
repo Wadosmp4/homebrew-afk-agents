@@ -1,17 +1,8 @@
 """Shared fixtures for companion/tests/.
 
-Companion-Local Token Entry & SQLite Config plan: config.py's load_config()
-falls back to reading DEFAULT_CONFIG_PATH (the legacy config.json location)
-for one-time migration whenever the requested db has no config row yet -
-regardless of what `path` argument was actually passed in. Without this
-autouse fixture, any test that exercises that fallback (e.g. a "is this Mac
-already configured yet" check, or a "no config" error-guidance path) would
-silently read - and in the worst case, act on - this machine's own real
-companion config at ~/.config/afk-agents/config.json, which can
-mean a live network call using a real device token. Tests that want to
-exercise migration explicitly monkeypatch DEFAULT_CONFIG_PATH themselves
-afterward (see test_config.py), which safely overrides this default.
-"""
+load_config() imports ~/.config/afk-agents/config.json when the database it is given has no config, whatever `path` was
+asked for. So a test of a computer that is not set up yet would read the real login of this machine, and could use it on
+the network. The first fixture points that name elsewhere; a test of the import sets its own."""
 from __future__ import annotations
 
 import os

@@ -1,4 +1,4 @@
-"""Tests for companion/auto_approve.py - pure policy functions, no SDK/IO."""
+"""Tests for companion/auto_approve.py, which decides what needs no approval. No SDK and no session here."""
 from __future__ import annotations
 
 import pytest
@@ -205,15 +205,12 @@ def test_benign_bash_commands_are_not_denylisted(command):
 
 @pytest.mark.parametrize("command", ["cat .env.example", "cat .env.sample", "cat config/.env.template"])
 def test_env_example_style_files_are_not_denylisted(command):
-    """A false positive worth fixing at the pattern level: .env.example
-    (and .sample/.template/.dist) are ordinary, secret-free committed
-    files, not credentials."""
+    """These are ordinary files kept in git, with no secrets in them."""
     assert is_denylisted("Bash", {"command": command}) is False
 
 
 def test_writing_a_real_env_file_from_a_template_is_still_denylisted():
-    """The destination is a real secrets file, even though the source is
-    a template - the command still touches .env.local for real."""
+    """The command writes .env.local, a real one, although it reads a template."""
     assert is_denylisted("Bash", {"command": "cp .env.example .env.local"}) is True
 
 
@@ -242,8 +239,7 @@ def test_an_edit_inside_the_project_is_an_ordinary_one(tmp_path):
 
 
 def test_an_edit_with_no_known_cwd_fails_closed():
-    """No project scope to check "stays inside the project" against -
-    approving blind isn't an option, so this must still prompt."""
+    """Without a project folder there is nothing to check the path against."""
     assert is_ordinary_edit({"file_path": "/some/project/app.py"}, None) is False
 
 
@@ -354,7 +350,7 @@ def test_an_edit_with_no_file_path_is_not_ordinary(tmp_path):
     assert is_ordinary_edit(None, cwd=str(tmp_path)) is False
 
 
-# --- Code review fix: rm's GNU long-form flags -----------------------------
+# --- rm's long options ------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -370,7 +366,7 @@ def test_rm_long_form_flags_are_denylisted(command):
     assert is_denylisted("Bash", {"command": command}) is True
 
 
-# --- Code review fix: git checkout's short -f flag -------------------------
+# --- git checkout -f --------------------------------------------------------
 
 
 @pytest.mark.parametrize("command", ["git checkout -f main", "git checkout -f -- ."])
@@ -378,11 +374,8 @@ def test_git_checkout_short_force_flag_is_denylisted(command):
     assert is_denylisted("Bash", {"command": command}) is True
 
 
-# --- Code review fix: the "never reaches the judge" denylist guarantee now
-# covers Edit/Write/MultiEdit too, not just Bash - a sensitive-path or
-# outside-project edit is denylisted exactly when the rule-based policy
-# would have refused to auto-approve it (there's no gray area for edits
-# the way there is for Bash's allowlist). ----------------------------------
+# --- Edits that always ask --------------------------------------------------
+# A saved rule must not let one of these through either, so they count as denied and not only as not approved.
 
 
 @pytest.mark.parametrize("tool", ["Edit", "Write", "MultiEdit"])

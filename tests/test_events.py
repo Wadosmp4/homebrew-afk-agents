@@ -70,7 +70,7 @@ def test_event_roundtrips_through_dict():
     assert restored == event
 
 
-# --- U9: tool_result content truncation ----------------------------------
+# --- Shortening long tool results -------------------------------------------
 
 def test_truncate_short_string_content_is_unchanged():
     assert truncate_tool_result_content("short output") == "short output"
@@ -84,7 +84,7 @@ def test_truncate_long_string_content_is_marked():
     assert len(result) < len(long_text)
     assert result.startswith("x" * MAX_TOOL_RESULT_CONTENT_CHARS)
     assert "truncated" in result
-    assert str(len(long_text)) in result  # original size is disclosed
+    assert str(len(long_text)) in result  # says how long it was
 
 
 def test_truncate_list_of_blocks_only_truncates_long_text_blocks():

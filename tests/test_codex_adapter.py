@@ -1,13 +1,8 @@
 """Tests for companion/adapters/codex_adapter.py.
 
-The real `openai-codex` package is installed in this dev environment (used
-for the plan's own hands-on spike - see codex_adapter.py's module
-docstring), but no test here makes a real subprocess or network call: a
-fake client/thread/turn-handle stand in for AsyncCodex/AsyncThread/
-AsyncTurnHandle (mirroring test_sdk_adapter.py's FakeSDKClient
-convention), while every *event/notification shape* is a real
-openai_codex.models/generated dataclass - only the transport boundary is
-faked, matching that file's own module docstring rationale."""
+No Codex process and no network: a fake client, thread and turn stand in for AsyncCodex, AsyncThread and
+AsyncTurnHandle. The notifications they hand over are the real openai_codex types, so a change in those shows up
+here."""
 from __future__ import annotations
 
 import asyncio
@@ -51,18 +46,8 @@ _STOP = object()
 
 
 class FakeTurnHandle:
-    """Stands in for AsyncTurnHandle - stream() is the real surface
-    _drive_turn consumes; tests push notifications onto it directly,
-    the same way test_sdk_adapter.py's FakeSDKClient.push feeds
-    receive_messages().
-
-    Code-review fix: the real AsyncTurnHandle.stream() yields the SDK's own
-    Notification(method, payload) wrapper dataclass (see
-    openai_codex/api.py's stream(), which forwards next_turn_notification()'s
-    return value unchanged) - never the bare typed payload. push() wraps
-    whatever's given the same way, so tests exercise the real stream() shape
-    instead of one _drive_turn's isinstance checks could never see in
-    production."""
+    """Stands in for AsyncTurnHandle. A test pushes notifications, and stream() yields them as the SDK does: each inside
+    a Notification(method, payload), never bare."""
 
     def __init__(self):
         self._notifications: asyncio.Queue = asyncio.Queue()
@@ -133,14 +118,8 @@ class FakeThread:
 
 
 class FakeGlobalNotificationStream:
-    """Stands in for AsyncCodexClient (AsyncCodex's own internal `_client`
-    attribute) - _drain_account_notifications reaches
-    session.client._client.next_notification() directly, since AsyncCodex
-    itself exposes no public method for it (see that method's own
-    docstring). Blocks forever when nothing has been pushed, the same way
-    the real SDK's next_notification() blocks on an empty global
-    notification queue - so a test that never calls push() sees the drain
-    task sit idle rather than erroring or busy-looping."""
+    """Stands in for AsyncCodex's private `_client`, which _drain_account_notifications reads because AsyncCodex has no
+    public way to the account notifications. Like the real one, it waits for as long as there is nothing to read."""
 
     def __init__(self):
         self._notifications: asyncio.Queue = asyncio.Queue()
@@ -149,11 +128,7 @@ class FakeGlobalNotificationStream:
         self._notifications.put_nowait(notification)
 
     def push_error(self, exc: BaseException) -> None:
-        """Code-review fix (P2) test support: queues an exception to be
-        raised BY next_notification() itself (a transient SDK-level
-        failure), distinct from push()'s normal notification delivery -
-        exercises _drain_account_notifications's own retry-with-backoff
-        path rather than its separate notification-processing try/except."""
+        """Makes next_notification() itself fail, unlike push(), which delivers a notification."""
         self._notifications.put_nowait(exc)
 
     async def next_notification(self):
@@ -174,11 +149,7 @@ class FakeCodexClient:
         self.close_calls = 0
         self.raise_on_thread_start: Exception | None = None
         self.raise_on_close: Exception | None = None
-        # Own research finding (verified against the installed openai-codex
-        # 0.147.0 source, not assumed from the plan text): AsyncCodex's own
-        # internal attribute really is named `_client` and really does
-        # expose an async next_notification() - see codex_adapter.py's
-        # _drain_account_notifications docstring for the full citation.
+        # The name the real AsyncCodex uses (openai-codex 0.147.0).
         self._client = FakeGlobalNotificationStream()
 
     async def login_api_key(self, api_key: str) -> None:
@@ -201,15 +172,8 @@ class FakeCodexClient:
 
 @pytest.fixture
 async def adapter(monkeypatch):
-    """Mirrors test_sdk_adapter.py's own `adapter` fixture teardown - a
-    session connect()'d here but never explicitly disconnect()'d by the
-    test body would otherwise leave its stream_task running forever,
-    cancel()'d by nothing and awaited by no one, leaked until the
-    interpreter garbage-collects it at some later, unpredictable point
-    (surfacing as a misattributed "Task was destroyed but it is pending!"
-    warning against whatever unrelated test happens to be running then -
-    this was the root cause of a run of test_daemon.py flakiness this
-    fixture's missing teardown was silently contributing to)."""
+    """Ends the sessions a test leaves open. Their tasks run for ever otherwise, and are reported as "Task was destroyed
+    but it is pending!" in some later, unrelated test."""
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     clients: dict[str, FakeCodexClient] = {}
 
@@ -253,13 +217,8 @@ async def test_connect_emits_session_started_with_agent_codex(adapter):
 
 @pytest.mark.asyncio
 async def test_connect_includes_model_and_sandbox_in_session_started(adapter):
-    """code-review finding: unlike SDKAdapter's own session_started (which
-    carries model/permission_mode), CodexAdapter's originally didn't - the
-    dashboard's derivedModel/derivedSandbox both read the latest of
-    session_started or a live session_model/session_sandbox event, so a
-    freshly created Codex session with a non-default model/sandbox showed
-    "Default"/"Workspace write" until some later live change fired its own
-    event."""
+    """The phone shows both from session_started until a later change arrives. Without them here it would show the
+    defaults for a session started with something else."""
     await adapter.connect("s1", cwd="/repo", model="gpt-5.2-codex", sandbox="full_access")
 
     events = adapter.subscribe("s1")
@@ -284,9 +243,7 @@ async def test_connect_with_no_model_or_sandbox_emits_session_started_with_both_
 
 @pytest.mark.asyncio
 async def test_send_message_reports_a_tool_call_event_shaped_like_claude_codes(adapter):
-    """Covers AE2: a command-execution item started notification becomes a
-    tool_call event identically shaped (tool/input/tool_use_id) to a
-    Claude Code tool_call event."""
+    """The phone shows a command from either agent the same way, so the event has to look like Claude's."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -383,12 +340,7 @@ def _collab_spawn_item(status: CollabAgentToolCallStatus, **overrides) -> Collab
 
 @pytest.mark.asyncio
 async def test_a_spawn_agent_collab_call_reports_a_tool_call_event_shaped_like_claudes_task_tool(adapter):
-    """Same "same flow as Claude" convention as the other item-type tests
-    above: a Codex subagent dispatch (collabAgentToolCall/spawnAgent) is
-    reported using the literal tool name "Task", identically to
-    claude_agent_sdk's own Task-tool dispatch, so mobile's existing
-    rendering (mobile/lib/toolDescriptions.ts's "Running subagent") applies
-    with no Codex-specific mobile code."""
+    """Claude's name for starting a subagent, which mobile/lib/toolDescriptions.ts shows as "Running subagent"."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -443,10 +395,7 @@ async def test_a_failed_spawn_agent_call_reports_an_error_tool_result(adapter):
 
 @pytest.mark.asyncio
 async def test_a_non_spawn_collab_agent_call_is_not_reported_as_a_new_tool_call(adapter):
-    """R3 (see _is_spawn_subagent_call's own docstring): sendInput/
-    resumeAgent/wait/closeAgent are management calls on an already-running
-    subagent, not new dispatches - they must not each generate their own
-    "Running subagent" bubble."""
+    """`wait` and the like manage a subagent that already runs. Shown the same way, each would look like another one."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -540,7 +489,7 @@ async def test_disconnect_closes_the_client_and_is_active_reflects_it(adapter):
 
     client = adapter._test_clients["latest"]
     assert client.closed is True
-    assert adapter.is_active("s1") is None  # unknown after disconnect, same as SDKAdapter's own contract
+    assert adapter.is_active("s1") is None  # unknown once ended, as in SDKAdapter
     assert adapter.discover_sessions() == []
 
 
@@ -573,12 +522,8 @@ async def test_respond_to_permission_is_unsupported(adapter):
 
 @pytest.mark.asyncio
 async def test_set_session_auto_approve_returns_false_not_unsupported_operation(adapter):
-    """Not part of AdapterProtocol (see base.py's own comment) - kept for
-    parity with ObserveAdapter's own method of this name. False is its
-    "no-op, nothing to apply" signal, matching ObserveAdapter's own
-    convention for an unknown session_id, rather than UnsupportedOperation
-    (there's no per-session auto-approve for Codex to actually set, only
-    the coarse, thread-level ApprovalMode)."""
+    """Codex has no auto-approve per session. False says that nothing was applied, as ObserveAdapter does for a session
+    it does not have."""
     await adapter.connect("s1", cwd="/repo")
 
     result = adapter.set_session_auto_approve("s1", auto_approve=True)
@@ -588,11 +533,7 @@ async def test_set_session_auto_approve_returns_false_not_unsupported_operation(
 
 @pytest.mark.asyncio
 async def test_connect_logs_in_with_an_api_key_when_one_is_configured(adapter):
-    """Codex Agent Integration plan (002), U2 (PKTD3): connect() now takes
-    an explicit, caller-resolved api_key instead of reading OPENAI_API_KEY
-    out of this process's own environment - the daemon is the one place
-    that resolves codex_active_account/codex_personal_api_key into this
-    parameter (personal mode: test scenario 4)."""
+    """The key comes from the daemon, which knows the account in use, and not from this process's environment."""
     await adapter.connect("s1", cwd="/repo", api_key="sk-codex-test")
 
     client = adapter._test_clients["latest"]
@@ -601,8 +542,6 @@ async def test_connect_logs_in_with_an_api_key_when_one_is_configured(adapter):
 
 @pytest.mark.asyncio
 async def test_connect_skips_login_with_no_api_key_configured(adapter):
-    """"vscode" mode (test scenario 3): no api_key passed at all means
-    login_api_key is never called - the default, unchanged behavior."""
     await adapter.connect("s1", cwd="/repo")
 
     client = adapter._test_clients["latest"]
@@ -611,23 +550,19 @@ async def test_connect_skips_login_with_no_api_key_configured(adapter):
 
 @pytest.mark.asyncio
 async def test_connect_skips_login_when_api_key_is_explicitly_none(adapter):
-    """Same as the no-argument case above, but for a caller (the daemon,
-    under "vscode" mode) that passes api_key=None explicitly rather than
-    omitting it - both must be equally inert."""
+    """What the daemon passes when the computer's own Codex login is in use."""
     await adapter.connect("s1", cwd="/repo", api_key=None)
 
     client = adapter._test_clients["latest"]
     assert client.logged_in_with is None
 
 
-# --- Code-review fixes ---------------------------------------------------
+# --- Turns, interrupts and failures -----------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_a_normal_turn_completion_reports_waiting_for_input(adapter):
-    """Covers P0 fix: TurnCompletedNotification previously fell through
-    unhandled, so a phone never learned an ordinary Codex turn had
-    finished."""
+    """Without it the phone would show the turn as still working."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -644,10 +579,7 @@ async def test_a_normal_turn_completion_reports_waiting_for_input(adapter):
 
 @pytest.mark.asyncio
 async def test_interrupt_is_a_clean_noop_when_the_session_is_already_gone(adapter):
-    """Covers P2 fix: interrupt() must not reintroduce the raising-_get()
-    KeyError SDKAdapter's own equivalent regression test exists to pin -
-    a Cancel racing an already-completed End Session must be a silent
-    no-op, not an exception."""
+    """The person can tap Cancel just as the session ends. Nothing is left to stop then."""
     await adapter.connect("s1", cwd="/repo")
     await adapter.disconnect("s1")
 
@@ -656,8 +588,7 @@ async def test_interrupt_is_a_clean_noop_when_the_session_is_already_gone(adapte
 
 @pytest.mark.asyncio
 async def test_disconnect_still_ends_the_session_when_client_close_raises(adapter):
-    """Covers P1 fix: a failing client.close() must not skip session.end(),
-    or nothing ever emits session_ended and subscribers hang."""
+    """Without session_ended the phone would go on showing the session, and its subscribers would wait for ever."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -673,8 +604,7 @@ async def test_disconnect_still_ends_the_session_when_client_close_raises(adapte
 
 @pytest.mark.asyncio
 async def test_send_message_reports_an_error_event_when_turn_start_fails(adapter):
-    """Covers P1 fix: a thread.turn() failure must not vanish silently
-    after the message already shows as sent."""
+    """The message already shows as sent, so the phone has to hear that it was not taken."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -866,7 +796,6 @@ async def test_a_failed_turn_without_an_error_of_its_own_still_says_why(adapter)
 
 @pytest.mark.asyncio
 async def test_compact_reports_an_error_event_on_failure_instead_of_raising(adapter):
-    """Covers P2 fix: compact() previously had zero error handling."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -883,8 +812,7 @@ async def test_compact_reports_an_error_event_on_failure_instead_of_raising(adap
 
 @pytest.mark.asyncio
 async def test_connect_closes_the_client_and_reraises_when_thread_start_fails(adapter):
-    """Covers P2 fix: a failed thread_start() previously leaked the
-    already-constructed client with nothing left to close it."""
+    """Nothing else holds the client at that point, so its process would be left running."""
     clients: dict[str, FakeCodexClient] = {}
 
     def factory():
@@ -903,9 +831,6 @@ async def test_connect_closes_the_client_and_reraises_when_thread_start_fails(ad
 
 @pytest.mark.asyncio
 async def test_unsupported_operation_reasons_differ_between_adapters():
-    """Covers maintainability fix: UnsupportedOperation is now shared from
-    base.py (no duplicate class), with each adapter passing its own
-    explicit reason rather than relying on a class-level default."""
     from companion.adapters.observe_adapter import ObserveAdapter
 
     observe_result = await ObserveAdapter().send_message("s1", "hi")
@@ -917,18 +842,13 @@ async def test_unsupported_operation_reasons_differ_between_adapters():
     assert codex_result.reason == "not supported for Codex sessions"
 
 
-# --- Codex Model & Sandbox Config plan (2026-08-27-001), U1 --------------
+# --- Model and sandbox ------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_connect_converts_sandbox_wire_string_to_enum_by_name(adapter):
-    """The SDK's real Sandbox enum values are hyphenated
-    ("workspace-write") while this app's wire strings are the underscored
-    member names ("workspace_write") - a value-based Sandbox(value) lookup
-    raises ValueError for every valid wire string. This asserts the exact
-    enum member reached thread_start(), so a regression back to
-    value-based lookup fails the test rather than passing on a
-    coincidentally-equal string."""
+    """The phone sends the member's name ("workspace_write"), while the SDK's own value has a hyphen
+    ("workspace-write"). A lookup by value would refuse every valid choice."""
     await adapter.connect("s1", cwd="/repo", sandbox="workspace_write")
 
     client = adapter._test_clients["latest"]
@@ -969,8 +889,7 @@ async def test_set_session_sandbox_applies_starting_with_the_next_send_message(a
 
 @pytest.mark.asyncio
 async def test_connect_with_an_unrecognized_sandbox_string_raises_and_propagates(adapter):
-    """Fails closed at the daemon.py layer (start_session's existing outer
-    exception handler) - not silently swallowed inside connect()."""
+    """A session must not start with a sandbox other than the one asked for."""
     with pytest.raises(KeyError):
         await adapter.connect("s1", cwd="/repo", sandbox="not-a-real-value")
 
@@ -988,13 +907,7 @@ async def test_set_session_sandbox_with_an_unrecognized_string_returns_false_and
 
 @pytest.mark.asyncio
 async def test_set_session_sandbox_with_none_returns_false_and_leaves_sandbox_unchanged(adapter):
-    """code-review finding: the simplify pass's shared _sandbox_from_wire()
-    helper returns None (no exception) for a None input - correct for
-    connect()'s own "no sandbox requested" semantics, but set_session_sandbox
-    must still fail closed for None here (matching the unrecognized-string
-    case above), not silently clear session.sandbox to None and report
-    success - that would be a fail-open regression on a safety-relevant
-    control the next turn() call would inherit."""
+    """Taken as "no sandbox asked for", None would send the next turn without the limit the user had set."""
     await adapter.connect("s1", cwd="/repo", sandbox="read_only")
 
     result = adapter.set_session_sandbox("s1", None)
@@ -1020,9 +933,7 @@ async def test_set_session_sandbox_against_an_unknown_session_id_returns_false(a
 
 @pytest.mark.asyncio
 async def test_connect_with_no_model_or_sandbox_still_calls_turn_with_both_none(adapter):
-    """Regression: a session connected with neither param set keeps today's
-    behavior - turn() is still called, now explicitly carrying
-    model=None, sandbox=None rather than omitting the kwargs."""
+    """None leaves the choice to Codex."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -1061,15 +972,12 @@ async def test_set_session_sandbox_emits_a_session_sandbox_event(adapter):
     assert event.data["sandbox"] == "full_access"
 
 
-# --- Code-review fixes (2026-08 audit) ------------------------------------
+# --- Starting, cancelling and ending at the same time -----------------------
 
 
 @pytest.mark.asyncio
 async def test_connect_raises_when_a_session_id_is_already_connected(adapter):
-    """P1 fix: unlike SDKAdapter.connect() (which raises ValueError if
-    session_id in self._sessions), this previously just overwrote the
-    dict entry outright - orphaning the previous session's client/thread
-    (never closed) and leaking its stream_task if one was in flight."""
+    """Taking the id again would lose the first session's client, with nothing left to close it."""
     await adapter.connect("s1", cwd="/repo")
 
     with pytest.raises(ValueError):
@@ -1078,11 +986,7 @@ async def test_connect_raises_when_a_session_id_is_already_connected(adapter):
 
 @pytest.mark.asyncio
 async def test_a_cancel_arriving_while_a_turn_is_still_starting_is_not_missed(adapter):
-    """P2 fix: session.current_turn wasn't reassigned until after
-    `await session.thread.turn(...)` resolved in send_message(), so a
-    Cancel tapped while that call was still in flight saw the previous
-    (already-finished or None) current_turn and missed the newly-starting
-    turn entirely."""
+    """The turn is only known once `thread.turn()` has answered. A Cancel before that has to be kept for it."""
     await adapter.connect("s1", cwd="/repo")
     thread = adapter._test_clients["latest"].threads[0]
 
@@ -1100,8 +1004,7 @@ async def test_a_cancel_arriving_while_a_turn_is_still_starting_is_not_missed(ad
     send_task = asyncio.create_task(adapter.send_message("s1", "hello"))
     await asyncio.wait_for(turn_started.wait(), timeout=1)
 
-    # Cancel tapped while thread.turn() is still in flight, before
-    # session.current_turn is ever assigned to the newly-starting turn.
+    # thread.turn() has not answered yet.
     await adapter.interrupt("s1")
 
     release_turn.set()
@@ -1177,11 +1080,8 @@ async def test_a_turn_that_starts_after_its_session_ended_gets_no_reader(adapter
 
 @pytest.mark.asyncio
 async def test_disconnect_does_not_hang_past_the_timeout_when_interrupt_and_close_hang(adapter, monkeypatch):
-    """P2 fix: current_turn.interrupt()/client.close() had no bound at
-    all, unlike sdk_adapter.py's consistently-bounded live-control
-    requests - an unresponsive subprocess against either call used to hang
-    disconnect() (and therefore disconnect_all() at daemon shutdown)
-    indefinitely."""
+    """A Codex process that no longer answers must not hold up the end of a session, and with it the daemon's
+    shutdown."""
     from companion.adapters import codex_adapter as codex_adapter_module
 
     monkeypatch.setattr(codex_adapter_module, "_DISCONNECT_CALL_TIMEOUT_SECONDS", 0.05)
@@ -1210,8 +1110,6 @@ async def test_disconnect_does_not_hang_past_the_timeout_when_interrupt_and_clos
 
 @pytest.mark.asyncio
 async def test_disconnect_all_cleans_up_multiple_sessions_including_one_with_an_in_flight_turn(monkeypatch):
-    """P1 gap (also called out by a prior review): disconnect_all() had
-    zero test coverage at all."""
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     created_clients: list[FakeCodexClient] = []
 
@@ -1225,8 +1123,7 @@ async def test_disconnect_all_cleans_up_multiple_sessions_including_one_with_an_
     await a.connect("s2", cwd="/repo2")
     await a.connect("s3", cwd="/repo3")
 
-    # s2 has an in-flight turn (and therefore a live stream_task) at the
-    # moment of shutdown.
+    # s2 is in the middle of a turn, so it has a stream task to stop.
     await a.send_message("s2", "hello")
     await _begun(created_clients[1].threads[0].turns[0])
 
@@ -1243,17 +1140,13 @@ async def test_disconnect_all_cleans_up_multiple_sessions_including_one_with_an_
         assert a.is_active(session_id) is None
 
 
-# --- Multi-Agent Adapter plan (009), U1: rate-limit signal parity --------
+# --- Usage limits -----------------------------------------------------------
 
 
 def _rate_limits_notification(
     *, primary_used_percent: int, resets_at: int = 1700000000, rate_limit_reached_type=None
 ) -> Notification:
-    """Builds the real wrapper shape next_notification() actually returns
-    (confirmed directly against the installed openai-codex 0.147.0 source -
-    see codex_adapter.py's _drain_account_notifications docstring): a
-    Notification(method, payload) dataclass, not the bare
-    AccountRateLimitsUpdatedNotification the plan's own text assumed."""
+    """A usage reading as next_notification() returns it, inside a Notification."""
     window = RateLimitWindow(usedPercent=primary_used_percent, resetsAt=resets_at)
     snapshot = RateLimitSnapshot(primary=window, rateLimitReachedType=rate_limit_reached_type)
     payload = AccountRateLimitsUpdatedNotification(rateLimits=snapshot)
@@ -1262,9 +1155,7 @@ def _rate_limits_notification(
 
 @pytest.mark.asyncio
 async def test_an_approaching_used_percent_emits_a_rate_limit_event_with_allowed_warning_status(adapter):
-    """KTD1: used_percent >= 85 (with no rate_limit_reached_type) maps onto
-    the approaching-equivalent status Claude sessions call
-    "allowed_warning"."""
+    """Codex gives only a percentage. From 85 % on it becomes the status Claude calls "allowed_warning"."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -1282,8 +1173,7 @@ async def test_an_approaching_used_percent_emits_a_rate_limit_event_with_allowed
 
 @pytest.mark.asyncio
 async def test_used_percent_at_100_emits_a_rate_limit_event_with_rejected_status(adapter):
-    """KTD1: used_percent >= 100 maps onto the hard-limit-equivalent status
-    Claude sessions call "rejected"."""
+    """At 100 % it becomes the status Claude calls "rejected"."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -1298,10 +1188,7 @@ async def test_used_percent_at_100_emits_a_rate_limit_event_with_rejected_status
 
 @pytest.mark.asyncio
 async def test_a_rate_limit_reached_type_below_100_used_percent_still_emits_rejected_status(adapter):
-    """KTD1 explicitly also treats rate_limit_reached_type being set as a
-    hard-limit signal, independent of used_percent - Codex can report a
-    hard stop for reasons other than the percentage itself hitting 100
-    (e.g. workspace credits depleted)."""
+    """Codex can stop for other reasons than the percentage, such as a workspace whose credits are used up."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -1320,10 +1207,7 @@ async def test_a_rate_limit_reached_type_below_100_used_percent_still_emits_reje
 
 @pytest.mark.asyncio
 async def test_used_percent_below_the_approaching_threshold_reports_allowed(adapter):
-    """Below both thresholds (and no rate_limit_reached_type), status stays
-    "allowed" - a snapshot update still reaches the phone (so the dashboard
-    reflects the real reading, same as Claude's own non-transition
-    readings), it just doesn't offer a handoff."""
+    """A normal reading is sent too: the phone shows it, and it ends an earlier warning."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -1352,12 +1236,8 @@ async def test_a_usage_reading_is_sent_only_when_it_changes(adapter):
 
 @pytest.mark.asyncio
 async def test_a_usage_limit_exceeded_error_notification_emits_both_rate_limit_and_error(adapter):
-    """R1's hard usage/budget-rejection case: alongside the existing generic
-    "error" event (not instead of it, per KTD1), a "rate_limit" event with
-    a rejected status is also emitted - the rate_limit event must arrive
-    first, since subscribe() stops forwarding this session's events once it
-    yields a typed "error" (see _drive_turn's own comment on that
-    ordering)."""
+    """Codex reports a used-up limit as an error of the turn. The phone needs the error, and the daemon needs the
+    "rejected" reading to offer the other agent."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -1380,11 +1260,7 @@ async def test_a_usage_limit_exceeded_error_notification_emits_both_rate_limit_a
     rate_limit_event = await asyncio.wait_for(events.__anext__(), timeout=1)
     assert rate_limit_event.type == "rate_limit"
     assert rate_limit_event.data["status"] == "rejected"
-    # Code-review fix (P2): rate_limit_type=None was silently dropped by
-    # every known consumer (daemon.py's _handle_rate_limit_reading and
-    # SessionDashboardScreen.tsx's rate_limit handler both gate on a truthy
-    # value) - a real sentinel type is required for this emission to have
-    # any observable effect at all.
+    # The error names no window. It gets this name, because the daemon and the phone ignore a reading that has none.
     assert rate_limit_event.data["rate_limit_type"] == "usage_limit"
 
     error_event = await asyncio.wait_for(events.__anext__(), timeout=1)
@@ -1394,8 +1270,6 @@ async def test_a_usage_limit_exceeded_error_notification_emits_both_rate_limit_a
 
 @pytest.mark.asyncio
 async def test_a_session_budget_exceeded_error_notification_also_emits_a_rate_limit_event(adapter):
-    """R1 names both usage_limit_exceeded and session_budget_exceeded as
-    triggers for the same rejected-equivalent rate_limit event."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -1423,9 +1297,7 @@ async def test_a_session_budget_exceeded_error_notification_also_emits_a_rate_li
 
 @pytest.mark.asyncio
 async def test_a_context_window_exceeded_error_notification_emits_no_rate_limit_event(adapter):
-    """Scope note: context_window_exceeded is a per-turn context overflow,
-    not a usage/quota condition - behavior must stay exactly as it is
-    today (only the existing generic "error" event, no new "rate_limit")."""
+    """A full context window is about this one conversation, not about the account's usage."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -1452,8 +1324,8 @@ async def test_a_context_window_exceeded_error_notification_emits_no_rate_limit_
 
 @pytest.mark.asyncio
 async def test_a_subscription_outlives_an_error_and_ends_after_what_is_behind_the_end(adapter):
-    """An error is a failed turn, and the session goes on. The end of the session is the end of the subscription, but the
-    daemon may have added an event in answer to one just before it."""
+    """An error is a failed turn, and the session goes on. The end of the session is the end of the subscription, but
+    the daemon may have added an event in answer to one just before it."""
     await adapter.connect("s1", cwd="/repo")
     session = adapter._sessions["s1"]
     session.emit("error", message="boom")
@@ -1511,14 +1383,8 @@ async def test_a_session_whose_end_was_already_sent_leaves_nothing_behind(adapte
 
 @pytest.mark.asyncio
 async def test_disconnect_cancels_the_notification_drain_task_cleanly(adapter):
-    """Matches stream_task's own existing teardown convention: the
-    notification-drain task loops forever (nothing ever completes it on
-    its own, unlike stream_task's turn-scoped stream), so disconnect() must
-    cancel and await it - not merely cancel() it and move on, which would
-    leave it pending past this test's own event-loop teardown (surfacing
-    as a misattributed "Task was destroyed but it is pending!" warning
-    against whatever test runs next - see the `adapter` fixture's own
-    docstring for this exact failure mode)."""
+    """This task never ends by itself. disconnect() has to cancel and await it, or it is still pending when the event
+    loop closes."""
     await adapter.connect("s1", cwd="/repo")
     session = adapter._sessions["s1"]
     notification_task = session.notification_task
@@ -1532,11 +1398,7 @@ async def test_disconnect_cancels_the_notification_drain_task_cleanly(adapter):
 
 @pytest.mark.asyncio
 async def test_a_transient_drain_failure_recovers_instead_of_permanently_ending_the_task(adapter, monkeypatch):
-    """Code-review fix (P2): a single non-cancellation exception from
-    next_notification() itself (e.g. a transient blip against the
-    documented-unstable private SDK attribute) must not permanently end
-    Codex rate-limit visibility for the rest of the session - the drain
-    loop retries and a subsequent real notification is still processed."""
+    """One failed read must not end the usage readings for the rest of the session."""
     from companion.adapters import codex_adapter as codex_adapter_module
 
     monkeypatch.setattr(codex_adapter_module, "_DRAIN_RETRY_BASE_DELAY_SECONDS", 0.001)
@@ -1555,14 +1417,12 @@ async def test_a_transient_drain_failure_recovers_instead_of_permanently_ending_
     assert rate_limit_event.data["status"] == "allowed_warning"
 
     session = adapter._sessions["s1"]
-    assert not session.notification_task.done()  # still alive, not permanently ended
+    assert not session.notification_task.done()  # still reading
 
 
 @pytest.mark.asyncio
 async def test_the_drain_gives_up_after_exhausting_consecutive_failure_retries(adapter, monkeypatch):
-    """The retry-with-backoff loop isn't infinite - a truly persistent
-    failure (e.g. the private SDK attribute genuinely disappearing) must
-    still end the task eventually rather than busy-looping forever."""
+    """A failure that stays (the SDK's private attribute is gone, say) must not be retried for ever."""
     from companion.adapters import codex_adapter as codex_adapter_module
 
     monkeypatch.setattr(codex_adapter_module, "_DRAIN_RETRY_BASE_DELAY_SECONDS", 0.001)
@@ -1577,7 +1437,7 @@ async def test_the_drain_gives_up_after_exhausting_consecutive_failure_retries(a
     session = adapter._sessions["s1"]
     await asyncio.wait_for(_wait_until_done(session.notification_task), timeout=1)
     assert session.notification_task.done()
-    assert not session.notification_task.cancelled()  # gave up cleanly, wasn't cancelled from outside
+    assert not session.notification_task.cancelled()  # it ended by itself
 
 
 async def _wait_until_done(task) -> None:
@@ -1587,12 +1447,8 @@ async def _wait_until_done(task) -> None:
 
 @pytest.mark.asyncio
 async def test_a_turn_error_mid_subagent_produces_a_synthetic_error_tool_result_for_the_still_open_item(adapter):
-    """P2 fix (prior review, previously unapplied): Codex's own 'Task'
-    tool-call aliasing deliberately doesn't emit a task_update, so if a
-    Codex turn errors between a subagent's start and completion
-    notifications, nothing else was ever emitting the compensating
-    tool_result - the mobile transcript showed a permanently 'running'
-    bubble with no cancel affordance."""
+    """Codex sends no end for a subagent whose turn has failed. Without one from here the phone would show it as running
+    for good."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
@@ -1612,10 +1468,7 @@ async def test_a_turn_error_mid_subagent_produces_a_synthetic_error_tool_result_
         ErrorNotification(error=TurnError(message="rate limited"), threadId="t1", turnId="turn-1", willRetry=False)
     )
 
-    # The synthetic tool_result must be forwarded *before* "error" -
-    # subscribe() stops yielding anything for this session as soon as it
-    # sees a typed "error" event, so emitting the closing tool_result
-    # afterward would queue it somewhere no live subscriber ever sees it.
+    # The result comes first, then the error that ends the turn.
     synthetic_result = await asyncio.wait_for(events.__anext__(), timeout=1)
     assert synthetic_result.type == "tool_result"
     assert synthetic_result.data["tool_use_id"] == "item-4"

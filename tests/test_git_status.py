@@ -1,6 +1,4 @@
-"""Tests for companion/git_status.py (U10, R16) against a real git repo
-fixture - no mocking of `git` itself, per the plan's own test scenarios.
-"""
+"""Tests for companion/git_status.py, against real git repositories."""
 from __future__ import annotations
 
 import asyncio
@@ -131,7 +129,7 @@ def test_diff_for_a_binary_file_reports_binary_without_a_text_diff(repo):
     assert diff.diff is None
 
 
-# --- get_file_content (Quick-Edit Changed Files plan, U1) -------------------
+# --- get_file_content -------------------------------------------------------
 
 
 def test_get_file_content_for_a_real_changed_file_returns_its_exact_current_content(repo):
@@ -145,9 +143,7 @@ def test_get_file_content_for_a_real_changed_file_returns_its_exact_current_cont
 
 
 def test_get_file_content_matches_a_changed_files_relative_path_against_git_status(repo):
-    """Covers KTD1: regression-guards the absolute-vs-relative bug found in
-    doc review - a real changed file, addressed the normal way a mobile
-    client would (a cwd-relative path), must be readable."""
+    """The phone names a file by its path below the session's folder."""
     nested = repo / "src" / "app.py"
     nested.parent.mkdir()
     nested.write_text("print('new')\n")
@@ -261,7 +257,7 @@ def test_get_file_content_rejects_a_file_git_status_reports_as_deleted(repo):
     assert result.content is None
 
 
-# --- write_session_file (Quick-Edit Changed Files plan, U2) -----------------
+# --- write_session_file -----------------------------------------------------
 
 
 def test_write_session_file_succeeds_when_on_disk_content_matches_previous_content(repo):
@@ -342,16 +338,10 @@ def test_write_session_file_refuses_new_content_over_the_size_limit(repo):
     assert result.reason == "too_large"
     assert (repo / "committed.txt").read_text() == "original\n"
 def test_get_file_content_reports_read_failed_for_a_non_utf8_file_instead_of_crashing(repo):
-    """code-review finding (P1): a changed file with non-UTF-8 bytes but no
-    NUL byte isn't caught by get_diff's binary heuristic (which looks for
-    "Binary files" / a NUL byte in the diff output), so it reaches the
-    `open(..., encoding="utf-8")` read - which must raise UnicodeDecodeError
-    caught here (not left to propagate uncaught) and reported the same way
-    any other unreadable file is."""
+    """A text file in another encoding has no NUL byte, so it does not count as binary. Reading it as UTF-8 then fails,
+    and the phone has to be told."""
     target = repo / "latin1.txt"
-    # 0xe9 is 'é' in latin-1 but not a valid UTF-8 continuation byte on its
-    # own - and contains no NUL byte, so get_diff's binary heuristic won't
-    # flag it.
+    # "é" in Latin-1, which is no valid UTF-8, and has no NUL byte.
     target.write_bytes(b"caf\xe9\n")
     _git(repo, "add", "latin1.txt")
 
@@ -732,7 +722,7 @@ def test_a_switch_never_discards_work_even_when_asked_in_an_option_like_name(rep
 
 
 
-# --- found by attacking it: unusual repositories -------------------------------------------------------------
+# --- unusual repositories ------------------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -834,7 +824,7 @@ def test_a_session_folder_below_the_repo_root_reads_and_diffs_relative_to_it(rep
     assert get_file_content(session, "../root_only.txt").reason == "path_escape"
 
 
-# --- found by attacking it: size limits ----------------------------------------------------------------------
+# --- size limits ---------------------------------------------------------------------------------------------
 
 
 def test_a_flood_of_untracked_files_is_capped_and_tracked_changes_still_come_first(repo, monkeypatch):
@@ -883,7 +873,7 @@ def test_a_small_diff_is_not_marked_cut(repo):
     assert get_diff(str(repo), "committed.txt").truncated is False
 
 
-# --- found by attacking it: switching ------------------------------------------------------------------------
+# --- switching: unusual names and states ---------------------------------------------------------------------
 
 
 def _hook(repo, body):

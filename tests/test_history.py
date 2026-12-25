@@ -1,7 +1,4 @@
-"""Tests for companion/history.py against real transcript fixtures - no
-mocking of file I/O, per the project's convention for git_status.py's and
-projects.py's tests.
-"""
+"""Tests for companion/history.py, with real transcript files."""
 from __future__ import annotations
 
 import json
@@ -123,9 +120,7 @@ def test_list_project_sessions_finds_transcripts_matching_the_given_cwd(tmp_path
 
 
 def test_list_project_sessions_finds_cwd_past_a_large_early_entry(tmp_path):
-    """Same regression as companion/projects.py's identical case: a large
-    early entry with no cwd must not push the real cwd-bearing line past
-    the scan window."""
+    """A transcript can begin with a long line that names no folder, so the search goes by lines and not by bytes."""
     projects_dir = tmp_path / "claude-projects"
     project_dir = projects_dir / "-a"
     project_dir.mkdir(parents=True)
@@ -189,11 +184,7 @@ def test_list_project_sessions_orders_newest_first(tmp_path):
 
 
 def test_last_modified_at_uses_the_transcripts_own_last_timestamp_not_file_mtime(tmp_path):
-    """Regression test: a real session's "last used" time reading wrong -
-    the filesystem's mtime can be skewed by anything that touches the file
-    without real new conversation content (backups, sync tools, etc.), so
-    it must not be the primary signal when the transcript's own last
-    recorded activity timestamp is available and parseable."""
+    """A backup or a sync tool can change the file's own time without anything new in the conversation."""
     import os
     import time
 
@@ -206,8 +197,7 @@ def test_last_modified_at_uses_the_transcripts_own_last_timestamp_not_file_mtime
             {"type": "assistant", "timestamp": "2026-08-01T10:05:00.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]}},
         ],
     )
-    # Simulate a filesystem mtime that has drifted far from the real
-    # conversation activity - e.g. a backup tool touching the file.
+    # As when such a tool has touched the file.
     stale_mtime = time.time() - 3600 * 24 * 30
     os.utime(transcript, (stale_mtime, stale_mtime))
 
@@ -237,9 +227,8 @@ def test_last_modified_at_falls_back_to_file_mtime_with_no_parseable_timestamp(t
 
 
 def test_last_modified_at_finds_the_last_timestamp_past_a_large_entry_near_the_tail(tmp_path, monkeypatch):
-    """Mirrors the existing cwd-scan regression test's shape, but for the
-    tail-scan: a large entry sitting near (but not at) the very end must
-    not push the real last timestamp outside the scanned window."""
+    """Only the end of the file is read, and here that starts in the middle of a long line. The whole line after it must
+    still be found."""
     import companion.history as history_module
 
     monkeypatch.setattr(history_module, "_TAIL_SCAN_BYTES", 200)
@@ -258,28 +247,22 @@ def test_last_modified_at_finds_the_last_timestamp_past_a_large_entry_near_the_t
 
 
 def test_list_project_sessions_matches_cwd_through_a_symlink(tmp_path):
-    """Regression test: a real session vanishing from history purely from
-    a path-string mismatch, not any real absence of history. The real
-    `claude` CLI subprocess resolves symlinks before writing `cwd` into
-    its transcript (confirmed empirically - macOS's own /tmp resolves to
-    /private/tmp), but a caller here may still be holding the unresolved
-    form (e.g. whatever path the phone originally sent to start the
-    session) - a raw string comparison would silently drop a real,
-    matching session."""
+    """The CLI writes the resolved folder into the transcript (on macOS /tmp becomes /private/tmp), while the phone can
+    ask with the path it knows. Compared as they are, the two would differ, and the session would be missing from the
+    history."""
     projects_dir = tmp_path / "claude-projects"
     real_dir = tmp_path / "real-project"
     real_dir.mkdir()
     symlinked_dir = tmp_path / "project-via-symlink"
     symlinked_dir.symlink_to(real_dir)
 
-    # The transcript records the *resolved* cwd, same as the real
-    # subprocess does.
+    # As the CLI writes it.
     _write_transcript(
         projects_dir / "-a" / "session-1.jsonl",
         [{"type": "user", "cwd": str(real_dir), "message": {"role": "user", "content": "hi"}}],
     )
 
-    # The caller passes the *unresolved* (symlinked) form.
+    # As the phone asks for it.
     found = list_project_sessions(str(symlinked_dir), str(projects_dir))
 
     assert [s.session_id for s in found] == ["session-1"]
@@ -367,9 +350,7 @@ def test_read_session_history_skips_unparseable_lines(tmp_path):
 
 
 def test_read_session_history_computes_duration_ms_for_tool_results(tmp_path):
-    """Regression test: tool_started_at was populated on tool_use but
-    never read back - every historical tool_result silently had no
-    duration_ms, unlike the live observe/SDK adapters' equivalent events."""
+    """The phone shows how long a command took, for past sessions as for running ones."""
     projects_dir = tmp_path / "claude-projects"
     _write_transcript(
         projects_dir / "-a" / "session-1.jsonl",
