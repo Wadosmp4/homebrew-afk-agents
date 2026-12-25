@@ -1044,12 +1044,19 @@ class _Session:
         # and lets stop_task() below give it something real to cancel.
         elif isinstance(message, TaskStartedMessage):
             self._task_started(message.task_id)
+            started_fields = {}
+            # claude-agent-sdk is allowed from 0.2.0, whose task-start message has no task_type; the key is left out
+            # rather than sent as a null placeholder.
+            task_type = getattr(message, "task_type", None)
+            if task_type is not None:
+                started_fields["task_type"] = task_type
             self.emit(
                 "task_update",
                 phase="started",
                 task_id=message.task_id,
                 description=message.description,
                 tool_use_id=message.tool_use_id,
+                **started_fields,
             )
         elif isinstance(message, TaskProgressMessage):
             self.last_task_report = monotonic()

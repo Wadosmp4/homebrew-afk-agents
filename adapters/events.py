@@ -110,7 +110,10 @@ EVENT_TYPES = frozenset(
         # TaskNotificationMessage) - `phase` discriminates which of those
         # four this came from; `status` (when present) is one of
         # claude_agent_sdk's own pending/running/paused/completed/failed/
-        # killed/stopped values. ObserveAdapter/CodexAdapter never emit
+        # killed/stopped values. The "started" phase also carries
+        # `task_type` (the SDK's own kind string for the task) when the
+        # SDK reports one; the key is absent otherwise, never null.
+        # ObserveAdapter/CodexAdapter never emit
         # this - neither drives a session through a client with its own
         # stop_task() control request to report on.
         "task_update",

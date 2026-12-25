@@ -885,6 +885,104 @@ async def test_task_started_message_produces_a_task_update_event(adapter):
 
 
 @pytest.mark.asyncio
+async def test_task_started_forwards_the_task_type_when_the_sdk_reports_one(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    client.push(
+        TaskStartedMessage(
+            subtype="task_started",
+            data={},
+            task_id="task-1",
+            description="npm test",
+            uuid="u1",
+            session_id="s1",
+            tool_use_id="tool-1",
+            task_type="local_bash",
+        )
+    )
+    event = await events.__anext__()
+    assert event.data["task_type"] == "local_bash"
+    # The fields an older phone reads are unchanged.
+    assert event.data["phase"] == "started"
+    assert event.data["task_id"] == "task-1"
+    assert event.data["description"] == "npm test"
+    assert event.data["tool_use_id"] == "tool-1"
+
+
+@pytest.mark.asyncio
+async def test_task_started_without_a_task_type_sends_no_task_type_key(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    client.push(_task_started("task-1"))
+    event = await events.__anext__()
+    assert event.data["phase"] == "started"
+    assert "task_type" not in event.data
+
+
+@pytest.mark.asyncio
+async def test_task_started_from_an_sdk_whose_message_lacks_task_type_does_not_raise(adapter):
+    """claude-agent-sdk is allowed from 0.2.0, whose task-start message has no task_type attribute at all."""
+
+    class OldSdkTaskStarted(TaskStartedMessage):
+        def __getattribute__(self, name):
+            if name == "task_type":
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    client.push(
+        OldSdkTaskStarted(
+            subtype="task_started", data={}, task_id="task-1", description="Reviewing", uuid="u1",
+            session_id="s1", tool_use_id="tool-1",
+        )
+    )
+    event = await events.__anext__()
+    assert event.data["phase"] == "started"
+    assert event.data["task_id"] == "task-1"
+    assert "task_type" not in event.data
+
+
+@pytest.mark.asyncio
+async def test_task_progress_still_feeds_the_rate_limit_estimator_after_a_typed_start(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+
+    recorded = []
+    adapter._rate_limit_estimator.record_task_usage = lambda task_id, usage: recorded.append((task_id, usage))
+
+    client.push(
+        TaskStartedMessage(
+            subtype="task_started", data={}, task_id="task-1", description="Reviewing", uuid="u1",
+            session_id="s1", tool_use_id="tool-1", task_type="local_agent",
+        )
+    )
+    client.push(
+        TaskProgressMessage(
+            subtype="task_progress", data={}, task_id="task-1", description="Still reviewing",
+            usage={"total_tokens": 100, "tool_uses": 3, "duration_ms": 5000}, uuid="u2",
+            session_id="s1", tool_use_id="tool-1",
+        )
+    )
+    started = await events.__anext__()
+    progress = await events.__anext__()
+    assert started.data["task_type"] == "local_agent"
+    assert "task_type" not in progress.data
+    assert recorded == [("task-1", {"total_tokens": 100, "tool_uses": 3, "duration_ms": 5000})]
+
+
+@pytest.mark.asyncio
 async def test_task_progress_message_produces_a_task_update_event(adapter):
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
