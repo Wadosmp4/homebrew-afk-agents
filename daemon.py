@@ -272,6 +272,8 @@ class CompanionDaemon:
         # for why these must be torn down on disconnect, not left to
         # discover their own dead socket.
         self._forwarding: dict[str, asyncio.Task] = {}
+        # Sessions being started and not noted yet, whose events are not forwarded until they are.
+        self._starting: set[str] = set()
         # session_id -> which adapter object owns the entry above - lets
         # _watch_active_sessions detect and correct the one case where the
         # wrong adapter won a session_id's forwarder slot (see that
@@ -751,33 +753,38 @@ class CompanionDaemon:
         sandbox: Optional[str] = None,
         client_request_id: Optional[str] = None,
     ) -> str:
-        """Mints a session id, connects the chosen agent's adapter (via `_session_starters`), spawns its event
-        forwarder on `ws`, records the resolved cwd as a recent project, and (Claude sessions only) upserts a
-        session_registry row. Returns the new session id. Shared by the `start_session` action and the
-        agent-limit handoff, so there is one copy of the sequence. Callers must have validated `agent` against
-        `_session_starters`. Raises whatever the adapter's connect raises, deliberately: each caller decides how
-        to surface it (the action reports it to the phone; the handoff reports a failed result with a reason)."""
+        """Starts a session with the chosen agent, notes it on this computer and begins forwarding its events. Returns its
+        id. Shared by the `start_session` action and the agent-limit handoff, so there is one copy of the sequence.
+        Callers must have validated `agent` against `_session_starters`. Raises whatever the adapter's connect raises,
+        deliberately: each caller decides how to surface it (the action reports it to the phone; the handoff reports a
+        failed result with a reason)."""
         session_id = str(uuid4())
-        adapter = await self._session_starters[agent](
-            session_id,
-            cwd=cwd,
-            model=model,
-            permission_mode=permission_mode,
-            sandbox=sandbox,
-            client_request_id=client_request_id,
-        )
+        # The phone hears of the session only once it is noted: a change of its mode, or its end, would otherwise find
+        # nothing to change, and the note made after it would undo it.
+        self._starting.add(session_id)
+        try:
+            adapter = await self._session_starters[agent](
+                session_id,
+                cwd=cwd,
+                model=model,
+                permission_mode=permission_mode,
+                sandbox=sandbox,
+                client_request_id=client_request_id,
+            )
+            resolved_cwd = adapter.get_cwd(session_id)
+            if resolved_cwd:
+                try:
+                    await self._record_started_session(session_id, adapter, resolved_cwd, model, permission_mode)
+                except (OSError, ValueError, sqlite3.Error):
+                    # The session runs, so it must not be reported as failed over what is only noted for later.
+                    logger.exception("could not note the start of session %s", session_id)
+        finally:
+            self._starting.discard(session_id)
         # Starting takes seconds, and the connection may have been replaced meanwhile. Between two of them the session
         # waits: the next connection forwards it from its first event.
         connection = self._connection_for(ws)
         if connection is not None:
             self._spawn_forwarder(connection, adapter, session_id)
-        resolved_cwd = adapter.get_cwd(session_id)
-        if resolved_cwd:
-            try:
-                await self._record_started_session(session_id, adapter, resolved_cwd, model, permission_mode)
-            except (OSError, ValueError, sqlite3.Error):
-                # The session runs, so it must not be reported as failed over what is only noted for later.
-                logger.exception("could not note the start of session %s", session_id)
         return session_id
 
     async def _record_started_session(
@@ -1060,6 +1067,8 @@ class CompanionDaemon:
             authoritative_ids = set(self.sdk_adapter.discover_sessions()) | set(self.codex_adapter.discover_sessions())
             for adapter in self.adapters:
                 for session_id in adapter.discover_sessions():
+                    if session_id in self._starting and adapter is not self.observe_adapter:
+                        continue
                     if session_id in authoritative_ids:
                         if adapter is self.observe_adapter:
                             # The same conversation, read from its transcript as well: kept, it would wait in memory

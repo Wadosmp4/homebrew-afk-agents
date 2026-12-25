@@ -2857,6 +2857,31 @@ async def test_start_session_records_the_resolved_cwd_as_recent(running_daemon, 
 
 
 @pytest.mark.asyncio
+async def test_the_phone_hears_of_a_session_only_once_it_is_noted(running_daemon, phone_token, monkeypatch):
+    """What the phone does with it at once has to find it: a changed permission mode would be forgotten for a later
+    resume, and an end would be overwritten by a note that says it runs. The loop that looks for sessions nobody
+    forwards must not be faster either, so the note takes several of its rounds here."""
+    daemon, port, _fake_clients = running_daemon
+    daemon.config.observe_scan_interval = 0.02
+    upsert = session_registry.upsert_session
+
+    def slow_upsert(*args, **kwargs):
+        time.sleep(0.3)
+        upsert(*args, **kwargs)
+
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        monkeypatch.setattr(session_registry, "upsert_session", slow_upsert)
+        await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
+        started = await phone.next_event()
+        assert started["type"] == "session_started"
+        assert session_registry.get_session(started["session_id"], daemon.session_registry_path) is not None
+        assert not daemon._starting
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
 async def test_a_session_that_ended_while_it_was_starting_is_not_noted_as_running(running_daemon):
     daemon, _port, _fake_clients = running_daemon
     await daemon._record_started_session("ended-already", daemon.sdk_adapter, "/tmp/some-repo", None, None)
@@ -2879,10 +2904,8 @@ async def test_a_session_that_runs_is_not_reported_as_failed_when_noting_it_fail
         # The next thing the phone hears is about its message, not that the start failed.
         await phone.send_action({"kind": "send_message", "session_id": started["session_id"], "text": "hello"})
         assert (await phone.next_event())["type"] == "user_message"
-        # And the session can still be resumed after a restart. That is noted beside the events the phone gets.
-        await _wait_until(
-            lambda: session_registry.get_session(started["session_id"], daemon.session_registry_path) is not None
-        )
+        # And the session can still be resumed after a restart.
+        assert session_registry.get_session(started["session_id"], daemon.session_registry_path) is not None
     finally:
         await phone.close()
 
@@ -3000,8 +3023,6 @@ async def test_starting_a_codex_session_never_creates_a_session_registry_row(
         started = await phone.next_event()
         codex_session_id = started["session_id"]
 
-        # Noting the folder comes after the place where a row would be written.
-        await _wait_until(lambda: os.path.exists(daemon.recents_path))
         assert session_registry.get_session(codex_session_id, daemon.session_registry_path) is None
     finally:
         await phone.close()
@@ -5778,7 +5799,6 @@ async def test_a_session_whose_end_could_not_be_written_is_still_over_on_this_co
     try:
         await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
         session_id = (await phone.next_event())["session_id"]
-        await _wait_until(lambda: session_registry.get_session(session_id, daemon.session_registry_path) is not None)
         send = daemon._send_event
 
         async def write_fails(ws, event):
