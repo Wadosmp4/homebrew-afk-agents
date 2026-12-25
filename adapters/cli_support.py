@@ -1,0 +1,130 @@
+"""What the `claude` a session is about to run can do, read from its version number.
+
+Version is the only thing to go by: an option hidden from `--help` cannot be looked up, `claude --unknown --version`
+still exits 0, and a real start with an option the CLI does not know ends the process.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Optional
+
+import claude_agent_sdk
+from claude_agent_sdk import CLIConnectionError, ProcessError
+
+logger = logging.getLogger(__name__)
+
+# The CLI bundled with claude-agent-sdk 0.2.134, the release the Homebrew formula pins. Older ones may not know the
+# option.
+MIN_THOUGHT_SUMMARY_VERSION = (2, 1, 226)
+
+# Current models return empty thinking unless the CLI is asked for summaries. Passed as a plain option because the
+# SDK's own `thinking` setting would also pick the model's thinking mode.
+THOUGHT_SUMMARY_ARGS: Mapping[str, Optional[str]] = {"thinking-display": "summarized"}
+
+# A session's start waits for this. `claude --version` answers in well under a second; one that takes longer than
+# this is treated as unreadable.
+VERSION_TIMEOUT_SECONDS = 3.0
+
+# How the SDK words a write to a process that is already gone. It raises the same CLIConnectionError for a CLI or
+# working directory that is missing, where nothing ran at all, so the type alone does not tell them apart.
+_WRITE_TO_EXITED_PROCESS = ("Cannot write to ", "Failed to write to process stdin")
+
+
+def _bundled_cli() -> Path:
+    return Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+
+
+def _fallback_locations() -> list[Path]:
+    home = Path.home()
+    return [
+        home / ".npm-global/bin/claude",
+        Path("/usr/local/bin/claude"),
+        home / ".local/bin/claude",
+        home / "node_modules/.bin/claude",
+        home / ".yarn/bin/claude",
+        home / ".claude/local/claude",
+    ]
+
+
+def _find_installed_cli() -> Optional[str]:
+    """The `claude` the SDK starts when it bundles none and none is configured, in its own order (`_find_cli` in its
+    subprocess transport). The fixed folders matter: a companion started by launchd has a PATH without them."""
+    return shutil.which("claude") or next((str(p) for p in _fallback_locations() if p.is_file()), None)
+
+
+def _resolve_configured_cli(cli_path: str, env: Mapping[str, str], cwd: Optional[str]) -> Optional[str]:
+    """The file a configured `cli_path` starts: a bare name is looked up on the session's PATH, and a relative path
+    is taken from the session's folder, because that is where the process is started."""
+    if os.path.dirname(cli_path):
+        return os.path.join(cwd or os.getcwd(), cli_path)
+    return shutil.which(cli_path, path=env.get("PATH"))
+
+
+def _read_version(cli: str, env: Mapping[str, str]) -> Optional[tuple[int, ...]]:
+    result = subprocess.run(
+        [cli, "--version"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        timeout=VERSION_TIMEOUT_SECONDS,
+    )
+    match = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", result.stdout.decode("utf-8", "replace"))
+    if result.returncode != 0 or match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+class ThoughtSummarySupport:
+    """Answers whether the `claude` a session will run can be asked for thought summaries. Blocking: call it from a
+    thread. Never raises; anything that keeps the version from being read counts as "no"."""
+
+    def __init__(self) -> None:
+        # Keyed by the real file and its modification time. `claude` is usually a link that `claude update` moves to
+        # a new file, so the link's own path would keep answering for the old version.
+        self._versions: dict[tuple[str, int], tuple[int, ...]] = {}
+
+    def __call__(self, cli_path: Optional[str], session_env: Mapping[str, str], cwd: Optional[str]) -> bool:
+        try:
+            version = self._version(cli_path, session_env, cwd)
+        except Exception as exc:
+            logger.info("could not read the version of claude (%s)", type(exc).__name__)
+            return False
+        return version is not None and version >= MIN_THOUGHT_SUMMARY_VERSION
+
+    def _version(
+        self, cli_path: Optional[str], session_env: Mapping[str, str], cwd: Optional[str]
+    ) -> Optional[tuple[int, ...]]:
+        # The SDK drops CLAUDECODE as well, so the CLI does not take itself for one nested in another session.
+        env = {**{k: v for k, v in os.environ.items() if k != "CLAUDECODE"}, **session_env}
+        if cli_path is not None:
+            cli = _resolve_configured_cli(cli_path, env, cwd)
+        elif _bundled_cli().is_file():
+            return MIN_THOUGHT_SUMMARY_VERSION
+        else:
+            cli = _find_installed_cli()
+        if cli is None:
+            return None
+        real_path = os.path.realpath(cli)
+        key = (real_path, os.stat(real_path).st_mtime_ns)
+        if key not in self._versions:
+            version = _read_version(cli, env)
+            if version is None:
+                # Not remembered: a machine too busy to answer once would go without summaries until a restart.
+                return None
+            self._versions[key] = version
+        return self._versions[key]
+
+
+def exited_before_answering(exc: BaseException) -> bool:
+    """Whether a failed connect means the CLI process ran and exited, as it does on an option it does not know. Which
+    error comes depends on whether the SDK was reading from the process or still writing to it when it went."""
+    if isinstance(exc, ProcessError):
+        return True
+    return isinstance(exc, CLIConnectionError) and str(exc).startswith(_WRITE_TO_EXITED_PROCESS)

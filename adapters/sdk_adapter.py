@@ -21,6 +21,7 @@ import re
 import stat
 import warnings
 from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from typing import Any, Optional
@@ -64,11 +65,15 @@ from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
 from ..session_registry import DEFAULT_SESSION_REGISTRY_PATH
 from .base import cancel_and_wait, drain_session_events
+from .cli_support import THOUGHT_SUMMARY_ARGS, ThoughtSummarySupport, exited_before_answering
 from .events import Event, EventSequencer, truncate_tool_result_content
 
 logger = logging.getLogger(__name__)
 
 ClientFactory = Callable[[ClaudeAgentOptions], Any]
+# (cli_path, the session's environment, its working directory) -> whether that CLI takes THOUGHT_SUMMARY_ARGS. Called
+# from a thread.
+SummarySupportCheck = Callable[[Optional[str], dict[str, str], Optional[str]], bool]
 
 # code-review finding: set_session_permission_mode/set_session_model's own
 # control-request awaits had no bound - an unresponsive CLI subprocess would
@@ -80,6 +85,10 @@ ClientFactory = Callable[[ClaudeAgentOptions], Any]
 # The tools Accept edits mode allows without asking.
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 _LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS = 10.0
+
+# A CLI that does not know an option exits while reading its arguments. One that ran longer than this before exiting
+# failed for another reason, and starting it again would only double the wait.
+_IMMEDIATE_EXIT_SECONDS = 10.0
 
 # The in-process MCP server every session gets, and the name the CLI knows its one tool by. Listed in
 # `allowed_tools` so the CLI runs it without asking: the tool asks itself, through the session's own permission
@@ -172,7 +181,12 @@ class SDKAdapter:
         permission_rules_path: Optional[str] = None,
         session_attachments_dir: Optional[Callable[[str], Path]] = None,
         attachments: Optional[AttachmentStore] = None,
+        supports_thought_summaries: Optional[SummarySupportCheck] = None,
     ):
+        # A substituted client runs no CLI, so by default there is none whose version could be asked for.
+        if supports_thought_summaries is None and client_factory is None:
+            supports_thought_summaries = ThoughtSummarySupport()
+        self._supports_thought_summaries = supports_thought_summaries
         self._client_factory: ClientFactory = client_factory or (lambda options: ClaudeSDKClient(options))
         self._default_cwd = os.path.realpath(cwd) if cwd else None
         # Where "always allow in this project" rules are kept. None turns rule matching off (tests that don't
@@ -284,6 +298,10 @@ class SDKAdapter:
         if self.attachments is not None:
             mcp_servers[AFK_SERVER] = session.afk_server()
             allowed_tools.append(SEND_TO_PHONE_TOOL)
+        extra_args = await self._thought_summary_args(cli_path, cli_env, session.cwd)
+        if self._sessions.get(session_id) is not session:
+            logger.info("session %s was ended before its CLI was started", session_id)
+            return
         options = ClaudeAgentOptions(
             cwd=session.cwd,
             add_dirs=add_dirs,
@@ -308,11 +326,11 @@ class SDKAdapter:
             session_id=session_id if resume is None else None,
             cli_path=cli_path,
             env=cli_env,
+            extra_args=extra_args,
         )
-        session.client = self._client_factory(options)
         session.on_cli_too_old = lambda: self._release_old_cli(session)
 
-        await session.client.connect(session.prompt_stream())
+        await self._start_client(session, options)
         # Code-review fix (P3, narrow race): a concurrently-dispatched
         # disconnect() (daemon.py dispatches every phone action as its own
         # unordered asyncio.create_task, same race set_session_permission_
@@ -355,6 +373,50 @@ class SDKAdapter:
         # ends; a resumed session can already be far into its window. Its own task: the CLI answers this
         # control request on its own time, and the conversation must not wait on it.
         session.context_task = asyncio.create_task(session._emit_context_usage())
+
+    async def _thought_summary_args(
+        self, cli_path: Optional[str], cli_env: dict[str, str], cwd: Optional[str]
+    ) -> dict[str, Optional[str]]:
+        if self._supports_thought_summaries is None:
+            return {}
+        try:
+            supported = await asyncio.to_thread(self._supports_thought_summaries, cli_path, cli_env, cwd)
+        except Exception:
+            logger.warning("could not check whether claude supports thought summaries", exc_info=True)
+            return {}
+        return dict(THOUGHT_SUMMARY_ARGS) if supported else {}
+
+    async def _start_client(self, session: "_Session", options: ClaudeAgentOptions) -> None:
+        """Connects `session` to a new CLI process. One that exits at once when asked for thought summaries is started
+        again without them: a version number is only a good guess at what a CLI accepts, and a session must not fail
+        over an extra.
+
+        The session stays registered in between, so a message sent meanwhile waits in its queue for the second
+        process instead of being lost."""
+        session.client = self._client_factory(options)
+        started_at = monotonic()
+        try:
+            await session.client.connect(session.prompt_stream())
+            return
+        except Exception as exc:
+            if (
+                not options.extra_args
+                or not exited_before_answering(exc)
+                or monotonic() - started_at >= _IMMEDIATE_EXIT_SECONDS
+                or self._sessions.get(session.session_id) is not session
+            ):
+                raise
+            logger.warning(
+                "claude exited at once for %s (%s) - starting it again without thought summaries",
+                session.session_id,
+                str(exc).partition("\n")[0],
+            )
+        with contextlib.suppress(Exception):
+            await session.client.disconnect()
+        if self._sessions.get(session.session_id) is not session:
+            return  # ended while the first process was being let go; connect() backs out
+        session.client = self._client_factory(replace(options, extra_args={}))
+        await session.client.connect(session.prompt_stream())
 
     async def send_message(self, session_id: str, text: str, attachments: Sequence[IncomingFile] = ()) -> None:
         session = self._get(session_id)
@@ -549,7 +611,9 @@ class SDKAdapter:
         # take 5-15 s (it gets 5 s to finish on its own, then SIGTERM, then SIGKILL, and one busy with a turn or
         # tools does not exit on its own), so that is not waited on before telling the phone.
         session.end("disconnected")
-        await session.client.disconnect()
+        # None while connect() is still preparing the start; it sees the session is gone and starts nothing.
+        if session.client is not None:
+            await session.client.disconnect()
 
     def _release_old_cli(self, session: "_Session") -> None:
         """Lets go of a session whose `claude` process is too old for its model, without ending the session. That

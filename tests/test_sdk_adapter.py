@@ -12,12 +12,17 @@ real contract.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import sys
+import threading
 
 import pytest
 from claude_agent_sdk import (
     AssistantMessage,
     CLIConnectionError,
+    CLINotFoundError,
+    ProcessError,
     RateLimitEvent,
     RateLimitInfo,
     ResultMessage,
@@ -32,6 +37,7 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
+from companion.adapters import sdk_adapter as sdk_adapter_module
 from companion.adapters.sdk_adapter import (
     MAX_THOUGHT_TEXT_CHARS,
     SDKAdapter,
@@ -2474,3 +2480,262 @@ async def test_any_other_failed_turn_keeps_its_session_and_its_own_text(adapter)
     assert error.data["message"] == "API Error: 500 overloaded"
     assert adapter.discover_sessions() == ["s1"]
     assert not client.disconnected
+
+
+# Thought summaries: asked for with a CLI option only new enough versions know, and never at the cost of the session.
+
+_SUMMARY_ARGS = {"thinking-display": "summarized"}
+
+# Speaks just enough of the CLI's protocol for the real SDK client to connect, and notes every start's arguments.
+_STUB_CLI = """#!{python}
+import json, sys
+args = sys.argv[1:]
+if args in (["-v"], ["--version"]):
+    print({version!r})
+    sys.exit(0)
+with open({log!r}, "a") as f:
+    f.write(json.dumps(args) + "\\n")
+if {rejects!r} and "--thinking-display" in args:
+    sys.stderr.write("error: unknown option '--thinking-display'\\n")
+    sys.exit(1)
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("type") == "control_request":
+        response = {{"subtype": "success", "request_id": message["request_id"], "response": {{}}}}
+        print(json.dumps({{"type": "control_response", "response": response}}), flush=True)
+"""
+
+
+class _StubCli:
+    def __init__(self, folder, version="2.1.226 (Claude Code)", rejects=False):
+        self._log = folder / "starts.log"
+        self.path = str(folder / "claude")
+        with open(self.path, "w") as f:
+            f.write(_STUB_CLI.format(python=sys.executable, version=version, log=str(self._log), rejects=rejects))
+        (folder / "claude").chmod(0o755)
+
+    @property
+    def starts(self) -> list[list[str]]:
+        return [json.loads(line) for line in self._log.read_text().splitlines()]
+
+
+def _option(args: list[str], name: str):
+    """The value given as `--name value` or `--name=value`; the SDK uses both forms."""
+    for arg in args:
+        if arg.startswith(f"{name}="):
+            return arg.split("=", 1)[1]
+    return args[args.index(name) + 1] if name in args else None
+
+
+@pytest.fixture
+async def real_client_adapter():
+    """Drives the real SDK client; every test passes `cli_path`, so only its stub is ever run."""
+    a = SDKAdapter()
+    yield a
+    await a.disconnect_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [None, "s1"])
+async def test_a_new_enough_cli_is_asked_for_thought_summaries(real_client_adapter, tmp_path, resume):
+    cli = _StubCli(tmp_path)
+    await real_client_adapter.connect("s1", cli_path=cli.path, resume=resume)
+
+    (args,) = cli.starts
+    assert _option(args, "--thinking-display") == "summarized"
+    assert _option(args, "--resume") == resume
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2.1.225 (Claude Code)", "no version here"])
+async def test_an_old_or_unreadable_cli_starts_without_the_option(real_client_adapter, tmp_path, version):
+    cli = _StubCli(tmp_path, version=version, rejects=True)
+    await real_client_adapter.connect("s1", cli_path=cli.path)
+
+    (args,) = cli.starts
+    assert "--thinking-display" not in args
+    assert real_client_adapter.is_active("s1") is True
+
+
+@pytest.mark.asyncio
+async def test_asking_for_summaries_leaves_model_mode_and_thinking_alone(real_client_adapter, tmp_path):
+    cli = _StubCli(tmp_path)
+    await real_client_adapter.connect("s1", cli_path=cli.path, model="claude-opus-5", permission_mode="plan")
+    await real_client_adapter.connect("s2", cli_path=cli.path)
+
+    chosen, defaults = cli.starts
+    assert (_option(chosen, "--model"), _option(chosen, "--permission-mode")) == ("claude-opus-5", "plan")
+    assert "--model" not in defaults and "--permission-mode" not in defaults
+    for args in cli.starts:
+        assert "--thinking" not in args and "--max-thinking-tokens" not in args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [None, "s1"])
+async def test_a_cli_that_rejects_the_option_is_started_again_without_it(
+    real_client_adapter, tmp_path, caplog, resume
+):
+    cli = _StubCli(tmp_path, rejects=True)
+    with caplog.at_level(logging.WARNING, logger="companion.adapters.sdk_adapter"):
+        await real_client_adapter.connect("s1", cli_path=cli.path, model="claude-opus-5", resume=resume)
+
+    first, second = cli.starts
+    assert "--thinking-display" in first and "--thinking-display" not in second
+    assert _option(second, "--model") == "claude-opus-5"
+    assert _option(second, "--resume") == resume
+    assert real_client_adapter.is_active("s1") is True
+    event, _gen = await _next_event(real_client_adapter, "s1")
+    assert event.type == "session_started"
+    assert "without thought summaries" in caplog.text
+
+
+def _failing_adapter(*errors, supported=True):
+    """An adapter whose Nth client fails to connect with the Nth error (None connects)."""
+    clients: list[FakeSDKClient] = []
+
+    class Client(FakeSDKClient):
+        async def connect(self, prompt=None) -> None:
+            error = errors[clients.index(self)]
+            if error is not None:
+                raise error
+            await super().connect(prompt)
+
+    def factory(options):
+        clients.append(Client(options))
+        return clients[-1]
+
+    return SDKAdapter(client_factory=factory, supports_thought_summaries=lambda *_: supported), clients
+
+
+def _exited() -> ProcessError:
+    return ProcessError("Command failed with exit code 1", exit_code=1)
+
+
+@pytest.mark.asyncio
+async def test_the_retry_lets_go_of_the_failed_client_and_keeps_what_was_sent_meanwhile():
+    a, clients = _failing_adapter(_exited(), None)
+    connecting = asyncio.create_task(a.connect("s1"))
+    await asyncio.sleep(0)
+    await a.send_message("s1", "hello")
+    await asyncio.wait_for(connecting, timeout=1)
+
+    assert [c.options.extra_args for c in clients] == [_SUMMARY_ARGS, {}]
+    assert [c.disconnected for c in clients] == [True, False]
+    sent = await asyncio.wait_for(clients[1].connected_prompt.__anext__(), timeout=1)
+    assert sent["message"]["content"] == "hello"
+    await a.disconnect_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        Exception("Control request timeout: initialize"),
+        CLINotFoundError("Claude Code not found at: /x"),
+        CLIConnectionError("Working directory does not exist: /x"),
+    ],
+)
+async def test_a_start_that_fails_for_another_reason_is_not_retried(error):
+    a, clients = _failing_adapter(error, None)
+    with pytest.raises(type(error), match=str(error)):
+        await a.connect("s1")
+    assert len(clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cli_that_exits_only_after_a_long_wait_is_not_retried(monkeypatch):
+    monkeypatch.setattr(sdk_adapter_module, "_IMMEDIATE_EXIT_SECONDS", 0.0)
+    a, clients = _failing_adapter(_exited(), None)
+    with pytest.raises(ProcessError):
+        await a.connect("s1")
+    assert len(clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_exit_without_the_option_is_not_retried():
+    a, clients = _failing_adapter(_exited(), None, supported=False)
+    with pytest.raises(ProcessError):
+        await a.connect("s1")
+    assert len(clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_second_exit_is_final():
+    a, clients = _failing_adapter(_exited(), _exited(), None)
+    with pytest.raises(ProcessError):
+        await a.connect("s1")
+    assert len(clients) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_while_its_first_start_fails_is_not_started_again():
+    clients = []
+
+    class EndedMeanwhile(FakeSDKClient):
+        async def connect(self, prompt=None) -> None:
+            await a.disconnect("s1")
+            raise _exited()
+
+    def factory(options):
+        clients.append(EndedMeanwhile(options))
+        return clients[-1]
+
+    a = SDKAdapter(client_factory=factory, supports_thought_summaries=lambda *_: True)
+    with pytest.raises(ProcessError):
+        await a.connect("s1")
+    assert len(clients) == 1
+    assert a.discover_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_while_the_cli_version_is_read_never_starts_a_cli():
+    """Also shows the read leaves the event loop free: the end is handled while it is still going on."""
+    reading, finish = threading.Event(), threading.Event()
+    clients = []
+
+    def slow_check(*_):
+        reading.set()
+        finish.wait(timeout=5)
+        return True
+
+    def factory(options):
+        clients.append(FakeSDKClient(options))
+        return clients[-1]
+
+    a = SDKAdapter(client_factory=factory, supports_thought_summaries=slow_check)
+    connecting = asyncio.create_task(a.connect("s1"))
+    try:
+        assert await asyncio.to_thread(reading.wait, 2)
+        await a.disconnect("s1")
+    finally:
+        finish.set()
+    await asyncio.wait_for(connecting, timeout=1)
+    assert clients == []
+    assert a.discover_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_a_version_check_that_raises_does_not_fail_the_session():
+    def broken(*_):
+        raise RuntimeError("no idea")
+
+    clients = []
+
+    def factory(options):
+        clients.append(FakeSDKClient(options))
+        return clients[-1]
+
+    a = SDKAdapter(client_factory=factory, supports_thought_summaries=broken)
+    await a.connect("s1")
+    assert clients[0].options.extra_args == {}
+    await a.disconnect_all()
+
+
+@pytest.mark.asyncio
+async def test_a_substituted_client_never_has_the_installed_cli_asked_for_its_version(adapter, monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("ran the installed claude")
+
+    monkeypatch.setattr("companion.adapters.cli_support.subprocess.run", forbidden)
+    await adapter.connect("s1")
+    assert adapter._test_clients["latest"].options.extra_args == {}
