@@ -16,7 +16,9 @@ session's own working directory (a symlink that leaves it is refused) and never 
 from __future__ import annotations
 
 import concurrent.futures
+import difflib
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from typing import Optional
@@ -43,24 +45,19 @@ _NON_GIT_SKIPPED_NAMES = frozenset(
 
 
 def _run_git(cwd: str, *args: str, timeout: float = 10) -> subprocess.CompletedProcess:
+    """Runs git in `cwd`. Raises `subprocess.TimeoutExpired`, or `OSError` when the folder is gone.
+
+    `status` and `diff` normally save what they learn about the files, which holds the index lock for a moment: a
+    commit the agent or the user makes just then fails with "index.lock: File exists". The two settings keep these
+    reads from taking it.
+
+    Output is decoded with `errors="replace"`: a diff carries a file's own bytes, which need not be UTF-8."""
     return subprocess.run(
-        ["git", *args],
+        ["git", "-c", "diff.autoRefreshIndex=false", *args],
         cwd=cwd,
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         capture_output=True,
         text=True,
-        # code-review finding (P1, follow-on from the get_file_content/
-        # write_session_file UnicodeDecodeError fix below): `text=True`
-        # decodes stdout/stderr with the strict error handler by default -
-        # a tracked file with non-UTF-8 bytes (get_diff's own diff output
-        # embeds the file's actual content) would otherwise raise
-        # UnicodeDecodeError straight out of subprocess.run, before
-        # get_file_content's own binary check ever gets a chance to run,
-        # let alone reach the open() call its except clause now covers.
-        # `errors="replace"` keeps this call in the same "never raises for
-        # file content, only for real OSError-shaped failures" contract
-        # every other caller here already relies on - a decode-mangled
-        # diff is still readable enough for the "Binary files"/binary-byte
-        # heuristics that consume it.
         errors="replace",
         timeout=timeout,
     )
@@ -312,6 +309,13 @@ class GitDiff:
         }
 
 
+# The user's own settings must not decide the format: a diff tool such as difftastic, or forced colours, would send the
+# phone something that is not a unified diff.
+_PLAIN_DIFF = ("--no-ext-diff", "--no-textconv", "--no-color")
+# Git's own line for a binary file. The file's text cannot look like it: in a diff every line of it is prefixed.
+_BINARY_FILE = re.compile(r"^Binary files .* differ$", re.MULTILINE)
+
+
 def get_diff(cwd: str, path: str) -> GitDiff:
     """The unified diff for one changed file, including an untracked file (diffed against `/dev/null` via
     `--no-index`) and a deleted one. A file with no changes has no diff (`diff=None`). A diff carries file content,
@@ -327,13 +331,13 @@ def get_diff(cwd: str, path: str) -> GitDiff:
     relative = os.path.relpath(validation.resolved_path, os.path.realpath(cwd))
 
     # --literal-pathspecs: the phone names one file, never a glob or a `:(top)` pattern that reaches elsewhere.
-    output = _run_git(cwd, "--literal-pathspecs", "diff", "HEAD", "--", relative).stdout
+    output = _run_git(cwd, "--literal-pathspecs", "diff", *_PLAIN_DIFF, "HEAD", "--", relative).stdout
     if not output.strip() and not _is_tracked(cwd, relative):
         # Not tracked, so a brand-new file: diff against nothing so it still gets a real unified diff. A TRACKED
         # file with an empty diff is simply unchanged and must not be shown as entirely new.
-        output = _run_git(cwd, "diff", "--no-index", "--", "/dev/null", relative).stdout
+        output = _run_git(cwd, "diff", *_PLAIN_DIFF, "--no-index", "--", "/dev/null", relative).stdout
 
-    if "Binary files" in output or "\x00" in output:
+    if _BINARY_FILE.search(output) or "\x00" in output:
         return GitDiff(is_git_repo=True, is_binary=True)
 
     truncated = len(output) > MAX_DIFF_CHARS
@@ -421,7 +425,8 @@ class FileContentResult:
 
 
 def get_file_content(cwd: str, path: str) -> FileContentResult:
-    """A file's current on-disk content, once path containment and project membership both hold. A binary file
+    """A file's current on-disk content, once path containment and project membership both hold, with every line end
+    as "\\n", the only kind the phone's editor keeps (`write_session_file` puts the file's own back). A binary file
     (a NUL byte near the start) or one over MAX_FILE_BYTES is flagged, not read."""
     validation = _validate_session_path(cwd, path)
     if not validation.ok:
@@ -454,29 +459,78 @@ class WriteFileResult:
         return {"ok": self.ok, "reason": self.reason}
 
 
+_LINE_END = re.compile(r"\r\n|\r|\n")
+
+
+def _plain_line_ends(text: str) -> str:
+    return _LINE_END.sub("\n", text)
+
+
+def _with_line_ends_of(original: str, text: str) -> str:
+    """`text`, whose lines end in "\\n", with the line ends `original` has. In a file that mixes kinds every line that
+    was not edited keeps its own, and the others get the most common one."""
+    ends = _LINE_END.findall(original)
+    kinds = set(ends)
+    if kinds <= {"\n"}:
+        return text
+    usual = max(("\r\n", "\n", "\r"), key=ends.count)
+    if len(kinds) == 1:
+        return text.replace("\n", usual)
+
+    before, after = _plain_line_ends(original).split("\n"), text.split("\n")
+    # An edit touches a few lines, so most of a file is settled by its unchanged start and end.
+    start = 0
+    while start < min(len(before), len(after)) and before[start] == after[start]:
+        start += 1
+    tail = 0
+    while tail < min(len(before), len(after)) - start and before[-1 - tail] == after[-1 - tail]:
+        tail += 1
+    unchanged = [(i, i) for i in range(start)]
+    unchanged += [(len(before) - 1 - i, len(after) - 1 - i) for i in range(tail)]
+    middle = difflib.SequenceMatcher(None, before[start : len(before) - tail], after[start : len(after) - tail])
+    for old, new, size in middle.get_matching_blocks():
+        unchanged += [(start + old + i, start + new + i) for i in range(size)]
+
+    new_ends = [usual] * (len(after) - 1)
+    for old, new in unchanged:
+        if old < len(ends) and new < len(new_ends):
+            new_ends[new] = ends[old]
+    return "".join(line + end for line, end in zip(after, [*new_ends, ""]))
+
+
 def write_session_file(cwd: str, path: str, previous_content: str, new_content: str) -> WriteFileResult:
     """Overwrites the file with `new_content` (the whole file, not a patch), once path containment and project
-    membership both hold and the file's current on-disk content still matches `previous_content` byte for byte:
-    exactly what the client fetched when editing began, not a hash. The compare and the write are back to back
-    with no other I/O between them, which narrows (it cannot remove) the race with a concurrent writer."""
+    membership both hold and the file's current on-disk content still matches `previous_content`: the text the client
+    fetched when editing began, not a hash. The compare and the write are back to back with no other I/O between them,
+    which narrows (it cannot remove) the race with a concurrent writer.
+
+    Line ends are the file's own business: the phone sends "\\n" whatever the file has, so they do not count as a
+    difference and are put back as they were. Otherwise one edited word would change every line of the file."""
     validation = _validate_session_path(cwd, path)
     if not validation.ok:
         return WriteFileResult(ok=False, reason=validation.reason)
-    if len(new_content.encode("utf-8", errors="replace")) > MAX_FILE_BYTES:
+    if len(new_content) > MAX_FILE_BYTES:
         return WriteFileResult(ok=False, reason="too_large")
     if _looks_binary(validation.resolved_path):
         return WriteFileResult(ok=False, reason="binary")
     try:
-        with open(validation.resolved_path, "r", encoding="utf-8") as f:
+        with open(validation.resolved_path, "r", encoding="utf-8", newline="") as f:
             current_content = f.read()
     except (OSError, UnicodeDecodeError):
         return WriteFileResult(ok=False, reason="read_failed")
-    if current_content != previous_content:
+    if _plain_line_ends(current_content) != _plain_line_ends(previous_content):
         return WriteFileResult(ok=False, reason="conflict")
     try:
-        with open(validation.resolved_path, "w", encoding="utf-8") as f:
-            f.write(new_content)
-    except (OSError, UnicodeEncodeError):
+        # Encoded before the file is opened: opening it empties it, and text that cannot be encoded would leave it so.
+        data = _with_line_ends_of(current_content, _plain_line_ends(new_content)).encode("utf-8")
+    except UnicodeEncodeError:
+        return WriteFileResult(ok=False, reason="write_failed")
+    if len(data) > MAX_FILE_BYTES:
+        return WriteFileResult(ok=False, reason="too_large")
+    try:
+        with open(validation.resolved_path, "wb") as f:
+            f.write(data)
+    except OSError:
         return WriteFileResult(ok=False, reason="write_failed")
     return WriteFileResult(ok=True)
 

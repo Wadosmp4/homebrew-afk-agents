@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from companion import e2ee
 
+import io
 import json
 import os
 import socket
@@ -414,7 +415,7 @@ def test_pairing_code_with_a_corrupted_db_prints_guidance_instead_of_crashing(tm
 
 def test_pairing_code_stops_cleanly_on_an_http_error(monkeypatch, tmp_path, capsys):
     def raise_error(relay_url, device_token):
-        raise urllib.error.HTTPError(relay_url, 401, "invalid_companion_token", None, None)
+        raise urllib.error.HTTPError(relay_url, 503, "database_unavailable", None, None)
 
     monkeypatch.setattr(cli, "_request_phone_pairing_code", raise_error)
 
@@ -456,7 +457,9 @@ def test_setup_on_an_already_configured_mac_just_prints_a_phone_pairing_code(mon
 
     assert captured["relay_url"] == "https://relay.example.com"
     assert captured["device_token"] == "tok-abc123"
-    assert _shown(capsys.readouterr().out).code == "482913"
+    out = capsys.readouterr().out
+    assert _shown(out).code == "482913"
+    assert cli.START_HINT in out
 
 
 def test_setup_with_a_bootstrap_code_claims_it_then_prints_a_phone_code(monkeypatch, tmp_path, capsys):
@@ -472,6 +475,31 @@ def test_setup_with_a_bootstrap_code_claims_it_then_prints_a_phone_code(monkeypa
     assert loaded.device_token == "tok-new"
     out = capsys.readouterr().out
     assert _shown(out).code == "111111"
+    # The first computer of an account: nothing else here says that the companion has to be started.
+    assert cli.START_HINT in out
+
+
+@pytest.mark.parametrize(
+    "status, body, words",
+    [
+        (400, b'{"detail": "invalid_code"}', "wrong or was already used"),
+        (400, b'{"detail": "expired_code"}', "has expired"),
+        (429, b'{"detail": "rate_limited"}', "too many attempts"),
+        (403, b'{"detail": "plan_limit"}', "one computer"),
+        (500, b"<html>", "a problem right now"),
+        (418, b'{"detail": "new_reason"}', "refused it (new_reason)"),
+        (404, b"not json", "refused it (404)"),
+    ],
+)
+def test_a_refusal_is_explained_in_words(status, body, words):
+    error = urllib.error.HTTPError("https://relay.example.com", status, "", None, io.BytesIO(body))
+
+    assert words in cli._error_detail(error)
+
+
+def test_the_service_command_fits_the_system():
+    assert cli._service_command("start", "darwin") == "brew services start afk-agents"
+    assert cli._service_command("start", "linux") == "systemctl --user start afk-agents"
 
 
 def test_setup_sends_the_bootstrap_code_the_user_typed(monkeypatch, tmp_path):
@@ -564,7 +592,8 @@ def test_setup_with_no_address_and_no_invitation_points_to_the_app_instead_of_cr
 
     main(["setup", "--config-path", str(tmp_path / "does-not-exist.json")])
 
-    assert "Add a computer" in capsys.readouterr().out
+    # The row in the app's Settings that shows the full command (mobile/screens/SettingsScreen.tsx).
+    assert "Settings > Pair a new computer" in capsys.readouterr().out
 
 
 # --- invitations: the address travels inside the code ----------------------------------

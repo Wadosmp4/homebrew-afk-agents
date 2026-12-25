@@ -3,11 +3,15 @@ fixture - no mocking of `git` itself, per the plan's own test scenarios.
 """
 from __future__ import annotations
 
+import asyncio
+import os
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
 from companion import git_status
+from companion.actions.files_git import SESSION_ACTIONS
 from companion.git_status import (
     MAX_FILE_BYTES,
     get_diff,
@@ -1090,3 +1094,161 @@ def test_membership_is_asked_of_git_for_the_one_path_and_matches_the_whole_listi
     assert git_status._is_listed(str(repo), "*.txt") is True
     assert git_status._is_listed(str(repo), "secret.env") is False
     assert git_status._is_listed(str(repo), "dir") is False
+
+
+# --- line ends ----------------------------------------------------------------------------------------------
+
+
+def _edit(repo, name, content: bytes, change) -> bytes:
+    """What is on disk after the phone fetched the file, its editor changed the text, and it was saved."""
+    (repo / name).write_bytes(content)
+    fetched = get_file_content(str(repo), name).content
+    # The editor hands back text whose lines all end in "\n", whatever it was given.
+    edited = change(fetched.replace("\r\n", "\n").replace("\r", "\n"))
+    assert write_session_file(str(repo), name, fetched, edited).ok is True
+    return (repo / name).read_bytes()
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        (b"one\r\ntwo\r\nthree\r\n", b"one\r\nTWO\r\nthree\r\n"),
+        (b"one\r\ntwo", b"one\r\nTWO"),
+        (b"one\rtwo\rthree", b"one\rTWO\rthree"),
+        (b"one\ntwo\nthree\n", b"one\nTWO\nthree\n"),
+        (b"two", b"TWO"),
+        ("\ufeffone\r\ntwo\r\n".encode(), "\ufeffone\r\nTWO\r\n".encode()),
+        # Only "\r\n", "\r" and "\n" end a line; the other separators Python knows are ordinary text.
+        ("a\x0cb\u2028c\r\ntwo\r\n".encode(), "a\x0cb\u2028c\r\nTWO\r\n".encode()),
+    ],
+)
+def test_saving_an_edit_keeps_the_files_own_line_ends(repo, before, after):
+    assert _edit(repo, "committed.txt", before, lambda text: text.replace("two", "TWO")) == after
+
+
+def test_new_lines_get_the_line_end_the_file_uses(repo):
+    after = _edit(repo, "committed.txt", b"one\r\ntwo\r\n", lambda text: text.replace("two", "two\nand a half"))
+
+    assert after == b"one\r\ntwo\r\nand a half\r\n"
+
+
+def test_in_a_file_that_mixes_line_ends_every_line_that_was_not_edited_keeps_its_own(repo):
+    before = b"a\r\nb\nc\r\nd\ne\r\nf\ng\r\n"
+
+    after = _edit(repo, "committed.txt", before, lambda t: t.replace("b\n", "B\n").replace("e\n", "new\ne\nE\n"))
+
+    assert after == b"a\r\nB\r\nc\r\nd\nnew\r\ne\r\nE\r\nf\ng\r\n"
+
+
+@pytest.mark.parametrize("sent", ["one\nTWO\n", "one\r\nTWO\r\n"])
+def test_what_is_saved_does_not_depend_on_the_line_ends_the_phone_sends(repo, sent):
+    (repo / "committed.txt").write_bytes(b"one\r\ntwo\r\n")
+
+    assert write_session_file(str(repo), "committed.txt", "one\r\ntwo\r\n", sent).ok is True
+
+    assert (repo / "committed.txt").read_bytes() == b"one\r\nTWO\r\n"
+
+
+def test_text_that_cannot_be_written_leaves_the_file_as_it_was(repo):
+    """Half of an emoji is a valid string for the phone and no valid text for a file."""
+    result = write_session_file(str(repo), "committed.txt", "original\n", "original \ud83d\n")
+
+    assert (result.ok, result.reason) == (False, "write_failed")
+    assert (repo / "committed.txt").read_text() == "original\n"
+
+
+# --- the user's own git settings, and the index lock --------------------------------------------------------
+
+
+def test_a_diff_is_a_plain_unified_one_whatever_the_users_settings(repo):
+    (repo / "committed.txt").write_text("changed\n")
+    (repo / "new.txt").write_text("new\n")
+    plain = [get_diff(str(repo), name).diff for name in ("committed.txt", "new.txt")]
+    _git(repo, "config", "diff.external", "echo another-tool")
+    _git(repo, "config", "color.ui", "always")
+
+    assert [get_diff(str(repo), name).diff for name in ("committed.txt", "new.txt")] == plain
+    assert "-original\n+changed\n" in plain[0]
+
+
+def test_a_text_that_mentions_binary_files_is_still_shown_as_text(repo):
+    (repo / "committed.txt").write_text("Binary files a and b differ\n")
+
+    diff = get_diff(str(repo), "committed.txt")
+
+    assert diff.is_binary is False
+    assert "+Binary files a and b differ" in diff.diff
+
+
+def test_looking_at_a_repository_never_takes_the_index_lock(repo):
+    """Git would write the index back here, as the file looks touched: that is what makes a commit running at the
+    same time fail."""
+    os.utime(repo / "committed.txt", (1, 1))
+    index = repo / ".git" / "index"
+    before = index.read_bytes()
+
+    get_status(str(repo))
+    get_diff(str(repo), "committed.txt")
+    list_directory(str(repo))
+    get_file_content(str(repo), "committed.txt")
+
+    assert index.read_bytes() == before
+
+
+# --- when the folder or git cannot answer -------------------------------------------------------------------
+
+
+_REQUESTS = [
+    ("git_status", {}, "git_status"),
+    ("git_diff", {"path": "a.txt"}, "git_diff"),
+    ("list_project_files", {"path": ""}, "project_files"),
+    ("list_branches", {}, "branches"),
+    ("switch_branch", {"name": "other"}, "branch_switched"),
+    ("get_file_content", {"path": "a.txt"}, "file_content"),
+    ("write_session_file", {"path": "a.txt", "previous_content": "", "new_content": "x"}, "write_session_file"),
+]
+
+
+async def _answers(cwd, kind, fields) -> list[tuple[str, dict]]:
+    sent: list[tuple[str, dict]] = []
+    adapter = SimpleNamespace(
+        get_cwd=lambda session_id: str(cwd), emit_custom=lambda session_id, type_, **data: sent.append((type_, data))
+    )
+    ctx = SimpleNamespace(observe_adapter=None, _branch_switch_lock=asyncio.Lock(), _write_session_file_locks={})
+    await SESSION_ACTIONS[kind](ctx, adapter, "s1", {"kind": kind, **fields})
+    return sent
+
+
+@pytest.mark.parametrize("kind, fields, answer", _REQUESTS)
+async def test_a_session_whose_folder_is_gone_says_so(tmp_path, kind, fields, answer):
+    [(type_, data)] = await _answers(tmp_path / "cleaned-up", kind, fields)
+
+    assert type_ == answer
+    assert data["reason"] == "folder_missing"
+    assert data.get("ok") is not True
+    # A phone that does not know `reason` here must not take the answer for "not a git repository".
+    assert kind != "git_status" or data["is_git_repo"] is None
+
+
+@pytest.mark.parametrize("kind, fields, answer", _REQUESTS)
+async def test_git_taking_too_long_says_so(repo, monkeypatch, kind, fields, answer):
+    def never_ends(cwd, *args, timeout=10):
+        raise subprocess.TimeoutExpired("git", timeout)
+
+    monkeypatch.setattr(git_status, "_run_git", never_ends)
+
+    [(type_, data)] = await _answers(repo, kind, fields)
+
+    assert (type_, data["reason"]) == (answer, "timed_out")
+    assert not (repo / "a.txt").exists()
+
+
+@pytest.mark.parametrize("kind, fields, answer", _REQUESTS[-2:])
+@pytest.mark.parametrize("path", ["committed.txt", "no-such-file.txt", None])
+async def test_an_answer_about_a_file_names_the_request_it_is_for(repo, kind, fields, answer, path):
+    [(type_, data)] = await _answers(repo, kind, {**fields, "path": path, "client_action_id": "a1"})
+    assert (type_, data["client_action_id"], data["path"]) == (answer, "a1", path)
+
+    # An app that sends no id gets none back.
+    [(_, data)] = await _answers(repo, kind, {**fields, "path": path})
+    assert "client_action_id" not in data

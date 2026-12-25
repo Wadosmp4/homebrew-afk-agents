@@ -1,0 +1,150 @@
+"""A computer that was removed from its account can be set up again, and the service that is already running carries on
+with the new login. Real relay, real daemon, real commands."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import socket
+import threading
+
+import pytest
+import uvicorn
+
+import companion.daemon as daemon_module
+from companion import cli
+from companion.adapters.observe_adapter import ObserveAdapter
+from companion.config import CompanionConfig, load_config, save_config
+from companion.daemon import CompanionDaemon
+from relay import auth, pairing
+from relay.app import create_app
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def _until(condition, seconds: float = 5.0) -> None:
+    async with asyncio.timeout(seconds):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+async def relay(pg_url):
+    app = create_app(pg_url)
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    serving = asyncio.create_task(server.serve())
+    await _until(lambda: server.started)
+    yield app, port
+    server.should_exit = True
+    await serving
+
+
+@pytest.fixture
+async def paired(relay, tmp_path, monkeypatch):
+    """A running daemon for a paired computer, its config path, its device id and its account's phone."""
+    monkeypatch.setattr(daemon_module, "NEW_LOGIN_POLL_SECONDS", 0.02)
+    app, port = relay
+    computer_id, token = auth.create_device(app.state.db, "companion")
+    account_id = auth.authenticate(app.state.db, token).account_id
+    phone_id, _ = auth.create_device(app.state.db, "phone", account_id=account_id)
+    path = str(tmp_path / "session_registry.db")
+    save_config(
+        path,
+        CompanionConfig(
+            relay_url=f"ws://127.0.0.1:{port}/ws/companion", device_token=token,
+            reconnect_initial_delay=0.01, reconnect_max_delay=0.02,
+        ),
+    )
+    daemon = CompanionDaemon(
+        load_config(path), config_path=path,
+        observe_adapter=ObserveAdapter(projects_dir=str(tmp_path / "projects")),
+        recents_path=str(tmp_path / "recents.json"),
+    )
+    running = asyncio.create_task(daemon.run())
+    await _until(lambda: computer_id in app.state.registry.connected_companion_ids())
+    yield daemon, path, computer_id, phone_id
+    daemon.stop()
+    await asyncio.wait_for(running, timeout=5)
+
+
+def _remove(app, computer_id: str, phone_id: str) -> None:
+    account_id = app.state.db.query_one("SELECT account_id FROM devices WHERE device_id = ?", (phone_id,))["account_id"]
+    assert auth.revoke_device(app.state.db, computer_id, account_id, phone_id)
+
+
+async def test_a_removed_computer_leaves_the_relay_alone_and_says_what_to_do(relay, paired, caplog):
+    app, _port = relay
+    daemon, _path, computer_id, phone_id = paired
+    with caplog.at_level(logging.WARNING, logger="companion.daemon"):
+        _remove(app, computer_id, phone_id)
+        await _until(lambda: daemon.state == "login_refused")
+    attempts = daemon.connect_attempts
+
+    await asyncio.sleep(0.5)
+
+    assert daemon.connect_attempts == attempts
+    told = [r.getMessage() for r in caplog.records if "removed from its account" in r.getMessage()]
+    assert len(told) == 1 and "afk-agents setup" in told[0]
+
+
+async def test_the_refused_login_is_offered_again_now_and_then_in_case_the_relay_was_wrong(relay, paired, monkeypatch):
+    app, _port = relay
+    daemon, _path, computer_id, phone_id = paired
+    monkeypatch.setattr(daemon_module, "REFUSED_LOGIN_RETRY_SECONDS", 0.3)
+    _remove(app, computer_id, phone_id)
+    await _until(lambda: daemon.state == "login_refused")
+
+    app.state.db.execute("UPDATE devices SET revoked_at = NULL WHERE device_id = ?", (computer_id,))
+
+    await _until(lambda: computer_id in app.state.registry.connected_companion_ids())
+
+
+async def test_setup_pairs_a_removed_computer_again_and_the_running_service_connects_sealed_as_the_new_one(
+    relay, paired, monkeypatch, capsys
+):
+    app, port = relay
+    daemon, path, computer_id, phone_id = paired
+    keys_before = daemon.keyring.public_key
+    _remove(app, computer_id, phone_id)
+    await _until(lambda: daemon.state == "login_refused")
+
+    # The person says they have no invitation, and approves the computer on the phone once its code is shown.
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+    monkeypatch.setattr(cli, "DEFAULT_PAIR_POLL_INTERVAL_SECONDS", 0.05)
+    request = cli._request_companion_pairing
+
+    def request_then_approve(*args):
+        result = request(*args)
+        threading.Timer(
+            0.1, pairing.approve_companion_request, (app.state.db, result["code"], phone_id, "10.0.0.1")
+        ).start()
+        return result
+
+    monkeypatch.setattr(cli, "_request_companion_pairing", request_then_approve)
+    # No address given: the one it was paired with is known.
+    await asyncio.to_thread(cli.main, ["setup", "--config-path", path])
+
+    out = capsys.readouterr().out
+    assert "This computer was removed from its account." in out and "Paired with account" in out
+    await _until(lambda: app.state.registry.connected_companion_ids())
+    (new_id,) = app.state.registry.connected_companion_ids()
+    assert new_id != computer_id
+    assert daemon.state == "connected" and daemon.config.device_token == load_config(path).device_token
+    # Phones pair with the key setup showed, not the one of the login before.
+    assert daemon.keyring.public_key != keys_before
+    assert daemon.keyring.computer_id == new_id
+
+
+async def test_pairing_code_on_a_removed_computer_points_to_setup(relay, paired, capsys):
+    app, _port = relay
+    _daemon, path, computer_id, phone_id = paired
+    _remove(app, computer_id, phone_id)
+
+    await asyncio.to_thread(cli.main, ["pairing-code", "--config-path", path])
+
+    out = capsys.readouterr().out
+    assert "removed from its account" in out and "Run `afk-agents setup`" in out

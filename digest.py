@@ -202,6 +202,15 @@ def last_word(transcript_events: list[dict[str, Any]]) -> Optional[str]:
     return None
 
 
+def last_request(transcript_events: list[dict[str, Any]], *, max_chars: int) -> Optional[str]:
+    """What the person last asked for, in their own words; both ends of it when it is longer than `max_chars`."""
+    for event in reversed(transcript_events):
+        text = str((event.get("data") or {}).get("text") or "").strip()
+        if event.get("type") == "user_message" and text and not text.startswith(_MACHINE_TEXT_PREFIXES):
+            return _clip(text, max_chars)
+    return None
+
+
 def waiting_on_person(transcript_events: list[dict[str, Any]]) -> Optional[str]:
     """The question or plan the session is waiting for an answer to, or None. Permission prompts are not in a
     transcript; the phone learns of those from the approvals themselves."""
@@ -264,6 +273,22 @@ def get_api_client() -> Optional[Any]:
     return _api_client
 
 
+async def _first_text(messages: Any, seen: Optional[list[str]] = None) -> Optional[str]:
+    """The first text a one-shot query answers with, "" for an empty one and None when it ends without any. `seen`
+    collects the kinds of messages that came."""
+    async for message in messages:
+        if seen is not None:
+            seen.append(type(message).__name__)
+        if isinstance(message, AssistantMessage):
+            for block in message.content:
+                if isinstance(block, TextBlock):
+                    return block.text.strip()
+    return None
+
+
+# Time limits below use `asyncio.wait_for`: `asyncio.timeout` needs Python 3.11, and the companion supports 3.10.
+
+
 def _without_cut_off_tail(text: str) -> str:
     """A reply that hit the token limit ends mid-sentence. Showing "- Marketing: also hit the Prompt is t" is
     worse than showing one bullet fewer, so drop the unfinished last line (a single unfinished line stays, as
@@ -281,13 +306,15 @@ async def _via_api(
     generate_digest and compose_cross_session_digest - system_prompt is
     the only thing that differs between the two."""
     try:
-        async with asyncio.timeout(timeout_seconds):
-            response = await api_client.messages.create(
+        response = await asyncio.wait_for(
+            api_client.messages.create(
                 model=DEFAULT_API_MODEL,
                 max_tokens=300,
                 system=system_prompt,
                 messages=[{"role": "user", "content": prompt}],
-            )
+            ),
+            timeout_seconds,
+        )
         for block in response.content:
             if getattr(block, "type", None) == "text":
                 text = block.text.strip()
@@ -330,22 +357,15 @@ async def generate_digest(
     # what came back makes that case diagnosable from the log.
     message_types_seen: list[str] = []
     try:
-        async with asyncio.timeout(timeout_seconds):
-            async for message in query_fn(
-                prompt=prompt,
-                # The session's env carries _effective_cli_env()'s account token override; without it the CLI
-                # subprocess falls back to its own keychain login, which may be another account.
-                options=_cli_options(_SYSTEM_PROMPT, env),
-            ):
-                message_types_seen.append(type(message).__name__)
-                if isinstance(message, AssistantMessage):
-                    for block in message.content:
-                        if isinstance(block, TextBlock):
-                            text = block.text.strip()
-                            return text or None
+        # The session's env carries _effective_cli_env()'s account token override; without it the CLI
+        # subprocess falls back to its own keychain login, which may be another account.
+        messages = query_fn(prompt=prompt, options=_cli_options(_SYSTEM_PROMPT, env))
+        text = await asyncio.wait_for(_first_text(messages, message_types_seen), timeout_seconds)
     except Exception:
         logger.exception("digest generation failed")
         return None
+    if text is not None:
+        return text or None
     logger.warning(
         "digest generation produced no usable text block - message types seen: %r", message_types_seen
     )
@@ -424,16 +444,8 @@ async def compose_cross_session_digest(
 
     query_fn = query_fn or query
     try:
-        async with asyncio.timeout(timeout_seconds):
-            async for message in query_fn(
-                prompt=prompt,
-                options=_cli_options(_COMPOSE_SYSTEM_PROMPT, env),
-            ):
-                if isinstance(message, AssistantMessage):
-                    for block in message.content:
-                        if isinstance(block, TextBlock):
-                            text = block.text.strip()
-                            return text or None
+        messages = query_fn(prompt=prompt, options=_cli_options(_COMPOSE_SYSTEM_PROMPT, env))
+        return await asyncio.wait_for(_first_text(messages), timeout_seconds) or None
     except Exception:
         logger.exception("cross-session digest composition failed")
     return None

@@ -7,7 +7,6 @@ import os
 import sqlite3
 import stat
 import threading
-import time
 
 import pytest
 

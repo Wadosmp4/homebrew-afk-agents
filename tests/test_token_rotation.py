@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 
 import pytest
 
@@ -40,7 +41,7 @@ def test_a_new_token_is_saved_then_used(daemon, monkeypatch):
     assert load_config(daemon.config_path).device_token == "new-token"
 
 
-@pytest.mark.parametrize("answer", [None, OSError("offline"), ValueError("bad reply")])
+@pytest.mark.parametrize("answer", [None, OSError("offline"), ValueError("bad reply"), http.client.IncompleteRead(b"{")])
 def test_no_offer_or_no_relay_changes_nothing(daemon, monkeypatch, answer):
     _offer(monkeypatch, answer)
     asyncio.run(daemon._rotate_token_once())

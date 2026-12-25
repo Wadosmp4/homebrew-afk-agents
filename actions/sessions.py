@@ -4,12 +4,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Optional
 
 import websockets
+from claude_agent_sdk import CLINotFoundError
 
 from .. import digest, history, permission_rules, session_registry
+from ..adapters.codex_adapter import CodexLoginError
+from ..adapters.events import Event
 
 logger = logging.getLogger(__name__)
 
@@ -18,17 +22,12 @@ STARTED_REQUESTS_KEPT = 512
 
 
 async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
-    # "claude_code" is the default so a caller that sends no `agent` behaves as it always did. An unknown
-    # agent is rejected outright (logged, nothing created): there is no start-specific reply event, so
-    # declining to create a session is the reply.
+    # "claude_code" is the default so a caller that sends no `agent` behaves as it always did.
     agent = action.get("agent") or "claude_code"
-    if agent not in ctx._session_starters:
-        logger.warning(
-            "rejected start_session agent %r: must be one of %r", agent, sorted(ctx._session_starters)
-        )
-        return
     request_id = action.get("client_request_id")
     if isinstance(request_id, str) and request_id:
+        # Before anything that can fail: reporting a repeat as failed would have the relay give back the use the first
+        # one was counted for, and that one started.
         if request_id in ctx._started_requests:
             # The first start's session_started is stored by the relay and replayed, so the phone still learns of it.
             logger.info("start_session repeated for a request already started; starting nothing")
@@ -38,6 +37,12 @@ async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action
             ctx._started_requests.popitem(last=False)
     else:
         request_id = None
+    if agent not in ctx._session_starters:
+        logger.warning(
+            "rejected start_session agent %r: must be one of %r", agent, sorted(ctx._session_starters)
+        )
+        await _report_start_failed(ctx, ws, action, request_id, "This computer can't start that agent. Update its companion.")
+        return
     try:
         await ctx._start_session_for_agent(
             ws,
@@ -50,11 +55,52 @@ async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action
             # comparing cwd strings (realpath resolves through symlinks, which broke that matching).
             client_request_id=action.get("client_request_id"),
         )
-    except Exception:
-        # A start that failed may be tried again under the same id.
-        if request_id is not None:
-            ctx._started_requests.pop(request_id, None)
-        logger.exception("start_session failed for action %r", action)
+    except Exception as exc:
+        # Not the action itself: it names the user's folders.
+        logger.exception("start_session failed for agent %r", agent)
+        reason = await asyncio.to_thread(_start_failure_reason, exc, agent, action.get("cwd"))
+        await _report_start_failed(ctx, ws, action, request_id, reason)
+
+
+def _start_failure_reason(exc: Exception, agent: str, cwd: Any) -> str:
+    """What to show on the phone. Never an exception's own text, which can quote paths, settings and output, unless it
+    was written for the user."""
+    if isinstance(cwd, str) and cwd and not os.path.isdir(os.path.realpath(cwd)):
+        return "That folder isn't on this computer."
+    if agent == "codex":
+        if isinstance(exc, CodexLoginError):
+            return str(exc)
+        if isinstance(exc, ImportError):
+            return "Codex isn't set up on this computer."
+        return "Codex couldn't be started on this computer."
+    if isinstance(exc, CLINotFoundError):
+        return "Claude Code wasn't found on this computer."
+    return "Claude Code couldn't be started on this computer."
+
+
+async def _report_start_failed(
+    ctx, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any], request_id: Optional[str], reason: str
+) -> None:
+    """Tells the relay, which gives a free account its start back, and the phone that asked, which would otherwise wait
+    for a session that is not coming. A start with no request id has nothing either of them could match."""
+    if request_id is None:
+        return
+    # It may be tried again under the same id.
+    ctx._started_requests.pop(request_id, None)
+    token = ctx.config.device_token
+    await ws.send(json.dumps({"token": token, "type": "start_failed", "client_request_id": request_id}))
+    event = Event(
+        session_id="_session_start",
+        event_id=0,
+        type="session_start_failed",
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        data={"client_request_id": request_id, "reason": reason},
+    ).to_dict()
+    requester = action.get("requester_device_id")
+    if isinstance(requester, str) and requester:
+        # The relay takes this field off before delivering.
+        event["target_device_id"] = requester
+    await ws.send(json.dumps({"token": token, "type": "event", "event": event}))
 
 
 async def on_open_session(ctx, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:

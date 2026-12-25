@@ -137,33 +137,39 @@ _MUTATION_FLAGS = re.compile(r"--fix\b|--write\b|(?<!\S)-w\b")
 # other unmatched command.
 _SHELL_CHAIN_OPERATORS = re.compile(r"[;&|`\n>]|\$\(")
 
-# File path patterns Edit/Write/MultiEdit must never auto-approve or match a
-# saved rule, even inside the project: secrets and credentials, dependency
-# lockfiles (a supply-chain-adjacent trust boundary), CI/CD config, and every
-# file that decides what runs next - git hooks, Claude's own settings and
-# hooks, MCP servers, editor tasks, direnv, build manifests and shell scripts.
-# An unattended edit to one of those, followed by an approved command that
-# runs it, would execute code the user never saw.
+# Files Edit/Write/MultiEdit must never auto-approve or match a saved rule for, even inside the project: secrets and
+# credentials, dependency lockfiles (a supply-chain-adjacent trust boundary), CI/CD config, and every file that decides
+# what runs next or what an agent is told - git hooks, the agents' own settings, hooks and instructions, MCP servers,
+# editor tasks, direnv, package manager settings, build manifests and shell scripts. An unattended edit to one of
+# those, followed by an approved command that runs it, would execute code the user never saw.
+#
+# Case is ignored because the usual Mac disk ignores it: `.GIT/hooks/pre-commit` is the hook itself.
 _SENSITIVE_EDIT_PATTERNS = [
-    re.compile(r"(^|/)\.env(\.|$)"),
-    re.compile(r"(^|/)\.envrc$"),
-    re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|Gemfile\.lock|poetry\.lock)$"),
-    re.compile(r"(^|/)\.github/workflows/"),
-    re.compile(r"(^|/)\.gitlab-ci\.ya?ml$"),
-    re.compile(r"(^|/)(id_rsa|[^/]+\.pem|[^/]+\.ppk)$"),
-    re.compile(r"(^|/)\.ssh/"),
-    re.compile(r"(^|/)\.aws/"),
-    re.compile(r"(^|/)\.git/"),
-    re.compile(r"(^|/)\.husky/"),
-    re.compile(r"(^|/)\.claude/"),
-    re.compile(r"(^|/)\.mcp\.json$"),
-    re.compile(r"(^|/)\.vscode/(tasks|launch|settings)\.json$"),
-    re.compile(r"(^|/)\.pre-commit-config\.ya?ml$"),
-    re.compile(
-        r"(^|/)(package\.json|Makefile|GNUmakefile|[Jj]ustfile|Taskfile\.ya?ml|pyproject\.toml|setup\.py|setup\.cfg|"
-        r"tox\.ini|noxfile\.py|Rakefile|build\.gradle(\.kts)?|Dockerfile|docker-compose\.ya?ml)$"
-    ),
-    re.compile(r"\.(sh|bash|zsh|fish|command)$"),
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"(^|/)\.env(\.|$)",
+        r"(^|/)\.envrc$",
+        r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|Gemfile\.lock|poetry\.lock)$",
+        r"(^|/)(\.npmrc|\.yarnrc(\.yml)?)$",
+        r"(^|/)\.github/workflows/",
+        r"(^|/)\.gitlab-ci\.ya?ml$",
+        r"(^|/)(id_rsa|[^/]+\.pem|[^/]+\.ppk)$",
+        r"(^|/)\.ssh/",
+        r"(^|/)\.aws/",
+        r"(^|/)\.git/",
+        r"(^|/)\.gitattributes$",
+        r"(^|/)\.husky/",
+        # Not the worktrees Claude keeps in its own folder: each is a whole project, with ordinary files in it.
+        r"(^|/)\.claude/(?!worktrees/[^/]+/)",
+        r"(^|/)(\.codex|\.cursor)/",
+        r"(^|/)(CLAUDE(\.local)?\.md|AGENTS(\.override)?\.md|GEMINI\.md|copilot-instructions\.md|\.cursorrules)$",
+        r"(^|/)(\.mcp|\.claude)\.json$",
+        r"(^|/)\.vscode/(tasks|launch|settings)\.json$",
+        r"(^|/)\.pre-commit-config\.ya?ml$",
+        r"(^|/)(package\.json|Makefile|GNUmakefile|justfile|Taskfile\.ya?ml|pyproject\.toml|setup\.py|setup\.cfg|"
+        r"tox\.ini|noxfile\.py|Rakefile|build\.gradle(\.kts)?|Dockerfile|docker-compose\.ya?ml)$",
+        r"\.(sh|bash|zsh|fish|command)$",
+    )
 ]
 
 
@@ -174,7 +180,7 @@ def is_denylisted(
     is_auto_approvable and any "always allow" project rule unconditionally.
 
     For Edit/Write/MultiEdit this deliberately mirrors
-    `_edit_is_auto_approvable`'s sensitive-path/inside-project check rather
+    `is_ordinary_edit`'s sensitive-path/inside-project check rather
     than leaving it Bash-only: an edit's auto-approvability is a binary
     safe/unsafe call with no gray area in between, so "not auto-approvable"
     and "must always prompt" are the same condition for these tools, and
@@ -190,7 +196,7 @@ def is_denylisted(
             return False
         return any(pattern.search(command) for pattern in _DENYLIST_PATTERNS)
     if tool_name in ("Edit", "Write", "MultiEdit"):
-        return not _edit_is_auto_approvable(tool_input, cwd)
+        return not is_ordinary_edit(tool_input, cwd)
     return False
 
 
@@ -207,13 +213,13 @@ def _bash_is_auto_approvable(tool_input: Optional[dict[str, Any]]) -> bool:
     return any(pattern.search(command) for pattern in _ALLOWLIST_PATTERNS)
 
 
-def _edit_is_auto_approvable(tool_input: Optional[dict[str, Any]], cwd: Optional[str]) -> bool:
+def is_ordinary_edit(tool_input: Optional[dict[str, Any]], cwd: Optional[str]) -> bool:
+    """True for an edit to a file inside the project that is not one of the sensitive ones above. Also what "Accept
+    edits" may let through (sdk_adapter.py), notebooks included."""
     if not isinstance(tool_input, dict):
         return False
-    path = tool_input.get("file_path")
+    path = tool_input.get("file_path") or tool_input.get("notebook_path")
     if not isinstance(path, str) or not path:
-        return False
-    if any(pattern.search(path) for pattern in _SENSITIVE_EDIT_PATTERNS):
         return False
     if not cwd:
         # No known project scope to check "stays inside the project"
@@ -222,7 +228,10 @@ def _edit_is_auto_approvable(tool_input: Optional[dict[str, Any]], cwd: Optional
     try:
         resolved_cwd = os.path.realpath(cwd)
         resolved_path = os.path.realpath(path if os.path.isabs(path) else os.path.join(cwd, path))
-    except OSError:
+    except (OSError, ValueError):
+        return False
+    # The path as written and the file it really is: a link with a harmless name can point at a git hook.
+    if any(pattern.search(name) for pattern in _SENSITIVE_EDIT_PATTERNS for name in (path, resolved_path)):
         return False
     return resolved_path == resolved_cwd or resolved_path.startswith(resolved_cwd + os.sep)
 
@@ -243,5 +252,5 @@ def is_auto_approvable(
     if tool_name == "Bash":
         return _bash_is_auto_approvable(tool_input)
     if tool_name in ("Edit", "Write", "MultiEdit"):
-        return _edit_is_auto_approvable(tool_input, cwd)
+        return is_ordinary_edit(tool_input, cwd)
     return False

@@ -30,12 +30,8 @@ from .config import CompanionConfig
 
 logger = logging.getLogger(__name__)
 
-# Agent Limit Handoff plan, U3 (KTD6): a short, generic line substituted
-# for an actual digest whenever generate_digest is skipped (Codex-
-# originated handoff - no persisted on-disk transcript to summarize) or
-# returns None (Claude-originated, fail-closed) - see
-# AgentLimitCoordinator._compose_handoff_seed_message. Never blocks the
-# handoff; only degrades its seed message.
+# Stands in for a summary when there is no transcript to take anything from: a Codex session keeps none here, and a
+# Claude one's can be gone. The handoff goes ahead with the diff alone.
 _HANDOFF_NO_DIGEST_LINE = (
     "No summary is available for this handoff - see the diff below for what's changed so far."
 )
@@ -50,6 +46,9 @@ _HANDOFF_NO_DIGEST_LINE = (
 # file-list summary (AgentLimitCoordinator._compose_handoff_diff) instead
 # of ballooning the new session's very first turn.
 _MAX_HANDOFF_DIFF_CHARS = 20_000
+
+# The user's last request goes along whole, up to a length that holds a long one with a pasted log.
+_MAX_HANDOFF_REQUEST_CHARS = 8_000
 
 # Agent Limit Handoff plan, U3: human-readable labels for the handoff seed
 # message and its user-facing failure reasons - the wire values
@@ -310,37 +309,42 @@ class AgentLimitCoordinator:
         return "\n".join(chunks)
 
     async def _compose_handoff_seed_message(self, session_id: str, agent: str, cwd: str) -> str:
-        """Agent Limit Handoff plan, U3 (KTD6): the handed-off session's
-        first message - a short intro, a digest section, and a diff
-        section. The digest is only ever attempted for a Claude-originated
-        handoff (`agent == "claude_code"`), mirroring
-        CompanionDaemon._handle_session_digest's own argument-gathering
-        (read_session_history against observe_adapter.projects_dir, then
-        generate_digest with the same digest_use_api-gated api_client
-        and effective_cli_env()) - a Codex-originated handoff skips
-        straight to diff-only, permanently, not as a failure case, since
-        Codex sessions have no persisted on-disk transcript generate_digest
-        could read. Either a missing transcript, a fail-closed
-        generate_digest (None), or a skipped Codex origin all degrade to
-        _HANDOFF_NO_DIGEST_LINE rather than blocking the handoff - never a
-        reason to fail it."""
-        digest_text: Optional[str] = None
+        """The handed-off session's first message: a short intro, what the session was about, and the uncommitted
+        changes. What it was about is only known for a Claude session, read from its transcript; a Codex session keeps
+        none here. Nothing missing is a reason to fail the handoff."""
+        about = f"## Summary\n{_HANDOFF_NO_DIGEST_LINE}"
         if agent == "claude_code":
             events = await asyncio.to_thread(
                 history.read_session_history, session_id, str(self.observe_adapter.projects_dir)
             )
             if events:
                 api_client = digest.get_api_client() if self.config.digest_use_api else None
-                digest_text = await digest.generate_digest(
-                    events, api_client=api_client, env=self._effective_cli_env()
-                )
+                summary = await digest.generate_digest(events, api_client=api_client, env=self._effective_cli_env())
+                about = f"## Summary\n{summary}" if summary else self._session_in_its_own_words(events)
         diff_text = await self._compose_handoff_diff(cwd)
         origin_label = _AGENT_DISPLAY_NAMES.get(agent, agent)
         return (
             f"You're picking up a session handed off from {origin_label} after it hit its usage limit.\n\n"
-            f"## Summary\n{digest_text or _HANDOFF_NO_DIGEST_LINE}\n\n"
+            f"{about}\n\n"
             f"## Uncommitted changes\n{diff_text}"
         )
+
+    @staticmethod
+    def _session_in_its_own_words(events: list[dict[str, Any]]) -> str:
+        """What stands in for a summary nobody could write: Claude writes it, and the handoff is offered because
+        Claude is at its limit. The user's last request matters most, so it is not left to the notes to include."""
+        request = digest.last_request(events, max_chars=_MAX_HANDOFF_REQUEST_CHARS)
+        notes = digest.recent_activity(events)
+        parts = []
+        if request:
+            parts.append(f"## The user's last request\n{request}")
+        if notes:
+            parts.append(
+                "## The session's latest messages and actions\n"
+                "Taken from the session as they are, oldest first and shortened, because no summary could be written.\n"
+                f"{notes}"
+            )
+        return "\n\n".join(parts) or f"## Summary\n{_HANDOFF_NO_DIGEST_LINE}"
 
     def _emit_handoff_result(
         self,

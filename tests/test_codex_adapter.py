@@ -66,6 +66,8 @@ class FakeTurnHandle:
     def __init__(self):
         self._notifications: asyncio.Queue = asyncio.Queue()
         self.interrupted = False
+        self.steered: list = []
+        self.raise_on_steer: Exception | None = None
 
     def push(self, notification) -> None:
         wrapped = (
@@ -88,6 +90,11 @@ class FakeTurnHandle:
     async def interrupt(self) -> None:
         self.interrupted = True
         self.stop()
+
+    async def steer(self, input) -> None:
+        if self.raise_on_steer is not None:
+            raise self.raise_on_steer
+        self.steered.append(input)
 
 
 class FakeThread:
@@ -656,24 +663,139 @@ async def test_send_message_reports_an_error_event_when_turn_start_fails(adapter
     assert "turn failed to start" in event.data["message"]
 
 
-@pytest.mark.asyncio
-async def test_a_second_send_message_cancels_the_previous_turns_still_running_stream_task(adapter):
-    """Covers P1 fix: a still-streaming previous turn's background task
-    must not be silently orphaned when a new turn starts."""
+def _command(status=CommandExecutionStatus.in_progress) -> CommandExecutionThreadItem:
+    return CommandExecutionThreadItem(
+        command="sleep 20", commandActions=[], cwd="/repo", id="command-1", status=status, type="commandExecution"
+    )
+
+
+def _started(item) -> ItemStartedNotification:
+    return ItemStartedNotification(item=ThreadItem(item), startedAtMs=0, threadId="t1", turnId="turn-1")
+
+
+def _said(text: str) -> ItemCompletedNotification:
+    item = AgentMessageThreadItem(id=f"message-{text}", text=text, type="agentMessage")
+    return ItemCompletedNotification(completedAtMs=0, item=ThreadItem(item), threadId="t1", turnId="turn-1")
+
+
+def _turn_over(status: TurnStatus) -> TurnCompletedNotification:
+    return TurnCompletedNotification(threadId="t1", turn=Turn(id="turn-1", items=[], status=status))
+
+
+def _gave_up(message: str, *, will_retry: bool) -> ErrorNotification:
+    return ErrorNotification(error=TurnError(message=message), threadId="t1", turnId="turn-1", willRetry=will_retry)
+
+
+async def _next(events):
+    event = await asyncio.wait_for(events.__anext__(), timeout=1)
+    return event.type, event.data
+
+
+async def _working_session(adapter):
+    """A session whose first turn is under way: its events, thread and turn."""
     await adapter.connect("s1", cwd="/repo")
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
-
     await adapter.send_message("s1", "first")
     await events.__anext__()  # user_message
-    session = adapter._sessions["s1"]
-    first_stream_task = session.stream_task
+    thread = adapter._test_clients["latest"].threads[0]
+    return events, thread, thread.turns[0]
+
+
+@pytest.mark.asyncio
+async def test_a_message_during_a_turn_goes_into_that_turn_and_loses_none_of_its_output(adapter):
+    events, thread, turn = await _working_session(adapter)
 
     await adapter.send_message("s1", "second")
-    await events.__anext__()  # user_message
 
-    assert first_stream_task.cancelled() or first_stream_task.cancelling() > 0
-    assert session.stream_task is not first_stream_task
+    assert await _next(events) == ("user_message", {"text": "second"})
+    assert [i.text for i in turn.steered] == ["second"]
+    assert len(thread.turns) == 1
+    turn.push(_said("about the first"))
+    turn.push(_said("about the second"))
+    assert await _next(events) == ("assistant_message", {"text": "about the first"})
+    assert await _next(events) == ("assistant_message", {"text": "about the second"})
+
+
+@pytest.mark.asyncio
+async def test_a_message_the_running_turn_does_not_take_starts_the_next_one_after_its_last_output(adapter):
+    events, thread, turn = await _working_session(adapter)
+    turn.raise_on_steer = RuntimeError("no active turn to steer")
+
+    sending = asyncio.create_task(adapter.send_message("s1", "second"))
+    assert (await _next(events))[0] == "user_message"
+    await asyncio.sleep(0.02)
+    assert len(thread.turns) == 1, "the running turn still has something to say"
+    turn.push(_said("the end of the first"))
+    turn.push(_turn_over(TurnStatus.completed))
+    turn.stop()
+    await asyncio.wait_for(sending, timeout=1)
+
+    assert [i.text for i in thread.turn_inputs] == ["first", "second"]
+    assert await _next(events) == ("assistant_message", {"text": "the end of the first"})
+    assert (await _next(events))[0] == "waiting_for_input"
+    thread.turns[1].push(_said("about the second"))
+    assert await _next(events) == ("assistant_message", {"text": "about the second"})
+
+
+@pytest.mark.asyncio
+async def test_two_messages_sent_at_once_do_not_start_two_turns(adapter):
+    await adapter.connect("s1", cwd="/repo")
+    thread = adapter._test_clients["latest"].threads[0]
+    start_turn = thread.turn
+
+    async def slow_turn(*args, **kwargs):
+        await asyncio.sleep(0.02)
+        return await start_turn(*args, **kwargs)
+
+    thread.turn = slow_turn
+    await asyncio.gather(adapter.send_message("s1", "first"), adapter.send_message("s1", "second"))
+
+    assert [i.text for i in thread.turn_inputs] == ["first"]
+    assert [i.text for i in thread.turns[0].steered] == ["second"]
+
+
+@pytest.mark.asyncio
+async def test_ending_a_session_with_a_message_waiting_for_its_turn_starts_nothing(adapter):
+    _events, thread, turn = await _working_session(adapter)
+    turn.raise_on_steer = RuntimeError("no active turn to steer")
+    sending = asyncio.create_task(adapter.send_message("s1", "second"))
+    await asyncio.sleep(0.02)
+
+    await adapter.disconnect("s1")
+    await asyncio.wait_for(sending, timeout=1)
+
+    assert len(thread.turns) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_error_codex_retries_by_itself_does_not_end_the_turn(adapter):
+    events, _thread, turn = await _working_session(adapter)
+    turn.push(_started(_command()))
+    assert (await _next(events))[0] == "tool_call"
+
+    turn.push(_gave_up("Reconnecting... 1/5", will_retry=True))
+    turn.push(_said("back again"))
+
+    assert await _next(events) == ("assistant_message", {"text": "back again"})
+
+    turn.push(_gave_up("Too much demand", will_retry=False))
+    assert (await _next(events))[0] == "tool_result"
+    assert await _next(events) == ("error", {"message": "Too much demand"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [TurnStatus.interrupted, TurnStatus.failed])
+async def test_a_command_still_running_when_its_turn_ends_is_closed(adapter, status):
+    events, _thread, turn = await _working_session(adapter)
+    turn.push(_started(_command()))
+    assert (await _next(events))[0] == "tool_call"
+
+    turn.push(_turn_over(status))
+
+    kind, data = await _next(events)
+    assert (kind, data["tool_use_id"], data["is_error"]) == ("tool_result", "command-1", True)
+    assert (await _next(events))[0] == "waiting_for_input"
 
 
 @pytest.mark.asyncio

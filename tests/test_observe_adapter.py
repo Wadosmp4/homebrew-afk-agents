@@ -396,6 +396,47 @@ async def test_tool_result_duration_computed_from_entry_timestamps(adapter, tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agent, odd, said",
+    [
+        (
+            "claude",
+            [{"type": "note", "message": "plain text"}, ["a", "list"], {"type": "assistant", "message": {"content": [{"type": "text"}]}}],
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "still here"}]}},
+        ),
+        (
+            "codex",
+            [{"type": "response_item", "payload": "plain text"}, ["a", "list"]],
+            {
+                "type": "response_item",
+                "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "still here"}]},
+            },
+        ),
+    ],
+)
+async def test_a_transcript_line_in_an_unknown_shape_is_left_out_and_the_watch_goes_on(tmp_path, caplog, agent, odd, said):
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_text("".join(json.dumps(line) + "\n" for line in odd))
+    adapter = ObserveAdapter(
+        projects_dir=str(tmp_path / "p"), codex_sessions_dir=str(tmp_path / "c"), socket_path=_short_socket_path(),
+        tail_poll_interval=FAST_POLL,
+    )
+    session = adapter._get_or_create("s1", agent=agent)
+    session.mark_opened()
+    tail = asyncio.create_task(adapter._tail_file(transcript, session))
+    try:
+        await asyncio.sleep(FAST_POLL * 3)
+        with open(transcript, "a") as f:
+            f.write(json.dumps(said) + "\n")
+        event = await asyncio.wait_for(session.events.get(), timeout=2)
+    finally:
+        tail.cancel()
+
+    assert (event.type, event.data["text"]) == ("assistant_message", "still here")
+    assert caplog.text.count("skipping a transcript line") == 1
+
+
+@pytest.mark.asyncio
 async def test_tool_result_without_a_matching_tool_call_has_no_duration(adapter, tmp_path):
     project_dir = tmp_path / "projects" / "my-repo"
     project_dir.mkdir()

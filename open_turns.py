@@ -23,9 +23,9 @@ _TABLE = (
     "CREATE TABLE IF NOT EXISTS open_turns "
     "(session_id TEXT PRIMARY KEY, agent TEXT NOT NULL, turn_open INTEGER NOT NULL, requests TEXT NOT NULL)"
 )
-_WORK = frozenset({"user_message", "assistant_message", "tool_call", "tool_result"})
+_WORK = frozenset({"user_message", "assistant_message", "thought", "tool_call", "tool_result"})
 _TURN_OVER = frozenset({"waiting_for_input", "error"})
-_TRACKED = _WORK | _TURN_OVER | {"session_started", "permission_request", "permission_resolved"}
+_TRACKED = _WORK | _TURN_OVER | {"session_started", "permission_request", "permission_resolved", "task_update"}
 
 
 @dataclass
@@ -62,7 +62,7 @@ class OpenTurns:
         else:
             before = (turn.turn_open, list(turn.requests))
         request_id = data.get("request_id")
-        if event_type in _WORK:
+        if event_type in _WORK or (event_type == "task_update" and data.get("phase") == "turn_started"):
             turn.turn_open = True
         elif event_type in _TURN_OVER:
             turn.turn_open = False

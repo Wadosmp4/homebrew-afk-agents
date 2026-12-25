@@ -20,7 +20,7 @@ Your code stays on your computer. Only the session messages (what Claude says, t
 
 ## 1. Install the companion
 
-**On a Mac** (Homebrew). On Linux, skip to [Linux without Homebrew](#linux-without-homebrew-recommended-on-linux) and come back to step 2.
+**On a Mac** (Homebrew). On Linux, skip to [Linux without Homebrew](#linux-without-homebrew-recommended-on-linux) and come back to step 4.
 
 ```bash
 brew tap Wadosmp4/afk-agents
@@ -33,7 +33,19 @@ Check it worked:
 afk-agents --help
 ```
 
-## 2. Connect the computer
+## 2. Start the companion
+
+(On Linux with the pip route, set up the user service from [that section](#linux-without-homebrew-recommended-on-linux) instead.)
+
+The companion has to be running for your phone to see the computer. Start it now and have it start by itself at every login:
+
+```bash
+brew services start afk-agents
+```
+
+It waits until the computer is connected in the next step. (Prefer to run it by hand? `afk-agents run` in a terminal. It stops when you close the terminal.)
+
+## 3. Connect the computer
 
 Run this:
 
@@ -45,25 +57,13 @@ It asks whether you have an invitation code: answer `y` and paste the invitation
 
 It then shows a **QR code**, with the same thing as one line of text under it (starting with `AFKP1.`). Keep that window open for the next step. The code works once and expires after a few minutes. If it runs out, run `afk-agents setup` again for a fresh one.
 
-## 3. Install the app and pair your phone
+## 4. Install the app and pair your phone
 
 1. Install the AFK Agents app using the link you were sent (see [Installing the app](#installing-the-app)).
 2. Open it. On the first screen, tap **Scan the QR code** and point the camera at the computer's screen. If you cannot scan, paste the `AFKP1.` line instead.
-3. You should land on **Your computers**, with your computer listed.
+3. You should land on **Sessions**, with your computer's name and a green dot at the top. Tap **New session**, pick a project and start.
 
-## 4. Keep the companion running
-
-(On Linux with the pip route, the user service in that section does this.)
-
-The companion has to be running for your phone to see the computer. Start it now and have it start by itself at every login:
-
-```bash
-brew services start afk-agents
-```
-
-(Prefer to run it by hand? `afk-agents run` in a terminal. It stops when you close the terminal.)
-
-Your computer should now show **Online** in the app. Tap **View sessions**, pick a project and start a session.
+If it says the computer is offline, the companion is not running: go back to step 2.
 
 ## Using Codex too (optional)
 
@@ -85,17 +85,11 @@ afk-agents token set claude    # paste it when asked (the input is hidden)
 afk-agents token set codex     # the same, for an OpenAI key
 ```
 
-Then restart the companion. In the app, **Settings → Claude account for new sessions** lets you choose between the computer's own login and this one. The token or key is stored on that computer only: the app never asks for it, never sends it, and the relay refuses any message that carries one.
+Then restart the companion. In the app, **Settings → Claude account** (or **Codex account**) lets you choose between the computer's own login and this one. The token or key is stored on that computer only: the app never asks for it, never sends it, and the relay refuses any message that carries one.
 
 ## Adding another computer
 
-On the new computer, install the companion (step 1), then run:
-
-```bash
-afk-agents setup
-```
-
-In the app, open **Home → Add a computer** and copy the connect command it shows, then run it on the new computer. It shows a QR code. Back in the app, tap **Scan the computer's code** and scan it. You can give the computer a name there.
+On the new computer, install and start the companion (steps 1 and 2). Then, in the app, open **Settings → Pair a new computer**. It shows a command starting with `afk-agents setup --invite`: copy it to the new computer and run it there. It shows a QR code; back in the app, tap **Scan the QR code**. You can give the computer a name first.
 
 ## Installing the app
 
@@ -128,7 +122,7 @@ brew services restart afk-agents
 |---|---|
 | The app says your computer is **Offline** | Is the companion running? `brew services list` should show `afk-agents started`. If not: `brew services start afk-agents`. If it says started and the app still says Offline, run `brew services restart afk-agents`, wait a minute, then pull down on the app's Home screen. |
 | "That code is incorrect" when pairing the **phone** | The code expired or was already used. Run `afk-agents pairing-code` on the computer for a new one. |
-| "That code is incorrect, already used, or unknown" in **Settings → Pair a new computer** | That screen only takes a code from `afk-agents setup` on a *different* computer that is waiting to join. To pair a phone, use the first-launch screen instead. |
+| "That code is incorrect, already used, or unknown" in **Settings → Pair a new computer** | The code expired or was already used. Run the command that screen shows again, on the computer you are adding. To pair a phone, use the first-launch screen instead. |
 | Claude answers **"Not logged in · Please run /login"**, or nothing starts | Claude Code is not signed in on that computer. Make sure `claude --version` works in a terminal there, then run `claude` and sign in. |
 | Opening a project from the app does nothing, or file editing never loads | The companion is out of date. Run `afk-agents update` (see above). |
 | Everything looks stuck | `brew services restart afk-agents`, then close and reopen the app. |
@@ -151,7 +145,7 @@ python3 -m venv ~/.afk-agents
 ~/.afk-agents/bin/afk-agents setup
 ```
 
-`setup` works exactly as in step 2 above. To keep the companion running and start it automatically, add it as a user service. Create `~/.config/systemd/user/afk-agents.service`:
+`setup` works exactly as in step 3 above. To keep the companion running and start it automatically, add it as a user service. Create `~/.config/systemd/user/afk-agents.service`:
 
 ```ini
 [Unit]
@@ -185,7 +179,7 @@ Without Homebrew or systemd (for example on a Mac), use the same `pip` install a
 ## Your privacy and your control
 
 - The companion only starts and watches sessions on your computer. The app can only act through it.
-- Each phone and each computer has its own key. In the app, **Settings → Paired devices → Revoke** cuts one off at once, for example a lost phone.
+- Each phone and each computer has its own key. In the app, open **Settings**, tap the device and then **Revoke** to cut it off at once, for example a lost phone.
 - Session messages are encrypted between your computer and your phone. Our service carries them but cannot read them. It can still see that your devices are talking, when, and how much.
 - On a Mac, the computer's login and any Claude or Codex token you added are kept in your Keychain, with nothing to click. On Linux they are kept in a file only your user can read. A program running as you can still ask the Keychain for them, so this guards against stolen files and backups, not against such a program. If you ever go back to an older version of the companion on a Mac, run `afk-agents setup` again.
 - Commands that Claude wants to run wait for your approval in the app, unless you chose a more automatic permission mode for a session.
@@ -202,4 +196,4 @@ rm -rf ~/.config/afk-agents
 
 On a Mac, the saved logins are Keychain entries named `afk-agents`. Delete them in Keychain Access.
 
-Then revoke the computer in the app under **Settings → Paired devices**.
+Then revoke the computer in the app: **Settings**, the computer's name, **Revoke**.

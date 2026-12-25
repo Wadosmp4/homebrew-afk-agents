@@ -48,6 +48,7 @@ from uuid import uuid4
 
 from .. import auto_approve as approval_policy
 from .. import permission_rules
+from ..history import parse_time
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
 from .events import TRANSIENT_EVENT_TYPES, Event, EventSequencer, truncate_tool_result_content
@@ -559,7 +560,7 @@ class ObserveAdapter:
         pending = b""
         try:
             while True:
-                with open(path, "rb") as f:
+                with open(path, "rb") as f:  # noqa: ASYNC230 - a local file, and only its newest part is read
                     f.seek(offset)
                     chunk = f.read()
                 if chunk:
@@ -583,14 +584,19 @@ class ObserveAdapter:
         except (json.JSONDecodeError, UnicodeDecodeError):
             return
 
-        # Simplify pass: reads session.agent directly rather than a second
-        # explicit `agent` parameter - session.agent was already set (to
-        # this same value) one call earlier, at the point this session was
-        # first discovered (see _get_or_create's own agent param).
-        if session.agent == "codex":
-            self._normalize_codex_line(session, entry)
-            return
+        try:
+            if session.agent == "codex":
+                self._normalize_codex_line(session, entry)
+            else:
+                self._normalize_claude_entry(session, entry)
+        except Exception as exc:
+            # The transcript belongs to another program and its format can change. A line in a shape this does not
+            # know is left out; ending the watch over it would lose everything that comes after.
+            if not session.skipped_a_line:
+                session.skipped_a_line = True
+                logger.warning("skipping a transcript line of %s: %s", session.session_id, type(exc).__name__)
 
+    def _normalize_claude_entry(self, session: "_ObserveSession", entry: dict) -> None:
         # U10 (R16): every real transcript entry carries the session's cwd;
         # capture it regardless of whether this particular line has
         # message content, so git_status/git_diff work as soon as any
@@ -726,8 +732,8 @@ class ObserveAdapter:
         if started is None or not result_timestamp:
             return None
         try:
-            start = datetime.fromisoformat(started)
-            end = datetime.fromisoformat(result_timestamp)
+            start = parse_time(started)
+            end = parse_time(result_timestamp)
         except ValueError:
             return None
         return max((end - start).total_seconds() * 1000, 0.0)
@@ -931,6 +937,7 @@ class _ObserveSession:
         # When this session's transcript last had a line, or when it was found: what the watch cap counts by.
         self.last_activity = time.time()
         self.tool_started_at: dict[str, str] = {}
+        self.skipped_a_line = False  # said once per session, not for every such line
         self.cwd: Optional[str] = None  # U10 (R16): captured from a JSONL entry's own `cwd` field
         self.opened = False
         # True from the first step of a turn until its end has been seen in the transcript. `announced_from_transcript`

@@ -47,6 +47,9 @@ packages = ["companion", "companion.actions", "companion.adapters"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# See the root pyproject.toml.
+timeout = 60
+timeout_method = "signal"
 # Real websocket/uvicorn fixtures (test_daemon.py) mean a just-cancelled
 # asyncio.Task's coroutine frame is sometimes only actually garbage-
 # collected well after the test that cancelled it has already finished -

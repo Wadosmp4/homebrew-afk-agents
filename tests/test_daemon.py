@@ -1186,6 +1186,73 @@ async def test_a_repeated_start_session_request_starts_nothing_more(running_daem
         await phone.close()
 
 
+def _starts_counted(app) -> list[str]:
+    rows = app.state.db.query_all("SELECT request_id FROM session_starts ORDER BY created_at")
+    return [row["request_id"] for row in rows]
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_fails_is_given_back_and_the_phone_is_told_why(relay, running_daemon, phone_token, tmp_path):
+    """The whole way round: the relay counted the start, the computer could not carry it out, so the free account has
+    it back and the phone can say why at once instead of waiting for a session that is not coming."""
+    app, _port, _db = relay
+    daemon, port, _fake_clients = running_daemon
+    folder = tmp_path / "project"
+    folder.mkdir()
+    make_client = daemon.sdk_adapter._client_factory
+
+    def failing_client(options):
+        client = make_client(options)
+
+        async def connect(prompt=None):
+            raise RuntimeError("secret detail: /Users/me/.claude token=abc")
+
+        client.connect = connect
+        return client
+
+    phone = await _FakePhone.connect(port, phone_token)
+    start = {"kind": "start_session", "class": "start", "cwd": str(folder), "client_request_id": "req-1"}
+    try:
+        daemon.sdk_adapter._client_factory = failing_client
+        await phone.send_action(start)
+        event = await phone.next_event()
+        assert event["type"] == "session_start_failed"
+        assert event["session_id"] == "_session_start"
+        assert event["data"] == {
+            "client_request_id": "req-1",
+            "reason": "Claude Code couldn't be started on this computer.",
+        }
+        await _wait_until(lambda: _starts_counted(app) == [])
+
+        # The same request can be tried again, and counts once it works.
+        daemon.sdk_adapter._client_factory = make_client
+        await phone.send_action(start)
+        assert (await phone.next_event())["type"] == "session_started"
+        await _wait_until(lambda: _starts_counted(app) == ["req-1"])
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_a_repeat_of_a_start_that_worked_is_never_reported_as_failed(relay, running_daemon, phone_token):
+    """A phone that sends a started request again, now with something that cannot work, must not get its use back."""
+    app, _port, _db = relay
+    _daemon, port, _fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    start = {"kind": "start_session", "class": "start", "cwd": "/tmp/some-repo", "client_request_id": "req-1"}
+    try:
+        await phone.send_action(start)
+        assert (await phone.next_event())["type"] == "session_started"
+
+        await phone.send_action({**start, "agent": "no-such-agent"})
+        await phone.send_action({**start, "client_request_id": "req-2"})
+        event = await phone.next_event()
+        assert (event["type"], event["data"]["client_request_id"]) == ("session_started", "req-2")
+        assert _starts_counted(app) == ["req-1", "req-2"]
+    finally:
+        await phone.close()
+
+
 @pytest.mark.asyncio
 async def test_start_session_action_with_agent_codex_echoes_client_request_id_through(
     running_daemon_with_codex, phone_token
@@ -1317,16 +1384,17 @@ async def test_start_session_action_with_agent_claude_code_or_omitted_is_unchang
 
 @pytest.mark.asyncio
 async def test_start_session_action_with_unknown_agent_is_rejected(running_daemon_with_codex, phone_token):
-    """R2: an unrecognized agent value is rejected outright - no session
-    created on either adapter, and (since start_session has no dedicated
-    confirm-back event) no event reaches the phone at all."""
+    """An unrecognized agent value starts nothing on either adapter, and the phone is told."""
     daemon, port, fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo", "agent": "gemini"})
+        await phone.send_action(
+            {"kind": "start_session", "cwd": "/tmp/some-repo", "agent": "gemini", "client_request_id": "req-1"}
+        )
 
-        with pytest.raises(asyncio.TimeoutError):
-            await phone.next_event(timeout=0.3)
+        event = await phone.next_event()
+        assert event["type"] == "session_start_failed"
+        assert event["data"]["client_request_id"] == "req-1"
 
         assert daemon.sdk_adapter.discover_sessions() == []
         assert daemon.codex_adapter.discover_sessions() == []
@@ -1340,14 +1408,9 @@ async def test_start_session_action_with_unknown_agent_is_rejected(running_daemo
 async def test_start_session_action_with_agent_codex_and_an_unrecognized_sandbox_fails_to_create_a_session(
     running_daemon_with_codex, phone_token
 ):
-    """Codex Model & Sandbox Config plan (001), U2 (R6): an invalid sandbox
-    string raises inside CodexAdapter.connect (U1's name-based Sandbox[...]
-    lookup) and propagates up through start_session's existing outer
-    exception handler - fails closed, exactly like the unknown-agent case
-    above, rather than creating a session with a corrupted or silently
-    ignored sandbox. No start_session-specific confirm-back event exists, so
-    (like the unknown-agent case) declining to create a session is the
-    entire observable behavior - no event reaches the phone at all."""
+    """An invalid sandbox string raises inside CodexAdapter.connect, so the start fails, like the unknown agent above,
+    rather than creating a session with a corrupted or silently ignored sandbox. A start that carries no request id
+    has nothing the phone could match an answer to, so none is sent."""
     daemon, port, fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -1433,7 +1496,7 @@ async def test_respond_to_permission_action_forwards_a_durable_resolution_event(
         await phone.next_event()  # session_started
         client = fake_clients[0]
 
-        asyncio.create_task(
+        asking = asyncio.create_task(
             client.options.can_use_tool("Bash", {"command": "ls"}, ToolPermissionContext(tool_use_id="tool-1"))
         )
         event = await phone.next_event()
@@ -1446,6 +1509,7 @@ async def test_respond_to_permission_action_forwards_a_durable_resolution_event(
         assert resolved_event["type"] == "permission_resolved"
         assert resolved_event["data"]["request_id"] == "tool-1"
         assert resolved_event["data"]["decision"] == "allow"
+        assert (await asking).behavior == "allow"
     finally:
         await phone.close()
 
@@ -2306,7 +2370,7 @@ async def test_send_message_for_a_stale_session_id_resumes_it_from_its_own_trans
         # the original action actually goes through. _next_sdk_session_started
         # also filters out observe_adapter's own unrelated session_started
         # for the same file (see that helper's own docstring).
-        started = await _next_sdk_session_started(phone, "old-session-1")
+        await _next_sdk_session_started(phone, "old-session-1")
 
         message_event = await phone.next_event()
         assert message_event["type"] == "user_message"
@@ -3076,6 +3140,29 @@ async def test_start_session_records_the_resolved_cwd_as_recent(running_daemon, 
 
 
 @pytest.mark.asyncio
+async def test_a_session_that_runs_is_not_reported_as_failed_when_noting_it_fails(
+    running_daemon, phone_token, tmp_path
+):
+    daemon, port, fake_clients = running_daemon
+    (tmp_path / "not-a-folder").write_text("")
+    daemon.recents_path = str(tmp_path / "not-a-folder" / "recent_projects.json")
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo", "client_request_id": "r1"})
+        started = await phone.next_event()
+        assert started["type"] == "session_started"
+
+        # The next thing the phone hears is about its message, not that the start failed.
+        await phone.send_action({"kind": "send_message", "session_id": started["session_id"], "text": "hello"})
+        assert (await phone.next_event())["type"] == "user_message"
+        # And the session can still be resumed after a restart.
+        record = session_registry.get_session(started["session_id"], daemon.session_registry_path)
+        assert record is not None
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
 async def test_list_active_sessions_action_returns_a_snapshot_of_both_adapters(running_daemon, phone_token):
     """Regression test: SessionListScreen.tsx has no other way to learn
     what's already running once its own component instance has been
@@ -3663,16 +3750,9 @@ async def test_set_cli_settings_rejects_a_non_dict_cli_env_instead_of_crashing(r
 
 
 @pytest.mark.asyncio
-async def test_a_cli_env_secret_never_appears_in_scrubbed_action_logging(running_daemon, phone_token, monkeypatch, caplog):
-    """code-review finding (P3): _ACTION_KEYS_NEVER_LOGGED only redacted
-    "token" - a secret placed in cli_env via set_cli_settings (misuse, but
-    possible) could otherwise get logged in full at ERROR level if dispatch
-    later raises for an unrelated reason. Forces that failure path directly
-    via monkeypatching save_config to raise, then asserts the secret value
-    never appears in the logged (scrubbed) action."""
+async def test_an_action_that_fails_is_logged_without_its_values(running_daemon, phone_token, monkeypatch, caplog):
     import logging
 
-    from companion import daemon as daemon_module
 
     def boom(*args, **kwargs):
         raise RuntimeError("simulated dispatch failure")
@@ -3692,7 +3772,26 @@ async def test_a_cli_env_secret_never_appears_in_scrubbed_action_logging(running
 
     logged_text = caplog.text
     assert "s3cr3t-value" not in logged_text
-    assert "[redacted]" in logged_text
+    assert "'set_cli_settings'" in logged_text and "cli_env" in logged_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", ["gone", None])
+async def test_a_message_or_file_for_a_session_this_computer_lacks_is_not_written_to_the_log(
+    running_daemon, caplog, session_id
+):
+    """The log is a plain file; what the phone sends reaches this computer encrypted."""
+    daemon, _port, _fake_clients = running_daemon
+    actions = [
+        {"kind": "send_message", "text": "PRIVATE prompt"},
+        {"kind": "write_session_file", "path": "a.py", "previous_content": "PRIVATE old", "new_content": "PRIVATE new"},
+    ]
+    with caplog.at_level("INFO"):
+        for action in actions:
+            await daemon._handle_action(_RecordingWs(), {**action, **({"session_id": session_id} if session_id else {})})
+
+    assert "PRIVATE" not in caplog.text
+    assert "'send_message'" in caplog.text and "previous_content" in caplog.text
 
 
 # --- U2: account-settings actions and custom-token setup ---
@@ -4654,7 +4753,7 @@ async def test_an_exception_in_one_of_the_new_sentinel_actions_does_not_kill_the
 
 # --- U6: secret redaction from forwarded event content ---
 
-from companion.daemon import _redact_secrets, _scrub_action_for_logging  # noqa: E402
+from companion.daemon import _redact_secrets  # noqa: E402
 
 
 def test_redact_secrets_replaces_an_exact_substring_match_in_a_string():
@@ -4691,33 +4790,6 @@ def test_redact_secrets_passes_through_non_string_leaf_values():
     value = {"count": 3, "active": True, "missing": None}
 
     assert _redact_secrets(value, ("sk-secret-1",)) == value
-
-
-def test_scrub_action_for_logging_redacts_a_raw_token_field():
-    """KTD4: a token field in an action dict (older phones sent one in
-    set_personal_account_token, which is now refused) was never written to
-    self.config - _redact_secrets (keyed on already-configured values)
-    can't catch it, so the generic action-failure logger keeps its own
-    scrub as defence in depth."""
-    action = {"kind": "set_personal_account_token", "device_id": "mac-1", "token": "sk-ant-oat-not-yet-saved"}
-
-    assert _scrub_action_for_logging(action) == {
-        "kind": "set_personal_account_token",
-        "device_id": "mac-1",
-        "token": "[redacted]",
-    }
-
-
-def test_scrub_action_for_logging_leaves_other_actions_unchanged():
-    action = {"kind": "start_session", "cwd": "/tmp/some-repo"}
-
-    assert _scrub_action_for_logging(action) == action
-
-
-def test_scrub_action_for_logging_is_a_no_op_when_the_token_key_is_absent():
-    action = {"kind": "set_active_account", "active_account": "personal"}
-
-    assert _scrub_action_for_logging(action) == action
 
 
 @pytest.mark.asyncio
@@ -5143,8 +5215,7 @@ async def test_a_claude_and_codex_rate_limit_type_collision_keeps_their_offers_i
         claude_session_id = started_claude["session_id"]
 
         await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo", "agent": "codex"})
-        started_codex = await phone.next_event()
-        codex_session_id = started_codex["session_id"]
+        await phone.next_event()  # session_started (codex)
 
         sdk_client = fake_sdk_clients[0]
         _push_rate_limit(sdk_client, claude_session_id, status="allowed_warning", utilization=0.9, rate_limit_type="primary")
@@ -5504,14 +5575,12 @@ async def test_accepted_codex_originated_handoff_seeds_new_claude_session_with_d
 
 
 @pytest.mark.asyncio
-async def test_accepted_claude_originated_handoff_falls_back_to_no_digest_line_when_digest_generation_fails(
-    running_daemon_with_codex, phone_token, tmp_path, monkeypatch
+@pytest.mark.parametrize("transcript_says_anything", [True, False])
+async def test_a_handoff_without_a_summary_still_says_what_the_user_asked_and_what_was_done(
+    running_daemon_with_codex, phone_token, tmp_path, monkeypatch, transcript_says_anything
 ):
-    """Scenario 3: digest.generate_digest's own documented fail-closed
-    contract (returns None - no ANTHROPIC_API_KEY, timeout, any other
-    failure) must not block the handoff - it only degrades the seed
-    message to _HANDOFF_NO_DIGEST_LINE, seeded alongside the diff exactly
-    as it would be otherwise."""
+    """Claude writes the summary, and a handoff is offered because Claude is at its limit: it often cannot. The new
+    agent then gets the user's last request and the session's own latest notes, beside the diff."""
     from companion import agent_limit_coordinator as agent_limit_coordinator_module
     from companion import digest as digest_module
     from companion import history as history_module
@@ -5523,7 +5592,15 @@ async def test_accepted_claude_originated_handoff_falls_back_to_no_digest_line_w
     monkeypatch.setattr(
         history_module,
         "read_session_history",
-        lambda session_id, projects_dir=None: [{"type": "assistant_message", "timestamp": "t1", "data": {}}],
+        lambda session_id, projects_dir=None: (
+            [
+                {"type": "user_message", "timestamp": "t1", "data": {"text": "Add a --json flag\n\n" + "detail " * 200}},
+                {"type": "assistant_message", "timestamp": "t2", "data": {"text": "The parser takes it now."}},
+                {"type": "tool_call", "timestamp": "t3", "data": {"tool": "Bash", "input": {"command": "npm test"}}},
+            ]
+            if transcript_says_anything
+            else [{"type": "assistant_message", "timestamp": "t1", "data": {}}]
+        ),
     )
 
     async def _fake_generate_digest_returns_none(*args, **kwargs):
@@ -5564,7 +5641,14 @@ async def test_accepted_claude_originated_handoff_falls_back_to_no_digest_line_w
         assert result["ok"] is True  # a fail-closed digest never fails the handoff itself
 
         seed_text = by_session[new_session_id][1]["data"]["text"]
-        assert agent_limit_coordinator_module._HANDOFF_NO_DIGEST_LINE in seed_text
+        no_summary = agent_limit_coordinator_module._HANDOFF_NO_DIGEST_LINE
+        if transcript_says_anything:
+            assert "## The user's last request\nAdd a --json flag\n\n" + ("detail " * 200).strip() in seed_text
+            assert "no summary could be written" in seed_text
+            assert "agent: The parser takes it now.\ntool not finished: Bash npm test" in seed_text
+            assert no_summary not in seed_text and "## Summary" not in seed_text
+        else:
+            assert f"## Summary\n{no_summary}" in seed_text
         assert "+changed content" in seed_text
     finally:
         await phone.close()

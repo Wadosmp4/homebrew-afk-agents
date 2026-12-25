@@ -4,7 +4,7 @@ import urllib.error
 
 import pytest
 
-from companion import cli, updater
+from companion import cli, single_instance, updater
 
 
 class Recorder:
@@ -26,11 +26,11 @@ class Recorder:
 
 
 def _update(recorder, *, have="0.3.0", latest="0.3.1", to=None, check=False, force=False, dry=False, sessions=0,
-            install="pip", **_):
+            install="pip", running=False, **_):
     return updater.run_update(
         to=to, check_only=check, force=force, dry_run=dry,
         read_status=lambda: sessions, run=recorder.run, fetch_latest=lambda: latest,
-        current=lambda: have, echo=recorder.echo, install=install,
+        current=lambda: have, echo=recorder.echo, install=install, is_running=lambda: running,
     )
 
 
@@ -96,10 +96,37 @@ def test_running_sessions_block_the_update_unless_forced():
     assert len(forced.commands) == 2
 
 
-def test_an_unreachable_daemon_does_not_block_the_update():
+def test_a_stopped_daemon_does_not_block_the_update():
     rec = Recorder()
-    assert _update(rec, sessions=None) == 0
+    assert _update(rec, sessions=None, running=False) == 0
     assert len(rec.commands) == 2
+
+
+def test_a_running_daemon_that_does_not_answer_may_have_sessions_so_the_update_needs_force():
+    rec = Recorder()
+    assert _update(rec, sessions=None, running=True) == 1
+    assert rec.commands == []
+    assert "did not say" in rec.text and "--force" in rec.text
+
+    forced = Recorder()
+    assert _update(forced, sessions=None, running=True, force=True) == 0
+    assert len(forced.commands) == 2
+
+
+def test_whether_the_daemon_runs_is_read_from_its_lock(monkeypatch, tmp_path):
+    config_path = str(tmp_path / "session_registry.db")
+    monkeypatch.setattr(updater, "DEFAULT_SESSION_REGISTRY_PATH", config_path)
+
+    def update():
+        return updater.run_update(
+            to=None, check_only=False, force=False, dry_run=True, read_status=lambda: None, fetch_latest=lambda: "0.3.1",
+            current=lambda: "0.3.0", echo=lambda text: None, install="pip",
+        )
+
+    lock = single_instance.hold(config_path, wait=False)
+    assert update() == 1
+    lock.close()
+    assert update() == 0
 
 
 def test_a_failed_upgrade_never_restarts_the_running_version():

@@ -4,10 +4,11 @@
 > (Mac and Linux, pairing your phone, updating, troubleshooting). The rest of
 > this file is the technical reference.
 
-Background daemon that authenticates to the relay and holds a persistent,
-auto-reconnecting connection with heartbeats (U2). Adapters that discover
-and drive/observe Claude Code sessions (U3, U4) hang off this daemon in
-later units.
+Background daemon on the computer where the agents run. It holds one
+persistent, auto-reconnecting connection to the relay, starts and drives
+Claude Code and Codex sessions, watches the Claude sessions started
+elsewhere on the computer, and encrypts everything it sends so that only the
+account's phones can read it (`docs/protocol/e2ee-v1.md`).
 
 ## Setup
 
@@ -34,42 +35,35 @@ pip install .                  # from the repo root - installs the afk-agents CL
 
 ## Pairing a new machine
 
-### `setup` (recommended - any Mac, in any state)
+### `setup` (recommended - any computer, in any state)
 
-One command, whether this is your very first Mac or your fifth - no
-relay URL, database, or token ever typed by hand (`--relay-url` falls
-back to the `AFK_RELAY_URL` environment variable if you've set one):
+One command, whether this is your very first computer or your fifth:
 
 ```bash
 afk-agents setup
 ```
 
-- Already has a config? Just prints your phone's pairing code.
-- No config, and you have a one-time bootstrap code your relay operator
-  generated locally (`python3 -m relay.bootstrap_companion` - see
-  `relay/README.md`'s "First-time setup")? Answer "y" when asked, enter
-  it, and `setup` claims this companion's first device token, writes
-  `~/.config/afk-agents/config.json` itself, then
-  immediately prints your phone's pairing code too.
-- No config, and no bootstrap code - just an already-paired phone?
-  Answer "n" and `setup` requests a short code, prints it, and waits for
-  that phone to approve it from "Connect a new Mac," same as `pair`
-  below.
+- Already has a config? It shows a pairing code for a phone.
+- No config, and you have an invitation code (one string starting with
+  `AFK1.`, minted by the relay's operator with
+  `python3 -m relay.bootstrap_companion --public-url ...`)? Answer "y",
+  paste it, and `setup` claims this computer's first device token, saves the
+  config, and shows a pairing code for your phone. `--invite <code>` skips the
+  question.
+- No config, but a phone that is already paired? Use the command the app shows
+  under **Add a computer**: it carries the relay's address. `setup` then shows
+  a code for that phone to approve, same as `pair` below.
 
-### `pair` (the direct form, additional Macs)
-
-If you already know a phone is paired and want to skip `setup`'s
-question:
+### `pair` (the direct form, additional computers)
 
 ```bash
 afk-agents pair --relay-url https://your-relay-host
 ```
 
-This prints a short code and waits. Open the mobile app, go to "Connect a
-new Mac," and enter the code - your phone (already trusted) vouches for
-this companion, `pair` picks up its new token automatically, and writes
-the config itself. See `relay/pairing.py`'s module comment for the full
-request/approve/claim design.
+This shows a QR code, and the same as one line of text, and waits. In the app
+open **Settings → Pair a new computer** and scan it: your phone (already
+trusted) vouches for this computer, and `pair` collects its token and saves
+the config. See `relay/pairing.py` for the request, approval and claim.
 
 ### `configure` (manual fallback)
 
@@ -79,24 +73,25 @@ If you already have a device token some other way (scripting, etc):
 afk-agents configure --relay-url wss://your-relay-host/ws/companion --device-token <token>
 ```
 
-which writes the same config file (override the path with
-`--config-path`, or `load_config`'s own argument if calling it directly).
-
 ### Getting another phone a pairing code
-
-Once a companion is configured (any path above), it has its own device
-token - so it can request a phone pairing code itself, rather than you
-hand-writing an authenticated `curl` call against `/pairing/register`.
-`setup` already does this automatically; to get another one later
-without re-running `setup`:
 
 ```bash
 afk-agents pairing-code
 ```
 
-Prints a relay address and an 8-digit code - enter both in the mobile
-app's Pair screen. See `relay/README.md`'s "First-time setup" for the
-full walkthrough from a fresh deploy through a paired phone.
+Shows a QR code to scan on the app's first screen, and the same as one line of
+text starting with `AFKP1.`. The companion has to be running for the phone to
+finish pairing: it gets the encryption keys from it. Add `--show-relay` for an
+app build that asks for the relay's address.
+
+### Where it keeps things
+
+Everything is in `~/.config/afk-agents/`, readable by your user only. Settings
+and the session list are in `session_registry.db` (SQLite). On a Mac the
+secrets (the device token, the encryption keys, a Claude token or OpenAI key
+you added) are in the login Keychain as entries named `afk-agents`; on Linux
+they are in the same database. A `config.json` from an early version is read
+once and moved over. Every command takes `--config-path` to use another place.
 
 ## Running manually
 
@@ -150,5 +145,8 @@ use it.
 
 ```bash
 pip install -r companion/requirements-dev.txt
-pytest companion/
+pytest -c pyproject.toml --rootdir=. companion/tests   # from the repo root
 ```
+
+Some of them run the real relay, so they need Postgres on port 5433; see
+`e2e/README.md`.

@@ -51,7 +51,9 @@ cover here.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Callable, Optional
 
@@ -114,6 +116,60 @@ _DRAIN_MAX_CONSECUTIVE_FAILURES = 5
 # distinct from those window names (and from Claude's own five_hour/
 # seven_day/... vocabulary) is used instead of a stale guess.
 _HARD_LIMIT_ERROR_RATE_LIMIT_TYPE = "usage_limit"
+
+
+# Logging in with a key replaces the login stored in the user's own Codex folder, which their terminal uses too. With
+# this setting the engine holds the key in memory for this one process, and everything else about their Codex setup
+# (settings, instructions, skills, saved sessions) applies as usual.
+_KEY_IN_MEMORY_ONLY = 'cli_auth_credentials_store="ephemeral"'
+
+
+class CodexLoginError(Exception):
+    """The separate OpenAI key could not be used without touching the user's own Codex login."""
+
+
+def _new_client(*, key_in_memory: bool) -> Any:
+    from openai_codex import AsyncCodex, CodexConfig
+
+    return AsyncCodex(CodexConfig(config_overrides=(_KEY_IN_MEMORY_ONLY,)) if key_in_memory else None)
+
+
+def _login_file() -> str:
+    return os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "auth.json")
+
+
+def _read_login() -> Optional[bytes]:
+    try:
+        with open(_login_file(), "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def _put_back_login(before: Optional[bytes]) -> None:
+    if before is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(_login_file())
+        return
+    # Written in place, which keeps the file's own permissions.
+    with open(_login_file(), "wb") as f:
+        f.write(before)
+
+
+async def _login_with_key(client: Any, api_key: str) -> None:
+    """Logs this one client in with the user's separate key. An engine that ignores `_KEY_IN_MEMORY_ONLY` would write
+    the key over their own login, so that is looked for, undone, and the session does not start. Only our key turning
+    up in the file counts as that: the user's own Codex may renew its login there at any moment."""
+    before = await asyncio.to_thread(_read_login)
+    await client.login_api_key(api_key)
+    after = await asyncio.to_thread(_read_login)
+    key = api_key.encode("utf-8")
+    if after is not None and key in after and (before is None or key not in before):
+        await asyncio.to_thread(_put_back_login, before)
+        raise CodexLoginError(
+            "This version of Codex cannot use a separate OpenAI key without replacing your own Codex login, so the "
+            "session was not started and your login was put back. Update Codex, or choose the computer's own login."
+        )
 
 
 def _is_spawn_subagent_call(item: Any) -> bool:
@@ -239,14 +295,10 @@ class CodexAdapter:
         api_key: Optional[str] = None,
         client_request_id: Optional[str] = None,
     ) -> None:
-        """Codex Agent Integration plan (002), U2 (PKTD3): `api_key` is now
-        an explicit, caller-resolved value rather than this adapter reading
-        OPENAI_API_KEY out of its own process environment - the daemon is
-        the one place that knows whether codex_active_account is "personal"
-        (pass the configured codex_personal_api_key) or "vscode" (pass
-        nothing, the default). Omitting it entirely keeps today's
-        implicit-default "vscode" behavior - skip login_api_key() and let
-        the ambient CLI/SDK login resolve itself, exactly as before.
+        """`api_key` is resolved by the caller, never read from this process's own environment: the daemon is the one
+        place that knows whether the user chose their separate key ("personal") or the computer's own login
+        ("vscode", no key passed). Without a key Codex uses whatever login it finds on this computer; with one, only
+        this session does (see `_login_with_key`).
 
         Codex Model & Sandbox Config plan (001), U1: `sandbox` is converted
         via the shared `_sandbox_from_wire()` helper above (name-based
@@ -264,9 +316,11 @@ class CodexAdapter:
         if session_id in self._sessions:
             raise ValueError(f"session already connected: {session_id}")
 
-        from openai_codex import ApprovalMode, AsyncCodex
+        from openai_codex import ApprovalMode
 
-        client = self._client_factory() if self._client_factory is not None else AsyncCodex()
+        client = (
+            self._client_factory() if self._client_factory is not None else _new_client(key_in_memory=bool(api_key))
+        )
         # Code-review fix: a failure anywhere in this setup sequence must
         # not leak the just-constructed client - nothing else can reach it
         # to close it otherwise, since it's never stored until the
@@ -276,7 +330,7 @@ class CodexAdapter:
         try:
             sandbox_enum = _sandbox_from_wire(sandbox)
             if api_key:
-                await client.login_api_key(api_key)
+                await _login_with_key(client, api_key)
             resolved_cwd = cwd or self._cwd
             thread = await client.thread_start(
                 approval_mode=ApprovalMode.auto_review, cwd=resolved_cwd, model=model, sandbox=sandbox_enum
@@ -337,20 +391,33 @@ class CodexAdapter:
         else:
             turn_input = TextInput(text=text)
             session.emit("user_message", text=text)
-        # Code-review fix: a still-running previous turn's background task
-        # must not be silently overwritten/orphaned by this turn's own
-        # current_turn/stream_task assignment below - cancel it first so
-        # exactly one stream task is ever tracked per session.
-        if session.stream_task is not None and not session.stream_task.done():
-            session.stream_task.cancel()
-        # Code-review fix (P2): `session.current_turn` isn't reassigned
-        # until after `await session.thread.turn(...)` resolves below -
-        # `turn_starting` records "a new turn is in the process of
-        # starting" for the whole window that await is in flight, so
-        # interrupt() (which runs concurrently, dispatched by daemon.py as
-        # its own unordered asyncio.create_task) has something to check
-        # instead of seeing only the previous (already-finished, or None)
-        # current_turn and missing the newly-starting turn entirely.
+        # One at a time and in the order they arrived: the daemon runs every action from the phone as its own task.
+        async with session.send_lock:
+            added = await self._add_to_running_turn(session, turn_input)
+            # Ending the session is one of the ways the running turn it waited for can be over.
+            if not added and self._sessions.get(session_id) is session:
+                await self._start_turn(session, turn_input)
+
+    @staticmethod
+    async def _add_to_running_turn(session: "_CodexSession", turn_input: Any) -> bool:
+        """Hands a message to the turn that is under way, which answers it on the stream already being read. Starting
+        another turn instead would not work: the engine folds the message into the running one all the same, and the
+        new turn it names never reports anything. False once no turn is running."""
+        running = session.stream_task
+        if running is None or running.done():
+            return False
+        try:
+            await session.current_turn.steer(turn_input)
+            return True
+        except Exception as exc:
+            # It ended a moment ago, or is of a kind that takes no additions. Its last output is still being read.
+            logger.info("Codex session %s: waiting for the running turn to end: %s", session.session_id, exc)
+        await asyncio.wait({running})
+        return False
+
+    async def _start_turn(self, session: "_CodexSession", turn_input: Any) -> None:
+        # `current_turn` points at the new turn only once `thread.turn` returns. A Cancel in between (its own task,
+        # like every action) sees `turn_starting` and leaves a request, rather than reaching for the previous turn.
         session.turn_starting = True
         try:
             turn_handle = await session.thread.turn(
@@ -358,17 +425,12 @@ class CodexAdapter:
             )
         except Exception as exc:
             session.turn_starting = False
-            logger.warning("Codex turn failed to start for session %s: %s", session_id, exc)
+            logger.warning("Codex turn failed to start for session %s: %s", session.session_id, exc)
             session.emit("error", message=str(exc))
             return
         session.current_turn = turn_handle
         session.turn_starting = False
         if session.interrupt_requested:
-            # A Cancel arrived while the turn above was still starting
-            # (turn_starting was True) - it couldn't reach this turn then,
-            # since current_turn didn't point to it yet, so it recorded
-            # the request instead of silently missing it. Honor it now
-            # that the turn handle actually exists.
             session.interrupt_requested = False
             await turn_handle.interrupt()
         session.stream_task = asyncio.create_task(self._drive_turn(session, turn_handle))
@@ -732,13 +794,10 @@ class CodexAdapter:
         )
 
         if isinstance(notification, TurnCompletedNotification):
-            # Code-review fix (P0): the turn finishing was previously never
-            # signaled at all - mirrors SDKAdapter's own ResultMessage ->
-            # waiting_for_input emit (sdk_adapter.py), which is what tells
-            # the phone "the agent is done, your turn" and clears its own
-            # "thinking" indicator. Without this, every ordinary Codex turn
-            # that completes without a fresh tool call as its last item left
-            # the phone waiting forever with no signal the turn ever ended.
+            # The last message of a turn, whether it completed, failed or was interrupted. A command that was running
+            # when it was stopped is never reported as finished, and would go on spinning on the phone.
+            self._emit_synthetic_errors_for_open_items(session, open_item_ids)
+            # What tells the phone that the agent is done and it is the user's turn, as SDKAdapter does.
             session.emit("waiting_for_input", subtype="codex_turn_completed")
             return
 
@@ -779,6 +838,11 @@ class CodexAdapter:
             return
 
         if isinstance(notification, ErrorNotification):
+            if notification.will_retry:
+                # Codex tries again by itself ("Reconnecting... 1/5") and the turn goes on. If it gives up, another
+                # one follows that says so.
+                logger.info("Codex session %s: %s", session.session_id, notification.error.message)
+                return
             # Code-review fix (P2): see _drive_turn's own comment on
             # open_item_ids - an ErrorNotification is Codex's own in-band
             # "this turn failed" signal, same real-world trigger the
@@ -868,6 +932,8 @@ class _CodexSession:
         # instead of being silently missed.
         self.turn_starting = False
         self.interrupt_requested = False
+        # Held while a message is handed over, so that a second one cannot start a turn beside the first.
+        self.send_lock = asyncio.Lock()
         self._ended = False
 
     def emit(self, type_: str, **data: Any) -> Event:

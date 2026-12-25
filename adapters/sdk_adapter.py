@@ -62,6 +62,7 @@ from ..attachments import (
     attachment_metadata,
     format_attachment_note,
 )
+from ..auto_approve import is_ordinary_edit
 from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
 from ..session_registry import DEFAULT_SESSION_REGISTRY_PATH
@@ -83,7 +84,7 @@ SummarySupportCheck = Callable[[Optional[str], dict[str, str], Optional[str]], b
 # as the only thing that ever notices. Bounded the same way every other
 # await-on-an-external-process call in this codebase is, rather than left
 # open-ended.
-# The tools Accept edits mode allows without asking.
+# The tools Accept edits mode allows without asking, for a file in the project.
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 _LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS = 10.0
 
@@ -1012,11 +1013,13 @@ class _Session:
     def settle_pending_for_mode(self, mode: str) -> None:
         """A mode change reaches only the requests that come after it, but someone who switches to a mode that would
         have allowed what is waiting expects it to go ahead: allow those requests now. A question for the user is
-        never answered on their behalf."""
+        never answered on their behalf, and an edit "Accept edits" would still ask about (outside the project, or to
+        a file that decides what runs next) stays on the phone."""
         for request_id, (tool_name, tool_input) in list(self.pending_details.items()):
             if _is_structured_question(tool_input):
                 continue
-            if mode == "bypassPermissions" or (mode == "acceptEdits" and tool_name in EDIT_TOOLS):
+            accepted_edit = tool_name in EDIT_TOOLS and is_ordinary_edit(tool_input, self.cwd)
+            if mode == "bypassPermissions" or (mode == "acceptEdits" and accepted_edit):
                 self.resolve_permission(request_id, "allow")
 
     def resolve_permission(self, request_id: str, decision: str, message: str = "") -> None:

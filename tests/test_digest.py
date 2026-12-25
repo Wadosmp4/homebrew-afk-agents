@@ -536,3 +536,33 @@ async def test_the_overview_is_told_how_many_sessions_there_are_and_given_no_exa
     assert api_client.calls[0]["messages"][0]["content"].startswith("Active sessions: 2\n###")
     # An example such as "4 others running" gets copied into the answer.
     assert "others running" not in api_client.calls[0]["system"]
+
+
+@pytest.mark.asyncio
+async def test_a_summary_does_not_need_what_only_newer_pythons_have(monkeypatch):
+    """`asyncio.timeout` came with Python 3.11; the companion supports 3.10."""
+    monkeypatch.delattr(asyncio, "timeout")
+
+    assert await digest.generate_digest(_SAMPLE_EVENTS, query_fn=_fake_query("Done.")) == "Done."
+    assert await digest.compose_cross_session_digest([{"text": "x"}], query_fn=_fake_query("- app: done")) == "- app: done"
+    api_client = _FakeApiClient(response_text="Done by the API.")
+    assert await digest.generate_digest(_SAMPLE_EVENTS, api_client=api_client) == "Done by the API."
+    assert await digest.generate_digest(_SAMPLE_EVENTS, query_fn=_fake_query("late", delay=5), timeout_seconds=0.01) is None
+
+
+def _asked(text):
+    return {"type": "user_message", "timestamp": "t", "data": {"text": text}}
+
+
+def test_the_last_request_is_the_persons_own_and_whole():
+    events = [_asked("first"), _asked("fix the parser\n\nand its tests"), *_SAMPLE_EVENTS]
+    machine = [_asked("<system-reminder>note</system-reminder>"), _asked("  "), {"type": "user_message", "data": None}]
+
+    assert digest.last_request([*events, *machine], max_chars=1000) == "fix the parser\n\nand its tests"
+    assert digest.last_request(_SAMPLE_EVENTS, max_chars=1000) is None
+
+
+def test_a_very_long_last_request_keeps_its_start_and_end():
+    asked = digest.last_request([_asked("start " + "x" * 500 + " end")], max_chars=100)
+
+    assert len(asked) < 120 and asked.startswith("start") and asked.endswith("end")

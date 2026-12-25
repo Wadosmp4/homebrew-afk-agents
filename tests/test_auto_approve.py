@@ -231,6 +231,23 @@ def test_an_edit_using_a_relative_path_resolves_against_cwd(tmp_path):
         "setup.py",
         "scripts/deploy.sh",
         "Dockerfile",
+        ".npmrc",
+        ".yarnrc.yml",
+        ".gitattributes",
+        ".cursor/mcp.json",
+        ".cursorrules",
+        ".codex/config.toml",
+        ".claude.json",
+        "CLAUDE.md",
+        "web/CLAUDE.local.md",
+        "AGENTS.md",
+        ".github/copilot-instructions.md",
+        # The usual Mac disk does not tell these from the names above.
+        ".GIT/hooks/pre-commit",
+        ".Claude/settings.json",
+        "Package.json",
+        ".ENV",
+        "makefile",
     ],
 )
 def test_a_sensitive_file_is_never_auto_approvable_even_inside_the_project(relative_path, tmp_path):
@@ -246,6 +263,25 @@ def test_ordinary_source_files_near_the_sensitive_names_stay_approvable(relative
     target.parent.mkdir(parents=True, exist_ok=True)
 
     assert is_auto_approvable("Edit", {"file_path": str(target)}, cwd=str(tmp_path)) is True
+
+
+@pytest.mark.parametrize("link, target", [("docs/notes.md", ".git/hooks/pre-commit"), ("docs", ".git/hooks")])
+def test_a_harmless_name_that_links_to_a_sensitive_file_is_not_auto_approvable(link, target, tmp_path):
+    (tmp_path / ".git" / "hooks").mkdir(parents=True)
+    (tmp_path / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\n")
+    (tmp_path / link).parent.mkdir(exist_ok=True)
+    (tmp_path / link).symlink_to(tmp_path / target)
+    path = link if link.endswith(".md") else f"{link}/pre-commit"
+
+    assert is_auto_approvable("Write", {"file_path": path}, cwd=str(tmp_path)) is False
+
+
+def test_a_project_kept_among_claudes_own_worktrees_is_treated_like_any_other(tmp_path):
+    worktree = tmp_path / ".claude" / "worktrees" / "feature"
+    worktree.mkdir(parents=True)
+
+    assert is_auto_approvable("Edit", {"file_path": str(worktree / "src/app.py")}, cwd=str(worktree)) is True
+    assert is_auto_approvable("Edit", {"file_path": str(worktree / ".claude/settings.json")}, cwd=str(worktree)) is False
 
 
 def test_an_edit_with_no_file_path_is_not_auto_approvable(tmp_path):

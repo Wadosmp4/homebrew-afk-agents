@@ -12,7 +12,7 @@ import uuid
 
 import pytest
 
-from companion import attachments, session_registry
+from companion import session_registry
 from companion.attachments import CHUNK_BYTES
 from companion.config import CompanionConfig
 from companion.daemon import CompanionDaemon

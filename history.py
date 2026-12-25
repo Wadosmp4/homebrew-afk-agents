@@ -51,6 +51,12 @@ def _shorten_tool_input(value):
     return value
 
 
+def parse_time(timestamp: str) -> datetime:
+    """A transcript's timestamp. They end in "Z", which `fromisoformat` reads only from Python 3.11 on; the companion
+    supports 3.10. Raises ValueError for anything else it cannot read."""
+    return datetime.fromisoformat(timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp)
+
+
 @dataclass(frozen=True)
 class SessionSummary:
     session_id: str
@@ -162,7 +168,7 @@ def read_session_history(session_id: str, projects_dir: Optional[str] = None) ->
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                events.extend(_events_from_entry(entry, tool_started_at))
+                events.extend(_readable_events(entry, tool_started_at))
     except OSError:
         # The transcript could be deleted/rotated between discovery and
         # this on-demand read - matches _read_cwd/_summarize's own
@@ -203,9 +209,10 @@ def _summarize(transcript: Path) -> SessionSummary:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if entry.get("type") != "user":
+                message = entry.get("message") if isinstance(entry, dict) and entry.get("type") == "user" else None
+                if not isinstance(message, dict):
                     continue
-                text = _first_text(entry.get("message", {}).get("content"))
+                text = _first_text(message.get("content"))
                 if text:
                     preview = text[:_PREVIEW_MAX_CHARS]
                     break
@@ -263,7 +270,7 @@ def _read_last_timestamp(transcript: Path) -> Optional[float]:
         if not isinstance(timestamp, str):
             continue
         try:
-            return datetime.fromisoformat(timestamp).timestamp()
+            return parse_time(timestamp).timestamp()
         except ValueError:
             continue
     return None
@@ -306,6 +313,15 @@ def _message_with_attachments(content: list, timestamp: str) -> Optional[dict]:
             mime = source.get("media_type") if isinstance(source.get("media_type"), str) else "image/*"
             attachments.append({"id": None, "name": "image", "mime": mime, "size": None, "kind": attachment_kind(mime), "role": "embed"})
     return {"type": "user_message", "timestamp": timestamp, "data": {"text": caption, "attachments": attachments}}
+
+
+def _readable_events(entry: Any, tool_started_at: dict[str, str]) -> list[dict]:
+    """The events of one transcript line, none for a line in a shape this does not know. The transcript belongs to
+    Claude Code and its format can change; one such line must not cost the user the rest of the session."""
+    try:
+        return _events_from_entry(entry, tool_started_at)
+    except (AttributeError, KeyError, TypeError):
+        return []
 
 
 def _events_from_entry(entry: dict, tool_started_at: dict[str, str]) -> list[dict]:
@@ -394,7 +410,7 @@ def read_recent_events(session_id: str, projects_dir: Optional[str] = None, *, a
                 entry = json.loads(line)
             except ValueError:  # blank, half-written or not text
                 continue
-            events.extend(_events_from_entry(entry, tool_started_at))
+            events.extend(_readable_events(entry, tool_started_at))
         if len(events) >= at_least or span >= size or span >= _MAX_RECENT_BYTES:
             return events
         span *= 4
@@ -409,8 +425,8 @@ def _duration_since(tool_started_at: dict[str, str], tool_use_id: Optional[str],
     if started is None or not result_timestamp:
         return None
     try:
-        start = datetime.fromisoformat(started)
-        end = datetime.fromisoformat(result_timestamp)
+        start = parse_time(started)
+        end = parse_time(result_timestamp)
     except ValueError:
         return None
     return max((end - start).total_seconds() * 1000, 0.0)

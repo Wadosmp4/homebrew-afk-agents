@@ -43,7 +43,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
+import http.client
 import importlib.metadata
 import json
 from collections import OrderedDict
@@ -53,6 +55,7 @@ import pathlib
 import random
 import re
 import sqlite3
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
@@ -60,7 +63,7 @@ from uuid import uuid4
 
 import websockets
 
-from . import attachments, history, projects, session_registry
+from . import attachments, history, projects, session_registry, single_instance
 from .invite import check_ws_url
 from .keyring import Keyring
 from .open_turns import OpenTurn, OpenTurns
@@ -157,6 +160,13 @@ KEY_ROTATION_CHECK_SECONDS = 60 * 60
 RESTART_CLOSE_CODES = frozenset({1001, 1012})
 RESTART_RETRY_JITTER_S = 1.0
 
+# The relay does not know this computer's login: it was removed from its account, or the account is gone.
+LOGIN_REFUSED_CLOSE_CODE = 4401
+# After that, how often to look on this computer for a login from a new `afk-agents setup`, and how often to offer the
+# relay the refused one again, in case the relay was wrong (one restored from an older copy, say).
+NEW_LOGIN_POLL_SECONDS = 5.0
+REFUSED_LOGIN_RETRY_SECONDS = 15 * 60.0
+
 # A second Unix socket, separate from ObserveAdapter's hooks.sock: it lets
 # `afk-agents precheck` (cli.py) ask a running daemon how many sessions it
 # considers active before someone runs `brew upgrade`. Homebrew has no
@@ -193,22 +203,16 @@ _RESUME_WORTHY_ACTION_KINDS = frozenset({"send_message", "respond_to_permission"
 RESTARTED = "AFK Agents restarted on your computer before this was finished."
 SEND_TO_GO_ON = "Send a message to go on."
 
-# A credential an older phone sends rides straight in the action dict, and _handle_action's generic exception
-# logger logs the whole action on any dispatch failure - _redact_secrets only knows values already in the config.
-# `cli_env` (set_cli_settings) is scrubbed too: a secret placed there by misuse would otherwise be logged in full
-# if dispatch raises for an unrelated reason.
-_ACTION_KEYS_NEVER_LOGGED = ("token", "cli_env")
-
 # Action kinds older phone builds sent to put a credential on this computer. Refused outright (see the
 # dispatch branch below); the relay refuses them too, this covers a relay that predates that check.
 _CREDENTIAL_ACTION_KINDS_REFUSED = frozenset({"set_personal_account_token", "set_personal_codex_account_token"})
 
 
-def _scrub_action_for_logging(action: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: ("[redacted]" if key in _ACTION_KEYS_NEVER_LOGGED and value is not None else value)
-        for key, value in action.items()
-    }
+def _describe_action(action: dict[str, Any]) -> str:
+    """An action for a log line: its kind, its session and which fields it had. Never their values: they are the
+    user's messages and files, which reach this computer encrypted and must not end up readable in a log."""
+    fields = sorted(str(name) for name in action if name not in ("kind", "session_id"))
+    return f"{action.get('kind')!r} for session {action.get('session_id')!r} (fields: {', '.join(fields) or 'none'})"
 
 
 # KTD3: outrank CLAUDE_CODE_OAUTH_TOKEN in the CLI's own auth precedence,
@@ -485,6 +489,9 @@ class CompanionDaemon:
                         logger.info("companion connection lost/failed: %s", exc)
                 if self._stop_event.is_set():
                     break
+                if self._last_close_code == LOGIN_REFUSED_CLOSE_CODE:
+                    await self._wait_for_a_new_login()
+                    continue
                 self.state = "reconnecting"
                 if self._last_close_code in RESTART_CLOSE_CODES and self._quick_retry_available:
                     self._quick_retry_available = False
@@ -505,6 +512,53 @@ class CompanionDaemon:
             await self.sdk_adapter.disconnect_all()
             await self.codex_adapter.disconnect_all()
         self.state = "stopped"
+
+    async def _wait_for_a_new_login(self) -> None:
+        """Until setup stores another login, or it is time to try the refused one again. The relay counts refused
+        logins against this address, which the owner's other devices share, so it is left alone meanwhile."""
+        self.state = "login_refused"
+        logger.warning(
+            "This computer was removed from its account, so the relay no longer accepts it. Run `afk-agents setup` to "
+            "add it again; this service then connects by itself."
+        )
+        retry_at = time.monotonic() + REFUSED_LOGIN_RETRY_SECONDS
+        read_at: Optional[int] = None
+        while not self._stop_event.is_set() and time.monotonic() < retry_at:
+            # Only a file that changed is read: on a Mac each read runs the Keychain's tool several times.
+            written_at = self._config_written_at()
+            if written_at != read_at:
+                read_at = written_at
+                if await self._adopt_stored_login():
+                    return
+            await self._sleep_or_stop(NEW_LOGIN_POLL_SECONDS)
+
+    def _config_written_at(self) -> int:
+        try:
+            return os.stat(self.config_path).st_mtime_ns
+        except OSError:
+            return 0
+
+    async def _adopt_stored_login(self) -> bool:
+        """Switches to the login on disk if it is not the one in use, with everything else setup stored beside it, as
+        a restart would."""
+        try:
+            stored = await asyncio.to_thread(load_config, self.config_path)
+            check_ws_url(stored.relay_url)
+        except (SecretStoreError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            logger.warning("could not read this computer's stored login: %s", type(exc).__name__)
+            return False
+        if (stored.relay_url, stored.device_token) == (self.config.relay_url, self.config.device_token):
+            return False
+        # Field by field, because other parts of the daemon hold this same object.
+        for config_field in dataclasses.fields(stored):
+            setattr(self.config, config_field.name, getattr(stored, config_field.name))
+        self.observe_adapter.set_required_entrypoints(frozenset(self.config.observe_entrypoints))
+        self.observe_adapter.set_auto_approve(self.config.observe_auto_approve)
+        # The keys and trusted phones of the account before. The next connection makes one from the new login.
+        self.keyring = None
+        self._backoff = self.config.reconnect_initial_delay
+        logger.info("found a new login, connecting with it")
+        return True
 
     async def _connect_and_serve(self) -> None:
         self._last_close_code = None
@@ -621,7 +675,7 @@ class CompanionDaemon:
         message carries the token, so the open connection moves over with the next heartbeat."""
         try:
             new = await asyncio.to_thread(request_next_token, self.config.relay_url, self.config.device_token)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:  # the last for an answer that was cut off
             logger.debug("no new relay token: %s", type(exc).__name__)
             return
         if new is None:
@@ -740,7 +794,7 @@ class CompanionDaemon:
         try:
             await self._dispatch_action(ws, action)
         except Exception:
-            logger.exception("action %r failed: %r", action.get("kind"), _scrub_action_for_logging(action))
+            logger.exception("action failed: %s", _describe_action(action))
 
     # -- action dispatch -------------------------------------------------------------------------------------
     #
@@ -826,7 +880,7 @@ class CompanionDaemon:
         session_registry row. Returns the new session id. Shared by the `start_session` action and the
         agent-limit handoff, so there is one copy of the sequence. Callers must have validated `agent` against
         `_session_starters`. Raises whatever the adapter's connect raises, deliberately: each caller decides how
-        to surface it (the action logs and drops; the handoff reports a failed result with a reason)."""
+        to surface it (the action reports it to the phone; the handoff reports a failed result with a reason)."""
         session_id = str(uuid4())
         adapter = await self._session_starters[agent](
             session_id,
@@ -839,23 +893,33 @@ class CompanionDaemon:
         self._spawn_forwarder(ws, adapter, session_id)
         resolved_cwd = adapter.get_cwd(session_id)
         if resolved_cwd:
-            async with self._recents_lock:
-                await asyncio.to_thread(projects.record_recent, resolved_cwd, self.recents_path)
-            # Only Claude sessions get a registry row. The row exists to resume a session after a restart, which
-            # resolves the cwd through ~/.claude/projects: a Codex session id can never match there, so its row
-            # could never be resumed and would stay 'active' forever.
-            if adapter is self.sdk_adapter:
-                async with self._session_registry_lock:
-                    await asyncio.to_thread(
-                        session_registry.upsert_session,
-                        session_id,
-                        cwd=resolved_cwd,
-                        model=model,
-                        permission_mode=permission_mode,
-                        has_messages=False,
-                        path=self.session_registry_path,
-                    )
+            try:
+                await self._record_started_session(session_id, adapter, resolved_cwd, model, permission_mode)
+            except (OSError, ValueError, sqlite3.Error):
+                # The session runs, so it must not be reported as failed over what is only noted for later.
+                logger.exception("could not note the start of session %s", session_id)
         return session_id
+
+    async def _record_started_session(
+        self, session_id: str, adapter: AdapterProtocol, cwd: str, model: Optional[str], permission_mode: Optional[str]
+    ) -> None:
+        # Only Claude sessions get a registry row. The row exists to resume a session after a restart, which
+        # resolves the cwd through ~/.claude/projects: a Codex session id can never match there, so its row
+        # could never be resumed and would stay 'active' forever. First, because it matters more than the list of
+        # recent projects.
+        if adapter is self.sdk_adapter:
+            async with self._session_registry_lock:
+                await asyncio.to_thread(
+                    session_registry.upsert_session,
+                    session_id,
+                    cwd=cwd,
+                    model=model,
+                    permission_mode=permission_mode,
+                    has_messages=False,
+                    path=self.session_registry_path,
+                )
+        async with self._recents_lock:
+            await asyncio.to_thread(projects.record_recent, cwd, self.recents_path)
 
     # -- session-scoped actions ------------------------------------------------------------------------------
 
@@ -910,11 +974,11 @@ class CompanionDaemon:
     ) -> None:
         session_id = action.get("session_id")
         if not session_id:
-            logger.warning("action missing session_id: %r", action)
+            logger.warning("action missing session_id: %s", _describe_action(action))
             return
         adapter = await self._resolve_session_adapter(kind, session_id)
         if adapter is None:
-            logger.warning("action for unknown session_id=%r: %r", session_id, action)
+            logger.warning("action for unknown session_id: %s", _describe_action(action))
             await self._report_session_unavailable(ws, session_id)
             return
         handler = self._session_handlers.get(kind)
@@ -1226,8 +1290,10 @@ class CompanionDaemon:
         while self._left_open:
             turn = self._left_open[0]
             for request_id in turn.requests:
+                # The error below says why; a request left over from a turn that had ended says so itself.
+                why = "" if turn.turn_open else RESTARTED
                 await self._send_direct_event(
-                    ws, turn.session_id, "permission_resolved", request_id=request_id, decision="deny", message=RESTARTED
+                    ws, turn.session_id, "permission_resolved", request_id=request_id, decision="deny", message=why
                 )
             # One that a message from the phone has already brought back is at work again.
             if self._adapter_for(turn.session_id, include_observed=False) is None:
@@ -1409,11 +1475,26 @@ def wait_for_config(
             sleep(poll_seconds)
 
 
+ALREADY_RUNNING = (
+    "The companion is already running on this computer, so this copy did not start.\n"
+    "To run it here instead, stop the other one first: `brew services stop afk-agents` "
+    "(`systemctl --user stop afk-agents` on Linux)."
+)
+
+
 def main(config_path: Optional[str] = None, status_socket_path: Optional[str] = None) -> None:
-    logging.basicConfig(level=logging.INFO)
+    # The service manager writes these lines to a file as they are, so the time has to be in them.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s:%(name)s:%(message)s")
     resolved_config_path = config_path or DEFAULT_SESSION_REGISTRY_PATH
+    # Someone at a terminal is told; the background service has nobody to tell, and exiting would only make launchd or
+    # systemd start it again, so it waits its turn.
+    at_a_terminal = sys.stdin is not None and sys.stdin.isatty()
     try:
+        # Held in a variable until this returns: the lock goes with it.
+        only_copy = single_instance.hold(resolved_config_path, wait=not at_a_terminal)  # noqa: F841
         config = wait_for_config(resolved_config_path)
+    except single_instance.AlreadyRunning:
+        sys.exit(ALREADY_RUNNING)
     except KeyboardInterrupt:
         return
     try:

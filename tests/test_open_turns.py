@@ -61,6 +61,13 @@ def test_a_request_outlives_the_turn_that_ended_around_it(tmp_path):
     assert [(t.turn_open, t.requests) for t in left] == [(False, ["from-a-subagent"])]
 
 
+def test_a_turn_claude_starts_by_itself_is_open(tmp_path):
+    left = _noted(
+        tmp_path / "r.db", ("s1", "waiting_for_input", {}), ("s1", "task_update", {"phase": "turn_started"})
+    )
+    assert [t.turn_open for t in left] == [True]
+
+
 def test_an_ended_session_leaves_nothing(tmp_path):
     assert _noted(tmp_path / "r.db", ("s1", "user_message", {}), ("s1", "session_ended", {})) == []
 

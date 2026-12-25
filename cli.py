@@ -112,11 +112,18 @@ def _saved_http_url(config: CompanionConfig) -> str:
         raise SystemExit(1) from None
     return _derive_http_url(config.relay_url)
 
-# The installed background service waits for setup and starts on its own once the config exists, so telling
-# everyone to `afk-agents run` would start a second daemon next to it.
+
+def _service_command(verb: str, platform: str = sys.platform) -> str:
+    """How the background service is controlled the way INSTALL.md sets it up: systemd on Linux, else Homebrew."""
+    return f"systemctl --user {verb} afk-agents" if platform.startswith("linux") else f"brew services {verb} afk-agents"
+
+
+# Printed at the end of every way through setup: a paired computer whose companion is not running shows as Offline on
+# the phone, with nothing there to say why. The installed service waits for setup and starts on its own once the
+# config exists, so telling everyone to `afk-agents run` would start a second daemon next to it.
 START_HINT = (
-    "The background service picks this up on its own. If it isn't running, start it with "
-    "`brew services start afk-agents` (or run `afk-agents run` in a terminal)."
+    "Your phone sees this computer only while the companion runs. The background service picks this up on its own; "
+    f"if it isn't running, start it with `{_service_command('start')}` (or run `afk-agents run` in a terminal)."
 )
 
 
@@ -182,11 +189,6 @@ def _http_post_authed(url: str, token: str) -> dict:
         return json.loads(resp.read())
 
 
-def _http_get_json(url: str) -> dict:
-    with urllib.request.urlopen(url) as resp:
-        return json.loads(resp.read())
-
-
 def _request_companion_pairing(relay_url: str, label: Optional[str], claim_secret: str) -> dict:
     """Kept as its own small function (rather than inlined in _pair) so
     tests can monkeypatch it directly instead of faking urllib. The secret is what this computer must show to
@@ -236,11 +238,23 @@ def _claim_bootstrap_code(relay_url: str, code: str) -> dict:
     return _http_post_json(f"{relay_url}/pairing/bootstrap-claim", {"code": code})
 
 
+_ERROR_WORDS = {
+    "invalid_code": "that code is wrong or was already used. Run the command again for a new one.",
+    "expired_code": "that code has expired. Run the command again for a new one.",
+    "rate_limited": "too many attempts. Wait a minute and try again.",
+    "plan_limit": "the free plan has one computer. Replace the old one in the app, or get Pro there.",
+}
+
+
 def _error_detail(exc: urllib.error.HTTPError) -> str:
+    """Why the service refused, as the end of a sentence."""
+    if exc.code >= 500:
+        return "the service has a problem right now. Try again in a minute."
     try:
-        return json.loads(exc.read()).get("detail", "unknown_error")
+        detail = json.loads(exc.read()).get("detail")
     except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
-        return "unknown_error"
+        detail = None
+    return _ERROR_WORDS.get(detail, f"the service refused it ({detail or exc.code}).")
 
 
 def _request_and_await_companion_approval(
@@ -341,19 +355,26 @@ def _print_pairing_screen(
 
 def _print_phone_pairing_code(
     relay_url: str, device_token: str, config_path: str, show_relay: bool = False
-) -> None:
+) -> bool:
     """Shared by `pairing-code` and `setup` (once a companion has, or just
     got, its own device token) - requests and prints a phone pairing
     code. The service address is left out unless asked for (`--show-relay`): the
-    app already knows it, and the person should not have to read or type it."""
+    app already knows it, and the person should not have to read or type it.
+
+    False when the relay no longer accepts this computer's login, so it has
+    to be paired again. True otherwise, even if there is no code to print:
+    why not is printed here."""
     try:
         result = _request_phone_pairing_code(relay_url, device_token)
     except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            print("This computer was removed from its account.")
+            return False
         print(f"Could not request a pairing code: {_error_detail(exc)}")
-        return
+        return True
     except urllib.error.URLError as exc:
         print(f"Could not reach the relay at {relay_url}: {exc.reason}")
-        return
+        return True
 
     keyring = Keyring(load_config(config_path), config_path)
     secret = keyring.new_pairing_secret(PAIRING_SECRET_SECONDS)
@@ -361,6 +382,9 @@ def _print_phone_pairing_code(
         print(f"  Relay address: {relay_url}")
     _print_pairing_screen(relay_url, result["code"], keyring.public_key, secret)
     print(f"(expires at {result['expires_at']})")
+    # The phone gets its key from the running companion, so scanning alone does not finish the pairing.
+    print(START_HINT)
+    return True
 
 
 def _pairing_code(args: argparse.Namespace) -> None:
@@ -375,7 +399,10 @@ def _pairing_code(args: argparse.Namespace) -> None:
         return
 
     relay_url = _saved_http_url(config)
-    _print_phone_pairing_code(relay_url, config.device_token, args.config_path, getattr(args, "show_relay", False))
+    if not _print_phone_pairing_code(
+        relay_url, config.device_token, args.config_path, getattr(args, "show_relay", False)
+    ):
+        print("Run `afk-agents setup` to add it again.")
 
 
 def _token_set(args: argparse.Namespace) -> None:
@@ -403,7 +430,7 @@ def _token_set(args: argparse.Namespace) -> None:
     field = "personal_oauth_token" if args.agent == "claude" else "codex_personal_api_key"
     update_config_field(args.config_path, **{field: token})
     print(f"{label} personal token saved locally.")
-    print("A running companion picks this up after a restart: `brew services restart afk-agents`.")
+    print(f"A running companion picks this up after a restart: `{_service_command('restart')}`.")
 
 
 def _rules_list(args: argparse.Namespace) -> None:
@@ -517,10 +544,14 @@ def _setup(args: argparse.Namespace) -> None:
     except (OSError, ValueError, TypeError, sqlite3.Error):
         config = None
 
+    saved_url: Optional[str] = None
     if config is not None:
-        relay_url = _saved_http_url(config)
-        _print_phone_pairing_code(relay_url, config.device_token, args.config_path, getattr(args, "show_relay", False))
-        return
+        saved_url = _saved_http_url(config)
+        if _print_phone_pairing_code(
+            saved_url, config.device_token, args.config_path, getattr(args, "show_relay", False)
+        ):
+            return
+        print("Adding it again:")
 
     # An invitation (--invite) carries the address, so nothing has to be typed or looked up.
     try:
@@ -529,7 +560,7 @@ def _setup(args: argparse.Namespace) -> None:
         print(f"Could not use that invitation: {exc}.")
         return
 
-    relay_url = (invite.relay_url if invite else None) or args.relay_url or DEFAULT_RELAY_URL
+    relay_url = (invite.relay_url if invite else None) or args.relay_url or DEFAULT_RELAY_URL or saved_url
     code: Optional[str] = invite.code if invite else None
 
     if invite is None:
@@ -548,7 +579,7 @@ def _setup(args: argparse.Namespace) -> None:
         elif not relay_url:
             print(
                 "To add this computer to an existing account, use the command shown in the app: "
-                "Home > Add a computer."
+                "Settings > Pair a new computer."
             )
             return
 

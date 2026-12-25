@@ -383,8 +383,8 @@ async def test_switching_to_fully_autonomous_lets_the_waiting_requests_go_ahead_
 
 
 @pytest.mark.asyncio
-async def test_accept_edits_lets_a_waiting_edit_go_ahead_but_not_a_command(adapter):
-    await adapter.connect("s1")
+async def test_accept_edits_lets_a_waiting_edit_go_ahead_but_not_a_command(adapter, tmp_path):
+    await adapter.connect("s1", cwd=str(tmp_path))
     events = adapter.subscribe("s1")
     await events.__anext__()
     edit = await _wait_for_request(adapter, "Edit", {"file_path": "a.ts", "old_string": "a", "new_string": "b"}, "t-edit")
@@ -398,6 +398,30 @@ async def test_accept_edits_lets_a_waiting_edit_go_ahead_but_not_a_command(adapt
     assert not bash.done()
     await adapter.respond_to_permission("s1", "t-bash", "deny")
     await bash
+
+
+@pytest.mark.asyncio
+async def test_accept_edits_leaves_the_edits_that_mode_would_ask_about(adapter, tmp_path):
+    await adapter.connect("s1", cwd=str(tmp_path))
+    waiting = {
+        "in-project": ("Write", {"file_path": str(tmp_path / "a.py"), "content": "x"}),
+        "notebook": ("NotebookEdit", {"notebook_path": "b.ipynb", "new_source": "x"}),
+        "outside": ("Write", {"file_path": str(tmp_path.parent / ".zshrc"), "content": "x"}),
+        "hook": ("Edit", {"file_path": ".git/hooks/pre-commit", "old_string": "a", "new_string": "b"}),
+    }
+    asked = {name: await _wait_for_request(adapter, *call, name) for name, call in waiting.items()}
+
+    while len(adapter.pending_request_ids()) < len(waiting):
+        await asyncio.sleep(0.01)
+
+    assert await adapter.set_session_permission_mode("s1", "acceptEdits") is True
+    await asyncio.wait_for(asyncio.gather(asked["in-project"], asked["notebook"]), timeout=1)
+
+    assert {name for name, task in asked.items() if task.done()} == {"in-project", "notebook"}
+    assert set(adapter.pending_request_ids()) == {"outside", "hook"}
+    for name in ("outside", "hook"):
+        await adapter.respond_to_permission("s1", name, "deny")
+        await asked[name]
 
 
 @pytest.mark.asyncio
@@ -1578,7 +1602,7 @@ async def test_respond_to_permission_allow_emits_a_durable_resolution_event(adap
 
     from claude_agent_sdk import ToolPermissionContext
 
-    asyncio.create_task(
+    asking = asyncio.create_task(
         client.options.can_use_tool("Bash", {"command": "ls"}, ToolPermissionContext(tool_use_id="tool-9"))
     )
     request_event = await events.__anext__()
@@ -1590,6 +1614,7 @@ async def test_respond_to_permission_allow_emits_a_durable_resolution_event(adap
     assert resolved_event.type == "permission_resolved"
     assert resolved_event.data["request_id"] == "tool-9"
     assert resolved_event.data["decision"] == "allow"
+    assert (await asking).behavior == "allow"
 
 
 @pytest.mark.asyncio
@@ -1601,7 +1626,7 @@ async def test_respond_to_permission_deny_emits_a_durable_resolution_event(adapt
 
     from claude_agent_sdk import ToolPermissionContext
 
-    asyncio.create_task(
+    asking = asyncio.create_task(
         client.options.can_use_tool("Bash", {"command": "rm -rf /"}, ToolPermissionContext(tool_use_id="tool-9"))
     )
     await events.__anext__()  # permission_request
@@ -1612,6 +1637,7 @@ async def test_respond_to_permission_deny_emits_a_durable_resolution_event(adapt
     assert resolved_event.type == "permission_resolved"
     assert resolved_event.data["decision"] == "deny"
     assert resolved_event.data["message"] == "not allowed"
+    assert (await asking).message == "not allowed"
 
 
 @pytest.mark.asyncio
@@ -1629,7 +1655,7 @@ async def test_structured_question_answer_carries_through_onto_the_resolution_ev
     from claude_agent_sdk import ToolPermissionContext
 
     tool_input = {"questions": [{"question": "Red or blue?", "options": [{"label": "Red"}, {"label": "Blue"}]}]}
-    asyncio.create_task(
+    asking = asyncio.create_task(
         client.options.can_use_tool("AskUserQuestion", tool_input, ToolPermissionContext(tool_use_id="tool-9"))
     )
     await events.__anext__()  # permission_request
@@ -1640,6 +1666,9 @@ async def test_structured_question_answer_carries_through_onto_the_resolution_ev
     assert resolved_event.type == "permission_resolved"
     assert resolved_event.data["decision"] == "allow"
     assert resolved_event.data["message"] == "Red"
+    # Claude Code has no way to be handed an answer, so it goes back as the reason for not running the tool.
+    answer = await asking
+    assert (answer.behavior, "Red" in answer.message) == ("deny", True)
 
 
 def test_sdk_adapter_no_longer_uses_the_removed_approval_stack():

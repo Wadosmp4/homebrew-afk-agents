@@ -172,6 +172,10 @@ EVENT_TYPES = frozenset(
         # readings aside), so it spans the thinking itself. Stored and replayed like the conversation, unlike the transient answers
         # below. A subagent's thinking is not sent. ObserveAdapter/CodexAdapter never emit it.
         "thought",
+        # The answer to a phone's `start_session` that could not be carried out: {client_request_id, reason}, where
+        # `reason` is one plain sentence to show. There is no session to put it on, so it goes out on the
+        # `_session_start` snapshot id, to the phone that asked.
+        "session_start_failed",
     }
 )
 
@@ -195,6 +199,7 @@ TRANSIENT_EVENT_TYPES = frozenset(
         "branch_switched",
         "action_rejected",
         "permission_rule_saved",
+        "session_start_failed",
     }
 )
 

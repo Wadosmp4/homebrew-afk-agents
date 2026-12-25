@@ -7,7 +7,8 @@ works out which of those applies. The steps, in order:
 1. find the newest published release (GitHub's public releases API) or take `--to`;
 2. stop if already there (or newer - never downgrades without `--to`);
 3. look at what the running daemon is doing (the same status socket `precheck` reads) and refuse
-   to restart over active sessions unless `--force`, because a restart ends a turn in progress;
+   to restart over active sessions unless `--force`, because a restart ends a turn in progress. A
+   daemon that runs but does not answer may have some too, so it needs `--force` as well;
 4. upgrade through whatever installed this copy - Homebrew, or pip (a Linux venv or a plain pip
    install) - and restart the service that runs it (brew services / launchd / systemd user unit);
 5. say plainly what changed, or what to do by hand when the restart could not be done for you.
@@ -29,6 +30,9 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
+
+from . import single_instance
+from .session_registry import DEFAULT_SESSION_REGISTRY_PATH
 
 PACKAGE_NAME = "afk-agents"
 BREW_FORMULA = "afk-agents"
@@ -54,7 +58,7 @@ def installed_version() -> str:
     try:
         return importlib.metadata.version(PACKAGE_NAME)
     except importlib.metadata.PackageNotFoundError:
-        raise UpdateError("This copy is not an installed package, so it cannot update itself.")
+        raise UpdateError("This copy is not an installed package, so it cannot update itself.") from None
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -75,7 +79,7 @@ def fetch_latest_version(timeout: float = 10.0) -> str:
     except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as exc:
         raise UpdateError(
             f"Could not look up the newest version ({exc}). Check your connection, or pass --to <version>."
-        )
+        ) from exc
     return str(tag).lstrip("v")
 
 
@@ -137,6 +141,7 @@ def run_update(
     current: Callable[[], str] = installed_version,
     echo: Callable[[str], None] = print,
     install: Optional[str] = None,
+    is_running: Callable[[], bool] = lambda: single_instance.is_running(DEFAULT_SESSION_REGISTRY_PATH),
 ) -> int:
     """Returns the process exit code: 0 when done or already current, 1 when the user has to act."""
     have = current()
@@ -158,6 +163,12 @@ def run_update(
         echo(
             f"{count} session{plural} running right now. Updating restarts the companion, which cuts a turn "
             "that is in progress. Finish or end them first, or run again with --force."
+        )
+        return 1
+    if count is None and not force and is_running():
+        echo(
+            "The companion is running but did not say whether any session is at work. Updating restarts it, which "
+            "cuts a turn that is in progress. Run again with --force to update anyway."
         )
         return 1
 

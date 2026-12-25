@@ -19,6 +19,50 @@ def _write_transcript(path, entries) -> None:
             f.write(json.dumps(entry) + "\n")
 
 
+# --- lines in a shape this does not know, and older Pythons -------------------------------------------------
+
+
+_ODD_LINES = [
+    {"type": "assistant", "message": "plain text"},
+    {"type": "assistant", "message": {"content": ["not a block"]}},
+    {"type": "assistant", "message": {"content": [{"type": "text"}]}},
+    ["not", "an", "object"],
+]
+
+
+def test_one_odd_line_does_not_cost_the_rest_of_the_session(tmp_path):
+    said = {"type": "assistant", "cwd": "/x", "message": {"content": [{"type": "text", "text": "still here"}]}}
+    _write_transcript(tmp_path / "-x" / "s1.jsonl", [*_ODD_LINES, said])
+
+    for read in (read_session_history, read_recent_events):
+        assert [e["data"]["text"] for e in read("s1", str(tmp_path))] == ["still here"]
+
+
+def test_one_odd_line_does_not_hide_a_projects_past_sessions(tmp_path):
+    asked = {"type": "user", "cwd": "/x", "message": {"role": "user", "content": "hello"}}
+    _write_transcript(tmp_path / "-x" / "s1.jsonl", [asked | {"message": "plain text"}, *_ODD_LINES[:3], asked])
+
+    assert [s.preview for s in list_project_sessions("/x", str(tmp_path))] == ["hello"]
+
+
+def test_timestamps_are_read_on_a_python_whose_fromisoformat_does_not_take_a_z(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    class Python310(datetime):
+        @classmethod
+        def fromisoformat(cls, text):
+            if text.endswith("Z"):
+                raise ValueError(f"Invalid isoformat string: {text!r}")
+            return datetime.fromisoformat(text)
+
+    monkeypatch.setattr(history, "datetime", Python310)
+
+    assert history.parse_time("2026-12-25T10:00:01.500Z").timestamp() == 1798192801.5
+    assert history.parse_time("2026-12-25T12:00:01.500+02:00").timestamp() == 1798192801.5
+    with pytest.raises(ValueError):
+        history.parse_time("yesterday")
+
+
 def test_list_project_sessions_finds_transcripts_matching_the_given_cwd(tmp_path):
     projects_dir = tmp_path / "claude-projects"
     _write_transcript(

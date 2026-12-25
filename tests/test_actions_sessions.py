@@ -8,7 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from companion.actions.sessions import DELIVERED_SENDS_KEPT, SESSION_ACTIONS
+from claude_agent_sdk import CLINotFoundError
+
+from companion.actions.sessions import ACTIONS, DELIVERED_SENDS_KEPT, SESSION_ACTIONS
+from companion.adapters.codex_adapter import CodexLoginError
 from companion.attachments import AttachmentStore
 
 
@@ -212,3 +215,65 @@ async def test_a_text_only_message_sent_again_with_the_same_action_id_is_not_del
 
     assert adapter.sent == [("s1", "and fix this")]
     assert adapter.custom == [("s1", "action_rejected", {"reason": "already_sent", "client_action_id": "ca-9"})]
+
+
+# --- start_session that cannot be carried out ----------------------------------------------------------------------
+
+
+class _Socket:
+    def __init__(self):
+        self.sent: list[dict] = []
+
+    async def send(self, text):
+        self.sent.append(json.loads(text))
+
+
+def _start_ctx(error):
+    async def start(*_args, **_kwargs):
+        raise error
+
+    return SimpleNamespace(
+        config=SimpleNamespace(device_token="token"),
+        _session_starters={"claude_code": None, "codex": None},
+        _started_requests=OrderedDict(),
+        _start_session_for_agent=start,
+    )
+
+
+async def _failed_start(error, **action) -> list[dict]:
+    ws = _Socket()
+    ctx = _start_ctx(error)
+    await ACTIONS["start_session"](ctx, ws, {"client_request_id": "r1", "requester_device_id": "phone-1", **action})
+    assert "r1" not in ctx._started_requests
+    return ws.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, action, reason",
+    [
+        (CLINotFoundError("not at /opt/secret/claude"), {}, "Claude Code wasn't found on this computer."),
+        (RuntimeError("exit 1: secret output"), {}, "Claude Code couldn't be started on this computer."),
+        (RuntimeError("secret output"), {"agent": "codex"}, "Codex couldn't be started on this computer."),
+        (ModuleNotFoundError("openai_codex"), {"agent": "codex"}, "Codex isn't set up on this computer."),
+        (CodexLoginError("Update Codex to use your key."), {"agent": "codex"}, "Update Codex to use your key."),
+        (RuntimeError("secret output"), {"cwd": "/no/such/folder"}, "That folder isn't on this computer."),
+        (None, {"agent": "gemini"}, "This computer can't start that agent. Update its companion."),
+    ],
+)
+async def test_a_failed_start_tells_the_relay_and_the_phone_that_asked(error, action, reason):
+    report, message = await _failed_start(error, **action)
+
+    # Readable by the relay, so it carries the request id and nothing else.
+    assert report == {"token": "token", "type": "start_failed", "client_request_id": "r1"}
+    event = message["event"]
+    assert (event["session_id"], event["type"]) == ("_session_start", "session_start_failed")
+    assert event["transient"] is True
+    assert event["target_device_id"] == "phone-1"
+    assert event["data"] == {"client_request_id": "r1", "reason": reason}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_id", [None, "", 7])
+async def test_a_failed_start_without_a_request_id_reports_nothing(request_id):
+    assert await _failed_start(RuntimeError("x"), client_request_id=request_id) == []
