@@ -1098,10 +1098,12 @@ class _Session:
 
     def _handle_message(self, message: Any) -> None:
         if isinstance(message, AssistantMessage):
+            # A subagent answers Claude, not the user. Sent on, its words would read as Claude's own, and the phone
+            # takes a reply as proof that a question still waiting for the user was answered.
+            is_claudes_own = message.parent_tool_use_id is None
             for block in message.content:
                 if isinstance(block, ThinkingBlock):
-                    # A subagent's reasoning is not this session's current thought, so the phone never sees it.
-                    if message.parent_tool_use_id is None:
+                    if is_claudes_own:
                         self.emit(
                             "thought",
                             text=trim_thought_text(block.thinking),
@@ -1109,7 +1111,7 @@ class _Session:
                         )
                 elif isinstance(block, TextBlock):
                     # The raw refusal is also the failed turn's error, which says it in plain words.
-                    if cli_too_old_message(block.text) is None:
+                    if is_claudes_own and cli_too_old_message(block.text) is None:
                         self.emit("assistant_message", text=block.text)
                 elif isinstance(block, ToolUseBlock):
                     self.tool_started_at[block.id] = monotonic()

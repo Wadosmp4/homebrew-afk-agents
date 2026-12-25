@@ -1329,7 +1329,7 @@ async def test_two_thinking_blocks_in_one_message_emit_two_thoughts_and_the_seco
 
 
 @pytest.mark.asyncio
-async def test_thinking_inside_a_subagents_message_emits_no_thought(adapter):
+async def test_what_a_subagent_thinks_and_says_is_not_sent_as_claudes_own(adapter):
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
@@ -1337,18 +1337,23 @@ async def test_thinking_inside_a_subagents_message_emits_no_thought(adapter):
 
     client.push(
         AssistantMessage(
-            content=[_thinking("inside the subagent"), TextBlock(text="subagent says hi")],
+            content=[
+                _thinking("inside the subagent"),
+                TextBlock(text="subagent says hi"),
+                ToolUseBlock(id="toolu-inner", name="Bash", input={"command": "ls"}),
+            ],
             model="claude",
             parent_tool_use_id="toolu-parent",
         )
     )
-    client.push(AssistantMessage(content=[_thinking("top level")], model="claude"))
-    next_event = await _next_within(events)
+    client.push(AssistantMessage(content=[_thinking("top level"), TextBlock(text="Claude says hi")], model="claude"))
 
-    assert next_event.type == "assistant_message"  # the subagent's own text is unchanged
-    assert next_event.data["text"] == "subagent says hi"
+    call = await _next_within(events)
+    assert (call.type, call.data["tool_use_id"]) == ("tool_call", "toolu-inner")  # what it does still shows
     thought = await _next_within(events)
-    assert thought.data["text"] == "top level"
+    assert (thought.type, thought.data["text"]) == ("thought", "top level")
+    reply = await _next_within(events)
+    assert (reply.type, reply.data["text"]) == ("assistant_message", "Claude says hi")
 
 
 def test_thought_text_over_the_cap_is_trimmed_at_a_word_boundary_and_marked():
