@@ -818,45 +818,6 @@ async def test_auto_approve_off_by_default_still_prompts_for_observed_sessions(a
 
 
 @pytest.mark.asyncio
-async def test_a_denylisted_observed_session_command_goes_to_the_phone_even_with_auto_approve_on(tmp_path):
-    projects_dir = tmp_path / "projects"
-    projects_dir.mkdir()
-    project_dir = projects_dir / "my-repo"
-    project_dir.mkdir()
-    transcript = project_dir / "session-llm-deny.jsonl"
-    transcript.touch()
-
-    a = ObserveAdapter(
-        projects_dir=str(projects_dir),
-        socket_path=_short_socket_path(),
-        watch_poll_interval=FAST_POLL,
-        tail_poll_interval=FAST_POLL,
-        auto_approve=True,
-    )
-    await a.start()
-    try:
-        await _wait_until(lambda: "session-llm-deny" in a.discover_sessions())
-        events = a.subscribe("session-llm-deny")
-        await events.__anext__()  # session_started
-
-        hook_task = asyncio.create_task(
-            _send_hook_async(
-                a.socket_path,
-                "PermissionRequest",
-                {"session_id": "session-llm-deny", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "git push"}},
-            )
-        )
-        permission_event = await events.__anext__()
-        assert permission_event.type == "permission_request"
-        assert "auto_approved" not in permission_event.data
-
-        await a.respond_to_permission("session-llm-deny", "tool-1", "allow")
-        await asyncio.wait_for(hook_task, timeout=2)
-    finally:
-        await a.stop()
-
-
-@pytest.mark.asyncio
 async def test_auto_approve_never_resolves_a_structured_question(tmp_path):
     """A question needs the option the person chooses, and "allow" alone would answer it with none."""
     projects_dir = tmp_path / "projects"

@@ -1561,13 +1561,27 @@ async def test_structured_question_answer_carries_through_onto_the_resolution_ev
     assert (answer.behavior, "Red" in answer.message) == ("deny", True)
 
 
-def test_sdk_adapter_no_longer_uses_the_removed_approval_stack():
+@pytest.mark.asyncio
+async def test_what_an_observed_session_may_run_unasked_is_still_asked_about_here(adapter):
     """The session's own permission mode decides what is asked. The rules in auto_approve.py are for observed sessions
     only."""
-    from companion.adapters import sdk_adapter
+    from claude_agent_sdk import ToolPermissionContext
 
-    assert not hasattr(sdk_adapter, "approval_policy")
-    assert sdk_adapter._is_structured_question is not None
+    from companion.auto_approve import is_auto_approvable
+
+    await adapter.connect("s1", cwd="/tmp")
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+    assert is_auto_approvable("Bash", {"command": "git status"}, "/tmp")
+
+    call = asyncio.create_task(
+        adapter._test_clients["latest"].options.can_use_tool(
+            "Bash", {"command": "git status"}, ToolPermissionContext(tool_use_id="tool-1")
+        )
+    )
+    assert (await asyncio.wait_for(events.__anext__(), timeout=1)).type == "permission_request"
+    await adapter.respond_to_permission("s1", "tool-1", "deny")
+    await asyncio.wait_for(call, timeout=1)
 
 
 @pytest.mark.asyncio

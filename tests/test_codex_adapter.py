@@ -837,6 +837,7 @@ async def test_unsupported_operation_reasons_differ_between_adapters():
     codex_adapter = CodexAdapter(client_factory=lambda: FakeCodexClient())
     await codex_adapter.connect("s1", cwd="/repo")
     codex_result = await codex_adapter.respond_to_permission("s1", "req-1", "allow")
+    await codex_adapter.disconnect("s1")
 
     assert observe_result.reason == "not supported for observed sessions"
     assert codex_result.reason == "not supported for Codex sessions"

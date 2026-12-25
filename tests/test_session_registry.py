@@ -224,10 +224,17 @@ def test_ensure_table_columns_tolerates_a_concurrent_duplicate_column_race(tmp_p
     conn = sqlite3.connect(path)
     try:
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-        # The other process, which was faster.
-        conn.execute("ALTER TABLE t ADD COLUMN new_col TEXT")
 
-        ensure_table_columns(conn, "t", {"new_col": "TEXT"})  # must not raise
+        class OvertakenAfterLooking:
+            def execute(self, statement):
+                result = conn.execute(statement)
+                if not statement.startswith("PRAGMA"):
+                    return result
+                found = result.fetchall()
+                conn.execute("ALTER TABLE t ADD COLUMN new_col TEXT")  # the other process
+                return found
+
+        ensure_table_columns(OvertakenAfterLooking(), "t", {"new_col": "TEXT"})  # must not raise
 
         columns = {row[1] for row in conn.execute("PRAGMA table_info(t)")}
         assert columns == {"id", "new_col"}

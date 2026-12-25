@@ -689,13 +689,14 @@ def test_token_set_does_not_revert_a_field_changed_concurrently_by_the_daemon(mo
     config_path = tmp_path / "session_registry.db"
     _write_config(config_path)
 
-    # In place of the daemon changing a setting.
-    config = _load(str(config_path))
-    config.observe_entrypoints = ["claude", "codex"]
-    _save(str(config_path), config)
+    def typed_while_the_daemon_changes_a_setting(prompt=""):
+        config = _load(str(config_path))
+        config.observe_entrypoints = ["claude", "codex"]
+        _save(str(config_path), config)
+        return "sk-ant-oat-secret"
 
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr("getpass.getpass", lambda prompt="": "sk-ant-oat-secret")
+    monkeypatch.setattr("getpass.getpass", typed_while_the_daemon_changes_a_setting)
 
     main(["token", "set", "claude", "--config-path", str(config_path)])
 
@@ -714,7 +715,7 @@ def test_token_set_rejects_an_unknown_agent_before_the_handler_runs(monkeypatch,
         main(["token", "set", "nonsense", "--config-path", str(tmp_path / "session_registry.db")])
 
 
-def test_token_set_refuses_non_interactive_stdin_without_calling_save_config(monkeypatch, tmp_path, capsys):
+def test_token_set_refuses_non_interactive_stdin_and_saves_nothing(monkeypatch, tmp_path, capsys):
     """getpass takes a piped value without complaint, and then the token could be in the shell history."""
     config_path = tmp_path / "session_registry.db"
     _write_config(config_path)
@@ -726,10 +727,10 @@ def test_token_set_refuses_non_interactive_stdin_without_calling_save_config(mon
 
     monkeypatch.setattr("getpass.getpass", fail_if_called)
 
-    def fail_if_saved(path, config):
-        raise AssertionError("save_config should never be called for non-interactive stdin")
+    def fail_if_saved(path, **fields):
+        raise AssertionError("nothing should be saved for non-interactive stdin")
 
-    monkeypatch.setattr("companion.cli.save_config", fail_if_saved)
+    monkeypatch.setattr("companion.cli.update_config_field", fail_if_saved)
 
     with pytest.raises(SystemExit):
         main(["token", "set", "claude", "--config-path", str(config_path)])

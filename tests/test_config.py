@@ -398,7 +398,7 @@ def test_programs_the_companion_starts_make_files_as_they_would_in_a_terminal(tm
     assert stat.S_IMODE((tmp_path / "made").stat().st_mode) == 0o644
 
 
-def test_a_leftover_journal_sidecar_is_also_chmodded_after_a_write(tmp_path):
+def test_no_journal_is_left_beside_the_database_after_a_write(tmp_path):
     """The journal holds what the database held, secrets included. SQLite deletes it at commit (journal_mode=DELETE), so
     nothing is left whose permissions could be wrong."""
     path = str(tmp_path / "session_registry.db")

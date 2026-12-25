@@ -707,7 +707,8 @@ class ObserveAdapter:
             response = await self._dispatch_hook(payload)
         except Exception:
             # The hook script still gets an answer below, one that decides nothing, so Claude Code asks in the terminal.
-            logger.exception("hook dispatch failed for payload %r", payload)
+            # Not its contents: a payload holds commands and file text.
+            logger.exception("a hook call was not handled (%s)", payload.get("_hook_event") if isinstance(payload, dict) else None)
         finally:
             writer.write(json.dumps(response).encode("utf-8") + b"\n")
             with contextlib.suppress(Exception):

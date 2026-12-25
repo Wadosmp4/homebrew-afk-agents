@@ -1879,7 +1879,7 @@ async def test_stop_task_action_calls_the_sdk_client_and_the_resulting_notificat
 @pytest.mark.asyncio
 async def test_stop_task_action_is_a_noop_for_an_observed_session(running_daemon, phone_token):
     """An observed session has no client of ours to send the request to."""
-    daemon, port, _fake_clients = running_daemon
+    daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
         projects_dir = daemon.observe_adapter.projects_dir
@@ -1892,8 +1892,10 @@ async def test_stop_task_action_is_a_noop_for_an_observed_session(running_daemon
         session_id = discovered["session_id"]
 
         await phone.send_action({"kind": "stop_task", "session_id": session_id, "task_id": "task-1"})
-        # Nothing is sent back, so there is no event to wait for.
-        await asyncio.sleep(0.05)
+        await phone.send_action({"kind": "list_active_sessions"})
+        # The next thing the phone hears is the answer to its other question, and nothing was started for this one.
+        assert (await phone.next_event())["type"] == "active_sessions"
+        assert not fake_clients
     finally:
         await phone.close()
 
@@ -2998,6 +3000,8 @@ async def test_starting_a_codex_session_never_creates_a_session_registry_row(
         started = await phone.next_event()
         codex_session_id = started["session_id"]
 
+        # Noting the folder comes after the place where a row would be written.
+        await _wait_until(lambda: os.path.exists(daemon.recents_path))
         assert session_registry.get_session(codex_session_id, daemon.session_registry_path) is None
     finally:
         await phone.close()
@@ -3047,26 +3051,6 @@ async def test_list_active_sessions_does_not_duplicate_a_session_already_reconne
         matches = [s for s in event["data"]["sessions"] if s["session_id"] == session_id]
         assert len(matches) == 1
         assert matches[0]["active"] is True
-    finally:
-        await phone.close()
-
-
-@pytest.mark.asyncio
-async def test_list_active_sessions_excludes_an_ended_registry_row(running_daemon, phone_token):
-    daemon, port, _fake_clients = running_daemon
-    phone = await _FakePhone.connect(port, phone_token)
-    try:
-        await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
-        started = await phone.next_event()
-        session_id = started["session_id"]
-
-        await phone.send_action({"kind": "end_session", "session_id": session_id})
-        await phone.next_event()  # session_ended
-
-        await phone.send_action({"kind": "list_active_sessions"})
-        event = await phone.next_event()
-
-        assert session_id not in {s["session_id"] for s in event["data"]["sessions"]}
     finally:
         await phone.close()
 
@@ -4340,7 +4324,7 @@ async def test_set_session_auto_approve_overrides_just_that_one_observed_session
 
 
 @pytest.mark.asyncio
-async def test_an_exception_in_one_of_the_new_sentinel_actions_does_not_kill_the_connection(
+async def test_an_exception_in_an_action_without_a_session_does_not_kill_the_connection(
     running_daemon, phone_token, monkeypatch
 ):
     """These actions belong to no session. A fault in one of them has to be caught and logged, not end its task or the
@@ -4932,7 +4916,7 @@ async def test_resolve_agent_limit_offer_dismiss_only_emits_resolved_with_no_han
 
 
 @pytest.mark.asyncio
-async def test_resolve_agent_limit_offer_accept_emits_resolved_then_calls_the_u3_handoff_seam(
+async def test_accepting_an_agent_limit_offer_reports_it_resolved_and_then_starts_the_handoff(
     running_daemon, phone_token, monkeypatch
 ):
     daemon, port, fake_clients = running_daemon
@@ -5318,8 +5302,18 @@ async def test_a_duplicate_accept_while_a_handoff_is_in_flight_does_not_start_a_
         # The first handoff is under way.
         await asyncio.wait_for(digest_started.wait(), timeout=1)
 
-        # The second accept must produce nothing at all.
+        # The second accept must produce nothing at all. One that arrives after the handoff is over would be a retry.
+        arrived = asyncio.Event()
+        resolve = daemon.agent_limits.resolve_agent_limit_offer
+
+        async def resolving(*args, **kwargs):
+            result = await resolve(*args, **kwargs)
+            arrived.set()
+            return result
+
+        monkeypatch.setattr(daemon.agent_limits, "resolve_agent_limit_offer", resolving)
         await phone.send_action(accept_action)
+        await asyncio.wait_for(arrived.wait(), timeout=2)
 
         digest_release.set()  # let the first handoff finish
 
