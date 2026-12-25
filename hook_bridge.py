@@ -20,12 +20,8 @@ def read_unix_socket_response(
 ) -> bytes:
     """Connects to a local Unix-domain socket, optionally sends `payload`
     (half-closing the write side afterward so the server sees EOF), and
-    reads until the server closes its end. Shared by this module's own
-    `main()` below and companion/cli.py's `precheck` (U3) - both are plain
-    request/response clients of a companion-owned Unix socket and were
-    hand-rolling the same connect+recv-until-close loop before this
-    extraction, which had already let the two drift (only one had a
-    `timeout`)."""
+    reads until the server closes its end. Also used by `afk-agents precheck`
+    (cli.py)."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         if timeout is not None:
             sock.settimeout(timeout)

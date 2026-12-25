@@ -1,14 +1,13 @@
-"""Installs/removes the observe-only adapter's (U4) hooks block in a
-watched repo's `.claude/settings.json`, per KTD2.
+"""Installs/removes the hooks of the adapter for watched sessions in a repo's
+`.claude/settings.json`.
 
 Each hook command shells out to `companion.hook_bridge`, which forwards the
 hook's stdin JSON to the companion's local Unix socket and prints the
 response back to stdout for Claude Code to interpret (e.g. a
 `permissionDecision` for PermissionRequest).
 
-Risk mitigation (see plan's System-Wide Impact note): `.claude/settings.json`
-is shared, mutable repo state other tooling (the developer, `ce-setup`)
-may also edit - `install_hooks`/`uninstall_hooks` merge into the existing
+`.claude/settings.json` belongs to the user and other tools edit it too:
+`install_hooks`/`uninstall_hooks` merge into the existing
 `hooks` block rather than overwriting it, and only ever touch entries this
 module itself created (identified by the `companion.hook_bridge` marker in
 the command string).
@@ -33,18 +32,8 @@ def _load_settings(path: str) -> dict[str, Any]:
 
 
 def _save_settings(path: str, settings: dict[str, Any]) -> None:
-    """Code-review finding: `.claude/settings.json` is shared, mutable
-    state other tooling also reads (see this module's own docstring) -
-    writing straight to `path` via `open(path, "w")` truncates it
-    immediately, so a crash between truncation and `json.dump` completing
-    leaves a corrupt (or empty) file behind for that other tooling to read
-    next. Write to a `.tmp` sibling in the same directory first, then
-    `os.replace` it over the real target - `os.replace` is an atomic
-    rename on both POSIX and Windows, so any reader of `path` always sees
-    either the old, complete content or the new, complete content, never a
-    partial write. The sibling is in the same directory (not a system temp
-    dir) so the rename is a same-filesystem rename, not a cross-device
-    copy that could itself fail partway."""
+    """Writes a file beside the real one and renames it over it, so that a crash or another tool reading at that
+    moment never meets half a file."""
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     tmp_path = path + ".tmp"

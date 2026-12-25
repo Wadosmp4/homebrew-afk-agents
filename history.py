@@ -1,14 +1,7 @@
-"""Read-only browsing of past Claude Code sessions for a project.
+"""Browsing past Claude Code sessions of a project, read from their transcripts on request.
 
-Unlike observe_adapter.py's live tailer, this reads a transcript once, in
-full, on request - there's no streaming/incremental-offset concern here,
-so the parsing below is a separate, simpler pass rather than reusing
-_normalize_line's stateful, queue-emitting logic. It produces the same
-normalized event shapes (assistant_message, tool_call, tool_result,
-user_message) so the mobile client's existing EventFeed can render history
-the same way it renders a live session - permission_request and
-waiting_for_input never appear here, since those are hook-only concepts,
-never written into the transcript itself.
+The events have the shapes the live adapters send, so the phone draws history with the same code as a running session.
+Permission requests and "waiting for input" are missing: a transcript does not hold them.
 """
 from __future__ import annotations
 
@@ -26,12 +19,8 @@ from .projects import DEFAULT_PROJECTS_DIR
 _CWD_SCAN_MAX_LINES = 50  # see companion/projects.py's identical constant for why line count, not bytes
 _PREVIEW_MAX_CHARS = 140
 _TAIL_SCAN_BYTES = 65536  # last ~64KB - enough to find a recent, valid timestamp without reading a huge file
-# A real transcript on this machine can run 300+MB - reading one fully
-# into memory is fine (line-by-line, like the live tailers), but returning
-# every event as one WebSocket payload to the phone is not. Capped to the
-# most recent events, matching truncate_tool_result_content's "truncate
-# with a marker, don't silently drop everything" posture (U9/R14) - recent
-# activity is what a "what happened in this session" browse actually needs.
+# A transcript can run to 300 MB. Reading it line by line is fine, sending all of its events to the phone is not, and
+# what happened last is what someone wants to see.
 _MAX_HISTORY_EVENTS = 2000
 
 
@@ -49,19 +38,8 @@ class SessionSummary:
 
 
 def list_project_sessions(project_path: str, projects_dir: Optional[str] = None) -> list[SessionSummary]:
-    """Every past session transcript for `project_path`, newest first.
-
-    Matches on the *resolved* form of both `project_path` and each
-    transcript's own recorded `cwd` - the real `claude` CLI subprocess
-    resolves symlinks before writing `cwd` into its transcript (confirmed
-    empirically: passing cwd="/tmp/x" on macOS produces a transcript whose
-    own `cwd` field reads "/private/tmp/x", since /tmp is itself a
-    symlink), while callers of this function (daemon.py's
-    _handle_list_project_sessions, sdk_adapter.py's session.cwd) may still
-    be holding the unresolved form. A raw string comparison silently
-    excludes a real, matching session whenever the two differ only by
-    symlink resolution - exactly the "a session I was just in vanished
-    from history" bug this fixes."""
+    """Every past session of `project_path`, newest first. Folders are compared with their symlinks resolved: the CLI
+    writes the resolved one into its transcript (macOS /tmp becomes /private/tmp), callers may hold either."""
     resolved_project_path = os.path.realpath(project_path)
     root = Path(projects_dir if projects_dir is not None else DEFAULT_PROJECTS_DIR)
     if not root.is_dir():
@@ -104,10 +82,8 @@ def _find_transcript(session_id: str, root: Path) -> Optional[Path]:
 
 
 def find_transcript_cwd(session_id: str, projects_dir: Optional[str] = None) -> Optional[str]:
-    """The `cwd` to reconnect an SDK-owned session with after a companion
-    restart wiped it from SDKAdapter's in-memory state (see daemon.py's
-    _try_resume_sdk_session) - None if no transcript with this session_id
-    exists anywhere under projects_dir, or it never recorded a cwd."""
+    """The folder to resume a session in after a restart of the companion. None when there is no transcript with this
+    id, or it names no folder."""
     root = Path(projects_dir if projects_dir is not None else DEFAULT_PROJECTS_DIR)
     if not root.is_dir():
         return None
@@ -154,10 +130,7 @@ def read_session_history(session_id: str, projects_dir: Optional[str] = None) ->
                     continue
                 events.extend(_readable_events(entry, tool_started_at))
     except OSError:
-        # The transcript could be deleted/rotated between discovery and
-        # this on-demand read - matches _read_cwd/_summarize's own
-        # OSError handling a few lines below, rather than propagating an
-        # unhandled exception into daemon.py's action dispatch.
+        # Deleted since it was found.
         return None
 
     if len(events) > _MAX_HISTORY_EVENTS:
@@ -213,12 +186,7 @@ def _summarize(transcript: Path) -> SessionSummary:
 def _last_activity(transcript: Path) -> float:
     last_activity = _read_last_timestamp(transcript)
     if last_activity is None:
-        # Fallback only - the filesystem's mtime can be skewed by anything
-        # that touches the file without real new conversation content
-        # (backups, sync tools, etc.), showing a "last used" time that
-        # doesn't match when the conversation actually happened. The
-        # transcript's own last recorded activity timestamp (above) is the
-        # more trustworthy signal when it's parseable at all.
+        # Second best: a backup or a sync tool changes a file's time without anything having been said in it.
         try:
             last_activity = transcript.stat().st_mtime
         except OSError:
@@ -401,10 +369,7 @@ def read_recent_events(session_id: str, projects_dir: Optional[str] = None, *, a
 
 
 def _duration_since(tool_started_at: dict[str, str], tool_use_id: Optional[str], result_timestamp: str) -> Optional[float]:
-    """Mirrors observe_adapter.py's _ObserveSession._duration_since (U9,
-    R14) - duration here also comes from the JSONL entries' own timestamp
-    fields, not a monotonic clock, since this reads a finished transcript
-    rather than watching a live one."""
+    """How long a call took, by the transcript's own timestamps."""
     started = tool_started_at.pop(tool_use_id, None) if tool_use_id else None
     if started is None or not result_timestamp:
         return None

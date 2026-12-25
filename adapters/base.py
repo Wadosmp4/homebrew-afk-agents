@@ -1,32 +1,11 @@
-"""Multi-Agent Adapter plan (009), U1: the formal interface extracted from
-`SDKAdapter` and `ObserveAdapter`'s real, already-shared shape - not
-designed abstractly ahead of a concrete second implementation. A
-`typing.Protocol` (structural typing) rather than an ABC: neither existing
-class inherits from a common base today, and this codebase has no existing
-`Protocol`/ABC precedent to follow instead (checked before choosing), so
-`Protocol` is the option that requires zero changes to either class.
+"""What every adapter offers the daemon, which picks the one that owns a session and calls it through
+`AdapterProtocol`. A `typing.Protocol`, so the adapters need no common base class.
 
-`daemon.py`'s `self.adapters: list[AdapterProtocol]` registry (U2) is the
-only consumer that needs this as a real type, not just documentation - see
-its own comment for why dispatch generalizes but adapter-specific call
-sites don't.
+A method an adapter cannot carry out stays in the protocol and returns `UnsupportedOperation`: the phone then gets a
+clear answer instead of an error.
 
-Methods `ObserveAdapter` implements as `UnsupportedOperation` (e.g.
-`send_message`, `interrupt`, `compact`, `disconnect`) stay in this
-protocol rather than being split into a smaller required subset - that
-already-established "this adapter can't do that, and says so" precedent
-extends naturally to any future adapter with its own partial support
-(this plan's own `CodexAdapter` uses it too, for `respond_to_permission`).
-
-`set_session_auto_approve` deliberately is NOT part of this protocol:
-`SDKAdapter` doesn't implement it, since permission behavior for an
-SDK-owned session is `set_session_permission_mode`/`set_session_model`
-(see daemon.py's own explicit `if adapter is self.observe_adapter:`
-guard around it, rather than dispatching through this protocol) - it's
-`ObserveAdapter`'s own rule-based auto-approve, not a shared adapter
-capability. `ObserveAdapter` and
-`CodexAdapter` may still implement it themselves; the protocol just
-doesn't require it."""
+`set_session_auto_approve` is left out: it only means something for a watched session. What a Claude session run here
+may do is decided by its permission mode."""
 from __future__ import annotations
 
 import asyncio
@@ -42,12 +21,8 @@ from .events import Event
 class UnsupportedOperation:
     """A capability a given adapter genuinely doesn't have, reported rather
     than raised, so a phone tapping an unavailable control gets a clear
-    "can't do that" instead of a generic error. Shared by every adapter with
-    partial support (code-review fix: previously ObserveAdapter and
-    CodexAdapter each redeclared an identically-shaped class under this same
-    name) - `reason` has no default so each call site states its own,
-    since "not supported for observed sessions" and "not supported for
-    Codex sessions" genuinely differ."""
+    "can't do that" instead of a generic error. `reason` has no default, so
+    that each call site states its own."""
 
     operation: str
     reason: str
@@ -60,31 +35,11 @@ def release_subscribers(session: Any) -> None:
 
 
 async def drain_session_events(session: Any) -> AsyncIterator[Event]:
-    """Shared body for every adapter's `subscribe()` - each adapter's own
-    `subscribe` delegates here (`async for event in drain_session_events(session):
-    yield event`) rather than reimplementing this loop, given a `session`
-    object exposing a `.events` queue (an `asyncio.Queue[Event]`; duck-typed
-    rather than a shared base class, since `_Session`/`_CodexSession`/
-    `_ObserveSession` are otherwise unrelated classes).
+    """The body of every adapter's `subscribe()`, for any `session` with an `.events` queue.
 
-    Code-review fix: yielding a terminal `"session_ended"`/`"error"` event
-    used to return immediately afterward, which could silently orphan any
-    event *already sitting in the queue* behind it - concretely, a
-    reactive handler (e.g. daemon.py's own rate-limit-offer logic) can
-    append a new event to this same session's queue while a preceding
-    event from the SAME queue is still being processed by the caller, and
-    that new event can land behind an already-enqueued terminal one, where
-    it would otherwise never be dequeued (the generator returns the
-    instant it yields the terminal event). Originally fixed only in
-    `CodexAdapter.subscribe()` (for a Codex hard-rejection's `"rate_limit"`
-    immediately followed by `"error"`, both enqueued before the daemon's
-    reaction to `"rate_limit"` could run) - a wider audit found the same
-    latent bug in `SDKAdapter`/`ObserveAdapter`, unrelated to that specific
-    scenario but sharing the identical root cause, so the fix now lives
-    here once instead of being re-copied a third time. Only items ALREADY
-    in the queue at this exact moment are drained - `get_nowait()` on an
-    empty queue raises immediately rather than blocking, so this can never
-    turn into an unbounded wait."""
+    "session_ended" and "error" end the subscription, after what is already in the queue behind them: the daemon can
+    add an event in answer to one that came just before (an agent-limit offer after a rejected rate limit), and that
+    one would otherwise never be sent. Only what is there at that moment is taken, so this never waits."""
     while True:
         event = await session.events.get()
         if event is None:
@@ -100,15 +55,8 @@ async def drain_session_events(session: Any) -> AsyncIterator[Event]:
 
 
 async def cancel_and_wait(task: Optional[Any]) -> None:
-    """Shared teardown idiom repeated across every adapter's disconnect
-    path and daemon.py's own forwarder teardown: cancel a background task
-    and await it, swallowing the `CancelledError` that cancellation itself
-    raises - without the `await`, the task stays pending past its owner's
-    own teardown and surfaces later as a misattributed "Task was destroyed
-    but it is pending!" warning against whatever runs next (see individual
-    call sites' own prior comments on this exact failure mode). A `None`
-    task (never started, or already cleared) is a no-op - callers don't
-    each need their own guard for that."""
+    """Cancels a background task and waits until it is over. Without the wait the task can outlive its owner and
+    surface later as "Task was destroyed but it is pending!" against whatever runs next. None is a no-op."""
     if task is None:
         return
     task.cancel()

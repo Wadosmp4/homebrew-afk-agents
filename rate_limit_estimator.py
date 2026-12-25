@@ -1,36 +1,18 @@
-"""Bug fix (user report): the CLI only pushes a fresh RateLimitEvent on its
-own status-transition schedule - tied to whenever it happens to notice one,
-not on every turn, and with no guaranteed relationship to background-
-subagent token consumption (a dispatched "Task" can burn real tokens
-against the same account-wide quota with no signal reaching the phone until
-the main session's own next request happens to trigger a fresh check).
+"""A live guess at how much of a usage window is spent, between two real readings.
 
-Between two real readings, RateLimitEstimator extrapolates a live-updating
-guess from tokens this companion has actually observed being consumed -
-main-session turns (ResultMessage.model_usage) and background tasks
-(TaskProgressMessage/TaskNotificationMessage.usage). It is explicitly NOT
-exact, for two reasons that don't go away no matter how this is tuned:
+The CLI reports a window only when its status changes, so after a reading the number stands still while Claude, and the
+subagents that go on after a turn, use more. This counts the tokens the companion's own sessions report (turns through
+ResultMessage.model_usage, tasks through their progress and end) and carries the last reading forward.
 
-1. It's a linear extrapolation calibrated from this account's own two most
-   recent real readings, not Anthropic's real (undocumented - checked
-   docs.claude.com's own rate-limits page, which 404s) rate-limit formula.
-2. Rate limits are account-wide, but this only sees tokens consumed by
-   sessions *this companion process* drives. Any other concurrent usage on
-   the same account (another machine, the web app, direct API calls) is
-   invisible here and will make the estimate undercount.
+It is a guess for two reasons that no tuning removes:
 
-A real RateLimitEvent always wins the moment one arrives - see
-SDKAdapter._handle_rate_limit, which calls record_real_reading() and then
-emits the real "rate_limit" event unchanged. This class only fills the gap
-between real readings, and the resulting "rate_limit_estimate" event is
-rendered distinctly on the phone (see mobile's own isEstimate flag) so it's
-never mistaken for a confirmed figure.
+1. It is a straight line through this account's own last two readings. How Anthropic computes a window is not
+   documented.
+2. A limit belongs to the account, and this sees only what sessions of this companion use. Anything else on the account
+   (another computer, the web app, the API) makes the guess too low.
 
-Scoped one instance per SDKAdapter (a daemon-wide singleton for all SDK-
-owned sessions - see SDKAdapter.__init__), not per-session: an account's
-rate limit is shared across every session this companion happens to be
-driving concurrently, so the token counter and per-window calibration must
-be too.
+A real reading always replaces the guess, and the phone marks a guess as one. One instance serves all sessions, because
+they share the account's limit.
 """
 from __future__ import annotations
 

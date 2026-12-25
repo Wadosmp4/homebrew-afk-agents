@@ -1,12 +1,9 @@
-"""The shared normalized event model both adapters (U3 SDK-owned,
-U4 observe-only) produce, per R6: the relay (U5) and mobile client are
-adapter-agnostic - they only ever see this one shape, never SDK- or
-hook-specific fields.
+"""The one event shape every adapter produces. The relay and the phone only ever see this, never a field that belongs
+to one agent's SDK or to the hooks.
 
-Event types (R6): assistant_message, tool_call, tool_result,
-permission_request, user_message, and the lifecycle events
-session_started, session_ended, waiting_for_input, error. See EVENT_TYPES
-below for the full set including later additions.
+EVENT_TYPES lists every type that goes out on a session's own stream. A few answers of the daemon that belong to no
+session, or to one no adapter has, are built where they are sent and are not listed (`session_unavailable`,
+`active_sessions`, most settings snapshots).
 """
 from __future__ import annotations
 
@@ -33,30 +30,19 @@ EVENT_TYPES = frozenset(
         "session_ended",
         "waiting_for_input",
         "error",
-        # U10 (R16): a git_status/git_diff request's result rides the same
-        # per-session event stream as everything else (same relay caching,
-        # replay, and mobile event listener) rather than a separate
-        # request/response subprotocol - see companion/daemon.py's
-        # _handle_action for how a request becomes one of these.
+        # The answers to a phone's git_status/git_diff request. They ride the session's own stream like everything else,
+        # so there is no second request/response protocol.
         "git_status",
         "git_diff",
-        # AFK Digest plan (U2): an on-demand "Catch me up" request's result
-        # rides the same per-session event stream, same shape as
-        # git_status/git_diff above - see daemon.py's _handle_session_digest.
+        # The answer to "Catch me up", on the session's stream in the same way.
         "session_digest",
-        # Sessions-screen picker (daemon.py's _handle_list_projects): not
-        # per-session like the rest of this registry - sent on a fixed
-        # sentinel session_id ("_projects") since it isn't scoped to one.
+        # The project picker's list. Belongs to no session, so it goes out on the `_projects` snapshot id.
         "project_list",
-        # Read-only past-session browsing (daemon.py's
-        # _handle_list_project_sessions/_handle_read_session_history,
-        # companion/history.py) - also sentinel session_ids, not real ones.
+        # Browsing past sessions (companion/history.py), also on snapshot ids.
         "session_history_list",
         "session_history",
-        # Which Claude Code clients the observe-only watcher surfaces
-        # (daemon.py's _handle_get_observe_settings/_handle_set_observe_entrypoints,
-        # ObserveAdapter.required_entrypoints) - also a sentinel session_id
-        # ("_observe_settings").
+        # Which Claude Code clients the watcher shows (ObserveAdapter.set_required_entrypoints), on the
+        # `_observe_settings` snapshot id.
         "observe_settings",
         # Per-session auto_approve override confirmation
         # (ObserveAdapter.set_session_auto_approve) - a real, scoped
@@ -65,112 +51,62 @@ EVENT_TYPES = frozenset(
         # default. Observed sessions only: an SDK-owned session uses
         # set_session_permission_mode/set_session_model below instead.
         "session_auto_approve",
-        # SDK-owned only (permission-mode-picker plan U3,
-        # SDKAdapter.set_session_permission_mode/set_session_model): a
-        # phone-issued live, no-reconnect change to a running session's
-        # permission mode or model, applied via the SDK's own
-        # control-request mechanism (session.client.set_permission_mode/
-        # set_model) - these confirm it took effect, mirroring
-        # session_auto_approve's shape for the SDK-owned equivalents.
+        # A change of the permission mode or the model that the phone made to a running session has taken effect.
+        # Codex sessions send the second one only.
         "session_permission_mode",
         "session_model",
-        # Codex Model & Sandbox Config plan (001), U1
-        # (CodexAdapter.set_session_sandbox): Codex's own equivalent of
-        # session_model above, for the one session-level setting Codex has
-        # that Claude doesn't (Sandbox has no Claude-side counterpart, so
-        # there is no shared/renamed event - it's new and Codex-only).
+        # The same for the sandbox. Codex only: Claude has no counterpart.
         "session_sandbox",
-        # SDK-owned only (SDKAdapter._Session._emit_context_usage): a
-        # ClaudeSDKClient.get_context_usage() snapshot polled once per
-        # completed turn - matches what the CLI's own /context command
-        # shows. ObserveAdapter never emits this - an observed session
-        # isn't driven by our own client, so we have no equivalent to poll.
+        # How full the context window is, as the CLI's own /context shows it: read when a session connects and after
+        # each finished turn. SDK-owned only, as it is asked of a client of our own.
         "context_usage",
-        # SDK-owned only (SDKAdapter._Session._handle_rate_limit): pushed
-        # by the CLI whenever a rate-limit window's status changes, not on
-        # a fixed poll like context_usage - see claude_agent_sdk's
-        # RateLimitEvent. ObserveAdapter never emits this, same reasoning
-        # as context_usage above.
+        # The state of one usage window. The Claude CLI reports one when its status changes, Codex with every answer
+        # of the model. ObserveAdapter never emits this.
         "rate_limit",
-        # Connection-resilience plan U1: emitted once a permission_request
-        # is resolved - manually (respond_to_permission) or via an
-        # interrupt's deny-pending loop - so resolution is a durable,
-        # replayable fact rather than only held in the answering device's
-        # own memory. Mirrors "permission_request"'s own auto_approved=True
-        # self-documenting shape for the manual/interrupt-denied path.
+        # A permission_request is settled: answered, taken back by Claude, or denied because the turn or the session
+        # ended. An event of its own, so that a phone which replays the session does not take the request for open.
         "permission_resolved",
         # What a subagent or background command is doing. It keeps running after the turn that started it has ended, so
         # the phone needs its own word on it to show it and to offer Stop. SDK-owned only (SDKAdapter._handle_message):
         # `phase` says which of the SDK's four task messages this came from, and `status`, when present, is one of its
-        # own pending/running/paused/completed/failed/killed/stopped values. The "started" phase also carries
+        # own pending/running/paused/completed/failed/killed/stopped values, or
+        # "expired" for a task this companion stopped waiting for. The "started" phase also carries
         # `task_type` (the SDK's own kind string for the task) when the SDK reports one; the key is absent otherwise,
         # never null. Two more phases name no task and speak of Claude's own turn: "turn_ended" when only its tasks are
         # left ("waiting_for_input" is held back until they finish), and "turn_started" when Claude goes on without a
         # new message from the user. ObserveAdapter/CodexAdapter never emit this: neither drives a session through a
         # client that can stop a task.
         "task_update",
-        # Bug fix (user report): a calibrated guess at a rate-limit
-        # window's current utilization, filling the gap between real
-        # "rate_limit" readings - see companion/rate_limit_estimator.py's
-        # own module docstring for the full explanation and its explicit
-        # limits. Never replaces "rate_limit"; only ever supplements it
-        # between real readings, and only for a window that already has
-        # one to extrapolate from.
+        # A calibrated guess at a usage window between two real "rate_limit" readings, which it never replaces. See
+        # rate_limit_estimator.py for how it is made and what it cannot know.
         "rate_limit_estimate",
-        # Quick-Edit Changed Files plan: get_file_content's result -
-        # {ok, content, reason} alongside the requested `path`, same
-        # always-emit-a-result shape as git_status/git_diff above, except
-        # a rejection is a specific `reason` (never a silent drop - KTD10).
+        # The answer to get_file_content: {ok, content, reason} with the requested `path`. A refusal says why.
         "file_content",
-        # One folder of the session's project (daemon.py's _handle_list_project_files): {ok, path, entries,
-        # truncated, is_git_repo, reason}. Same request/response-on-the-session-stream shape as git_status.
+        # One folder of the session's project: {ok, path, entries, truncated, is_git_repo, reason}.
         "project_files",
-        # The session folder's local branches (daemon.py's _handle_list_branches) and the outcome of a branch
-        # switch (_handle_switch_branch): request/response on the session stream, like git_status.
+        # The session folder's local branches, and the outcome of a switch to another.
         "branches",
         "branch_switched",
-        # Quick-Edit Changed Files plan: write_session_file's result -
-        # {ok, reason} alongside the requested `path`. A success carries
-        # no content back (the client already has what it just sent);
-        # ChangesScreen re-dispatches git_diff itself to refresh (KTD7).
+        # The answer to write_session_file: {ok, reason} with the requested `path`. No content: the phone has what it
+        # just sent.
         "write_session_file",
-        # Agent Limit Handoff plan, U2 (KTD2): daemon-derived (daemon.py's
-        # own (agent, rate_limit_type)-keyed offer state - see that
-        # module's _handle_rate_limit_reading), never adapter-emitted
-        # directly - kept distinct from "rate_limit" so the Usage Limits
-        # modal (an existing "rate_limit" consumer) is unaffected. Carries
-        # the triggering `rate_limit_type`, `status`, the source `agent`,
-        # and `offered_agent` (the other agent this offer proposes handing
-        # off to). Mirrors permission_request/permission_resolved's own
-        # durable-resolution shape one level up: one offer can be raised,
-        # escalated in place (same event type, harder `status`), and later
-        # resolved - never a second live offer for the same key.
+        # The offer to go on with the other agent when this one is near or at a usage limit, made by
+        # agent_limit_coordinator.py from "rate_limit" readings: `rate_limit_type`, `status`, the source `agent` and
+        # the `offered_agent`. One per (agent, rate_limit_type): a harder status sends it again and replaces it.
         "agent_limit_offer",
-        # Agent Limit Handoff plan, U2 (KTD2): resolves an "agent_limit_offer"
-        # for the same (agent, rate_limit_type) key - `resolution` is
-        # "dismissed"/"accepted" (a phone's explicit
-        # resolve_agent_limit_offer action - see daemon.py's
-        # _resolve_agent_limit_offer) or "cleared" (the underlying reading
-        # returned to "allowed", or the window reset, before the offer was
-        # ever acted on - daemon.py's own judgment call, documented there,
-        # to give mobile's replay-safe scan an explicit signal that a
-        # previously-shown card should disappear, the same way
-        # permission_resolved already does for permission_request).
+        # That offer is over: `resolution` is "dismissed" or "accepted" by a phone, or "cleared" when the usage window
+        # reset or went back to "allowed" before anyone answered.
         "agent_limit_offer_resolved",
-        # Agent Limit Handoff plan, U3 (KTD2): the async outcome of an
-        # accepted "agent_limit_offer" - `ok: true` + new `session_id` +
-        # destination `agent`, or `ok: false` + a specific, user-facing
-        # `reason` string (never a raw exception message). Registered here
-        # by U2 per the plan's own file list, but not yet emitted by
-        # anything - see daemon.py's _start_agent_handoff, U3's seam.
+        # How an accepted offer went: `ok: true` with `new_session_id` and the destination `agent`, or `ok: false` with
+        # a `reason` to show.
         "agent_handoff_result",
         # A file the agent sent to the phone (`send_to_phone`): {offer_id, name, mime, size, sha256, kind, caption}.
         # No bytes and no path; the phone downloads it with `fetch_file`. Stored, so it survives replay.
         "file_offer",
         # One block of Claude's reasoning (SDK-owned only): {text, duration_ms}. `text` is the model's thinking
         # summary, possibly empty and capped; `duration_ms` is the time since the conversation last moved (status
-        # readings aside), so it spans the thinking itself. Stored and replayed like the conversation, unlike the transient answers
-        # below. A subagent's thinking is not sent. ObserveAdapter/CodexAdapter never emit it.
+        # readings aside), so it spans the thinking itself. Stored and replayed like the conversation, unlike the
+        # transient answers below. A subagent's thinking is not sent. ObserveAdapter/CodexAdapter never emit it.
         "thought",
         # The answer to a phone's `start_session` that could not be carried out: {client_request_id, reason}, where
         # `reason` is one plain sentence to show. There is no session to put it on, so it goes out on the
@@ -235,10 +171,8 @@ class Event:
         )
 
 
-# U9 (R14): a very large tool result (e.g. a long test run's output) is
-# truncated with an explicit marker rather than silently dropped or
-# blowing up the relay's bounded event-replay cache (KTD3/KTD4) - both
-# adapters call this before emitting `tool_result`.
+# A long test run's output would fill the phone's feed and the relay's storage. It is cut with a marker that says so;
+# every adapter calls this before it emits `tool_result`.
 MAX_TOOL_RESULT_CONTENT_CHARS = 8000
 
 
@@ -300,9 +234,7 @@ def _truncate_block(block: Any) -> Any:
 
 
 class EventSequencer:
-    """Assigns monotonic per-session `event_id`s (U5's Approach: "Companion
-    assigns event_id per session (monotonic)"). One instance per session -
-    adapters must not share a sequencer across sessions or ids collide."""
+    """Numbers one session's events from 0. One per session, never shared, or the numbers collide."""
 
     def __init__(self, session_id: str):
         self.session_id = session_id

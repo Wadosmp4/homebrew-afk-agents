@@ -1,4 +1,4 @@
-"""Git plumbing for R16 (read-only status/diffs), for browsing and editing a project's files, and for switching
+"""Git status and diffs for the phone, browsing and editing a project's files, and switching
 branches, scoped to one session's working directory. Shells out to `git` only: `status`, `diff`, `log`, `ls-files`
 and `for-each-ref` to read, and `switch` for the one thing that changes git state. Nothing here commits, merges,
 pulls or pushes, and `switch` is never forced (see `switch_branch`); the only other thing this module writes is a
@@ -353,18 +353,8 @@ class PathValidation:
 
 
 def _status_kind_for_path(cwd: str, relative_path: str) -> Optional[str]:
-    """Speed fix (user report): _validate_session_path only ever needs to
-    know one path's own status - it used to call get_status(cwd) wholesale
-    for that, which spends two extra subprocess calls on branch/last_commit
-    it never looks at, and (on a repo with many changed files, or just a
-    large working tree) makes git enumerate the *entire* working tree's
-    status rather than the one path being checked. Scoping the same
-    `git status --porcelain` call to `relative_path` via a pathspec gets
-    git to do that narrower, cheaper walk directly, and drops the branch/
-    commit calls entirely. Returns None when the path isn't reported as
-    changed at all (not a git repo, untracked-but-ignored, or unchanged) -
-    the same "not changed" shape get_status's own empty lists give a
-    caller when cwd isn't a repo."""
+    """How this one path is changed, or None when it is not. Asked of git for the path alone: listing the whole
+    working tree, as `get_status` does, is slow in a large one."""
     result = _run_git(cwd, "--literal-pathspecs", "status", "--porcelain", "--", relative_path)
     for line in result.stdout.splitlines():
         classified = _classify_porcelain_line(line)

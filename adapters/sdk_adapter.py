@@ -1,14 +1,10 @@
-"""SDK-owned Claude adapter (U3): sessions the companion itself starts and
-drives via the Claude Agent SDK's bidirectional streaming client, with full
-remote control (R4, R11) per KTD1 - `can_use_tool` wired to a per-session
-pending-approvals queue, not `permission_prompt_tool_name` (the two are
-mutually exclusive; only the callback form round-trips a decision from a
-remote device).
+"""The adapter for Claude sessions the companion starts itself, through the Claude Agent SDK's streaming client, with
+full remote control.
 
-Every SDK callback normalizes into the shared event model
-(companion/adapters/events.py, R6) before the relay/mobile client ever see
-it - see that module's docstring for why adapters may not leak SDK-specific
-fields beyond what's captured in each event's `data`.
+A tool call that needs an answer reaches the phone through `can_use_tool`: only that callback can carry a decision
+back from another device. `permission_prompt_tool_name`, the SDK's other way, excludes it.
+
+Everything the SDK reports becomes an event of the shared model (events.py) before the relay or the phone sees it.
 """
 from __future__ import annotations
 
@@ -77,15 +73,10 @@ ClientFactory = Callable[[ClaudeAgentOptions], Any]
 # from a thread.
 SummarySupportCheck = Callable[[Optional[str], dict[str, str], Optional[str]], bool]
 
-# code-review finding: set_session_permission_mode/set_session_model's own
-# control-request awaits had no bound - an unresponsive CLI subprocess would
-# hang the dispatching task forever, with no confirmation event and no
-# registry write, leaving the phone's own client-side optimistic-UI timeout
-# as the only thing that ever notices. Bounded the same way every other
-# await-on-an-external-process call in this codebase is, rather than left
-# open-ended.
 # The tools Accept edits mode allows without asking, for a file in the project.
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+# How long to wait for the CLI to confirm a change to a running session. Without a bound, one that does not answer
+# would hold the action for ever.
 _LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS = 10.0
 
 # A CLI that does not know an option exits while reading its arguments. One that ran longer than this before exiting
@@ -150,8 +141,9 @@ def _parent_field(parent_tool_use_id: Optional[str]) -> dict[str, str]:
 STALE_TASK_SECONDS = 600.0
 
 # When a task it started ends, Claude usually goes on by itself, and the CLI opens that turn about a tenth of a second
-# later; for a message it left for a turn of its own that takes about half a second. A held-back "waiting for input" waits this long for it: announced in between, it would tell the user, and send
-# a notification, that Claude is waiting for them while it is already at work again.
+# later; for a message it left for a turn of its own that takes about half a second. A held-back "waiting for input"
+# waits this long for it: announced in between, it would tell the user, and send a notification, that Claude is waiting
+# for them while it is already at work again.
 CARRY_ON_SECONDS = 1.0
 
 # Settings that point the CLI at a provider other than Anthropic's own API. Such a provider may have no
@@ -213,11 +205,11 @@ class SDKAdapter:
         # Where "always allow in this project" rules are kept. None turns rule matching off (tests that don't
         # exercise rules never read the user's real file).
         self.permission_rules_path = permission_rules_path
+        # The daemon's config database, whose credentials sessions are told not to read.
+        self.config_path = DEFAULT_SESSION_REGISTRY_PATH
         # Creates a session's folder for files from the phone and returns it (blocking I/O). The folder goes in
         # the session's `add_dirs`, so Claude reads those files without a permission prompt. None leaves
         # `add_dirs` empty.
-        # The daemon's config database, whose credentials sessions are told not to read.
-        self.config_path = DEFAULT_SESSION_REGISTRY_PATH
         self.session_attachments_dir = session_attachments_dir
         # Where `send_to_phone` keeps the copies it offers. None leaves the tool off: there would be nowhere to
         # keep them.
@@ -225,12 +217,7 @@ class SDKAdapter:
         self._sessions: dict[str, "_Session"] = {}
         # Held so a release in progress is not garbage-collected before it finishes.
         self._release_tasks: set[asyncio.Task] = set()
-        # Bug fix (user report): one estimator for this whole adapter, not
-        # per-session - an account's rate limit is shared across every
-        # session this companion happens to be driving concurrently, so the
-        # token counter and per-window calibration must be too. See
-        # rate_limit_estimator.py's own module docstring for why this
-        # exists and what it can't do.
+        # One for all sessions: they draw on the same account's limits.
         self._rate_limit_estimator = RateLimitEstimator()
 
     def discover_sessions(self) -> list[str]:
@@ -245,23 +232,10 @@ class SDKAdapter:
         permission_mode: Optional[str] = None,
         resume: Optional[str] = None,
         cli_path: Optional[str] = None,
-        # Code-review fix (P3): a mutable {} default is created once at
-        # function-definition time and shared across every call that omits
-        # this argument - latent today (daemon.py's own callers always
-        # pass an explicit fresh dict), but a landmine for any future/test
-        # caller that doesn't. `None` (materialized to a fresh {} below)
-        # is the safe sentinel instead.
         cli_env: Optional[dict[str, str]] = None,
         client_request_id: Optional[str] = None,
     ) -> None:
-        # Code-review fix (P1): a crashed session (read_loop's own except
-        # branch, see its own comment) now marks itself `_ended` the same
-        # way a normal completion already does, so this guard must allow
-        # reconnecting under the same session_id once the previous
-        # occupant is actually done - only a still-live entry blocks a
-        # fresh connect(). Without this, a crash permanently blocked any
-        # future reconnect attempt for that session_id until a full
-        # daemon restart wiped this adapter's in-memory _sessions.
+        # One that crashed or ended may be started again under its id; only a live one stands in the way.
         existing = self._sessions.get(session_id)
         if existing is not None and not existing._ended:
             raise ValueError(f"session already connected: {session_id}")
@@ -274,41 +248,20 @@ class SDKAdapter:
             attachments=self.attachments,
             reads_context=context_reading_is_free(cli_env),
         )
-        # Resolved (not just whatever string the phone sent) so this
-        # matches what the real `claude` subprocess itself records as its
-        # transcript's own cwd (it resolves symlinks internally - e.g.
-        # macOS's /tmp -> /private/tmp - confirmed empirically). Companion's
-        # own bookkeeping (recent-projects list, git status scope) and
-        # history.py's later cwd-based transcript lookup both need to agree
-        # with that resolved form, or a real session can end up invisible
-        # in "past sessions for this project" purely from a path-string
-        # mismatch, not any real absence of history.
+        # Symlinks resolved, because the CLI writes the resolved path into its transcript (macOS /tmp becomes
+        # /private/tmp), and history.py finds a session's transcript by comparing the two.
         resolved_cwd = os.path.realpath(cwd) if cwd else self._default_cwd
-        session.cwd = resolved_cwd  # U10 (R16): the git-status scope
+        session.cwd = resolved_cwd
         self._sessions[session_id] = session
         if existing is not None:
             release_subscribers(existing)
-        # `model=None`/`permission_mode=None` both leave ClaudeAgentOptions'
-        # own default (whatever the bundled CLI resolves on its own)
-        # untouched - the phone's model/permission-mode pickers only
-        # override either when the user actually picked one. The session's
-        # native permission_mode is the sole governor of tool-call
-        # approval: can_use_tool checks no app-side policy.
-        # `resume` (a session_id, not a bool) reconnects to that session's
-        # own existing transcript instead of starting a fresh one - used by
-        # daemon.py's _try_resume_sdk_session after a companion restart
-        # wiped this adapter's in-memory _sessions. fork_session defaults
-        # to False, so the resumed conversation keeps the same session_id
-        # rather than being copied to a new one - required here since our
-        # own bookkeeping below keys on the session_id the caller passed in.
-        # `cli_env` must stay dict-shaped here, never collapsed to None -
-        # ClaudeAgentOptions.env is dict-typed (default_factory=dict), not
-        # Optional, on the SDK side, and the real subprocess transport
-        # unconditionally dict-unpacks it (**self._options.env) when
-        # building the child process's environment. Unlike `model=None`
-        # (a legitimate "leave the SDK default alone" sentinel for an
-        # Optional[str] field), env=None would raise a TypeError on every
-        # single session start, not just when a CLI profile is configured.
+        # None for `model` or `permission_mode` leaves the CLI's own default. The permission mode alone decides which
+        # tool calls ask: `can_use_tool` adds no policy of this app's.
+        #
+        # `resume` is a session id: that session goes on from its transcript under the same id, as the SDK only makes a
+        # new one with `fork_session`.
+        #
+        # `cli_env` must be a dict, never None: the SDK unpacks `env` into the child's environment.
         add_dirs: list[Path] = []
         if self.session_attachments_dir is not None:
             try:
@@ -335,17 +288,8 @@ class SDKAdapter:
             permission_mode=permission_mode,
             can_use_tool=session.can_use_tool,
             resume=resume,
-            # Forces the CLI subprocess to file its transcript under this
-            # exact session_id (see subprocess_cli.py's --session-id flag) -
-            # without this, a fresh session's transcript is written under an
-            # id the CLI invented itself, and every transcript lookup keyed
-            # on this session_id (history.py) silently finds nothing.
-            # NOT combined with resume: ClaudeAgentOptions.session_id's own
-            # docstring forbids that unless fork_session is also set, and
-            # fork_session forks onto a *new* id - the opposite of what a
-            # resume needs. resume=resume alone already resolves correctly
-            # once a fresh session's id lines up with its transcript per
-            # this same fix.
+            # Makes the CLI file its transcript under this id. Without it the CLI invents one, and history.py finds
+            # nothing under ours. Not together with `resume`, which the SDK forbids and which already keeps the id.
             session_id=session_id if resume is None else None,
             cli_path=cli_path,
             env=cli_env,
@@ -368,17 +312,8 @@ class SDKAdapter:
                 del self._sessions[session_id]
                 session.retire()
             raise
-        # Code-review fix (P3, narrow race): a concurrently-dispatched
-        # disconnect() (daemon.py dispatches every phone action as its own
-        # unordered asyncio.create_task, same race set_session_permission_
-        # mode/set_session_model/stop_task already guard against) can pop
-        # this exact session back out of _sessions while the await above
-        # was still in flight. Left unchecked, connect() would still
-        # finish anyway: emitting session_started and creating a
-        # reader_task for a session nothing else references any more -
-        # untracked, never cancelled, and leaked for the life of the
-        # process. Back out (and make sure the now-connected client
-        # doesn't itself leak) rather than resurrecting it.
+        # The phone can end the session while the client is still connecting (every action is a task of its own). It is
+        # then gone from `_sessions`, and going on would leave a reader and a CLI nobody can stop.
         if self._sessions.get(session_id) is not session:
             logger.info(
                 "connect() for %s lost a race with a concurrent disconnect() - backing out", session_id
@@ -386,23 +321,15 @@ class SDKAdapter:
             with contextlib.suppress(Exception):
                 await session.client.disconnect()
             return
-        # `mode` lets the mobile client (U7) tell an SDK-owned session
-        # (full remote control) from an observe-only one (no
-        # send_message/interrupt, per R5) without a side-channel - see
-        # observe_adapter.py's matching emit for why this one bit matters.
+        # `mode` is how the phone tells a session it can control from one it only watches.
         session.emit(
             "session_started",
             mode="sdk_owned",
             cwd=session.cwd,
             model=model,
             permission_mode=permission_mode,
-            # Bug fix (user report): lets the requesting phone match this
-            # event to its own in-flight start_session call without
-            # comparing cwd strings, which breaks whenever session.cwd's
-            # realpath resolution (see above) differs from the raw path the
-            # phone sent - e.g. a symlinked project folder. None on any
-            # caller that isn't a phone-initiated request (e.g.
-            # _try_resume_sdk_session after a companion restart).
+            # How the phone that asked knows its new session. Comparing folders would not do: `cwd` has its symlinks
+            # resolved. None when no phone asked (a resume).
             client_request_id=client_request_id,
         )
         session.reader_task = asyncio.create_task(session.read_loop())
@@ -473,64 +400,28 @@ class SDKAdapter:
         await session.outbound.put(content)
 
     async def interrupt(self, session_id: str) -> None:
-        """Cancels the in-flight turn only - the session itself stays open
-        and usable afterward (U5/R7: "Cancel" is turn-only; ending the
-        session entirely is a separate, explicit action - see disconnect()
-        below)."""
+        """Cancels the turn under way. The session stays open; ending it is `disconnect`."""
         session = self._sessions.get(session_id)
         if session is None:
-            # daemon.py dispatches every phone action as its own unordered
-            # asyncio.create_task, so a concurrently-dispatched End Session
-            # (disconnect(), which pops from _sessions) can beat this
-            # Cancel here - the session is already gone, so there's no
-            # turn left to cancel. Using _get() here would raise KeyError,
-            # caught only by daemon.py's generic action-failure logger with
-            # no signal back to the phone that tapped Cancel.
+            # The user ended the session at the same moment, and that action ran first. Nothing left to cancel.
             return
-        # A tool call still awaiting an answer (can_use_tool blocked on its
-        # own Future - see resolve_permission) never gets resolved by
-        # client.interrupt() itself - the CLI then has to abandon a turn
-        # that's still mid-await on our own permission callback, which it
-        # reports back as a ResultMessage with subtype error_during_execution
-        # rather than a clean cancellation. Deny anything pending first so
-        # can_use_tool returns normally before the interrupt cuts the turn
-        # off, same as if the phone had tapped Deny itself.
+        # `interrupt` does not settle a permission question that is still open, and the CLI would then report the turn
+        # as failed (error_during_execution) instead of cancelled. So those are denied first.
         for request_id in list(session.pending):
             session.resolve_permission(request_id, "deny", "Session interrupted before this was answered")
         await session.client.interrupt()
 
     async def compact(self, session_id: str) -> None:
-        """Trigger the CLI's own compaction on demand, rather than waiting
-        for it to fire automatically once auto_compact_threshold is
-        crossed (see _emit_context_usage) - there's no dedicated SDK
-        control request for this (only interrupt/set_permission_mode/
-        set_model/get_context_usage/etc., checked against
-        claude_agent_sdk's internal Query class), so this relies on the
-        same path the interactive CLI itself uses: the literal "/compact"
-        slash command is intercepted by the CLI before reaching the model,
-        same as typing it at the prompt. Goes straight to `outbound`, not
-        through send_message, so it doesn't emit a `user_message` event -
-        this is a maintenance action, not something the phone said to
-        Claude, and shouldn't show up as a fake chat bubble."""
+        """Has the CLI compact the conversation now. The SDK has no control request for it, so this sends the
+        "/compact" command, which the CLI takes itself. It goes straight to `outbound`, so that it does not show up in
+        the chat as something the user said."""
         session = self._get(session_id)
         await session.outbound.put("/compact")
 
     async def set_session_permission_mode(self, session_id: str, mode: str) -> bool:
-        """Change this one session's native permission mode live,
-        mid-session, via the SDK's own control-request mechanism - no
-        reconnect, no fresh ClaudeAgentOptions. Returns False (no-op) for
-        an unknown session_id, same convention as every other method
-        here.
-
-        A concurrently-dispatched end_session (daemon.py dispatches every
-        phone action as its own unordered asyncio.create_task) can
-        disconnect this session's client between our own `session_id in
-        _sessions` lookup and this control request actually reaching the
-        subprocess - the SDK surfaces that as CLIConnectionError, not a
-        KeyError, since the session_id lookup above already succeeded.
-        Caught here (not left to propagate into daemon.py's generic
-        per-action exception logger, which would log an indistinguishable
-        crash) and logged identifiably so a real crash still stands out."""
+        """Changes a running session's permission mode through the SDK's control request, without a reconnect. False
+        when it did not take effect: the session is unknown, the CLI did not answer in time, or the user ended the
+        session at the same moment, which the SDK reports as CLIConnectionError."""
         session = self._sessions.get(session_id)
         if session is None:
             return False
@@ -552,10 +443,7 @@ class SDKAdapter:
         return True
 
     async def set_session_model(self, session_id: str, model: str) -> bool:
-        """R10: model's counterpart to set_session_permission_mode above -
-        same live control-request mechanism (no reconnect), same
-        unknown-session/racing-end_session handling. See that method's
-        docstring for both."""
+        """The same for the model."""
         session = self._sessions.get(session_id)
         if session is None:
             return False
@@ -574,24 +462,8 @@ class SDKAdapter:
         return True
 
     async def stop_task(self, session_id: str, task_id: str) -> bool:
-        """Bug fix (user report): stops a background subagent this session
-        dispatched via the "Task" tool - claude_agent_sdk.ClaudeSDKClient's
-        own stop_task() control request, same live-control-request shape
-        as set_session_permission_mode/set_session_model above (bounded
-        wait, same unknown-session/racing-end_session handling, see that
-        method's docstring for both).
-
-        Does not emit anything itself - per stop_task()'s own docstring, a
-        task_notification message (TaskNotificationMessage, status
-        'stopped') follows asynchronously through the normal read_loop once
-        the CLI subprocess actually stops it, which _handle_message already
-        turns into a task_update event above. Returns False (no-op, same
-        convention as every other method here) for an unknown session_id or
-        an unknown/already-finished task_id - claude_agent_sdk's own
-        stop_task() raises neither in that case (confirmed via its
-        docstring/signature), but nothing here assumes what it does when
-        the task_id is already terminal beyond "don't crash the read loop
-        over it"."""
+        """Stops a subagent or background command, in the same way. Emits nothing itself: the CLI reports the stopped
+        task with a TaskNotificationMessage, which `_forward_message` turns into a `task_update`."""
         session = self._sessions.get(session_id)
         if session is None:
             return False
@@ -630,20 +502,9 @@ class SDKAdapter:
         session = self._sessions.pop(session_id, None)
         if session is None:
             return
-        # F3/R5: ending a session must durably deny any permission request
-        # still open on it, same as interrupt()'s own deny-pending loop
-        # above - otherwise a phone that replays this session's history
-        # later sees a permission_request with no matching resolution and
-        # reads it as still pending forever.
+        # Told to the phone as well, or one that replays this session would show the request as still waiting.
         for request_id in list(session.pending):
             session.resolve_permission(request_id, "deny", "Session ended before this was answered")
-        # cancel_and_wait: cancel() only *schedules* cancellation - without
-        # awaiting the task afterward, disconnect() can return (and a
-        # test's event loop can close) while read_loop() is still pending,
-        # which asyncio reports as "Task was destroyed but it is pending!"
-        # and, if it was itself awaiting a queue .get(), sometimes a
-        # "RuntimeError: Event loop is closed" from that coroutine being
-        # garbage-collected after the loop is gone.
         await cancel_and_wait(session.reader_task)
         await cancel_and_wait(session.context_task)
         # The session is over for the person who ended it the moment it is announced. Stopping the CLI behind it can
@@ -686,44 +547,26 @@ class SDKAdapter:
             await session.client.disconnect()
 
     async def disconnect_all(self) -> None:
-        """Daemon shutdown (companion/daemon.py's run()): every still-active
-        session's reader_task must be cancelled and awaited before the
-        process exits, or it's leaked - orphaned, pending, and destroyed by
-        the interpreter with no one left to await it. discover_sessions()'s
-        own snapshot is taken once up front since disconnect() mutates
-        _sessions as it goes."""
+        """For the daemon's shutdown. Works on a snapshot, since `disconnect` changes `_sessions`."""
         for session_id in self.discover_sessions():
             await self.disconnect(session_id)
 
     def get_cwd(self, session_id: str) -> Optional[str]:
-        """U10 (R16): the working directory git_status/git_diff should
-        run against for this session, or None if unknown (never raises -
-        the daemon reports "no cwd known" rather than crashing an action)."""
+        """The folder this session works in, or None if unknown."""
         session = self._sessions.get(session_id)
         return session.cwd if session is not None else None
 
     def is_active(self, session_id: str) -> Optional[bool]:
-        """For the Sessions screen's list_active_sessions snapshot
-        (daemon.py) - disconnect() ends a session (_ended=True, a
-        session_ended event) and removes it from _sessions; interrupt()
-        (U5: turn-only) leaves both untouched, so a cancelled turn still
-        reads as active here. None for an unknown session_id, distinct
-        from False."""
+        """Whether the session can still take a message. A cancelled turn leaves it active; None for an unknown id."""
         session = self._sessions.get(session_id)
         return None if session is None else not session._ended
 
     def emit_custom(self, session_id: str, type_: str, **data: Any) -> None:
-        """U10: lets the daemon inject a result it computed itself (e.g. a
-        git_status snapshot) into this session's own event stream, so it
-        gets a proper sequenced event_id and rides the same relay
-        caching/replay/mobile-listener path as everything else."""
+        """Lets the daemon put something of its own (a git status, a digest) on this session's stream."""
         self._get(session_id).emit(type_, **data)
 
     async def subscribe(self, session_id: str) -> AsyncIterator[Event]:
-        """Yield this session's normalized events as they occur, until the
-        session ends or errors (then the generator returns, after draining
-        anything already queued behind that terminal event - see
-        drain_session_events's own docstring)."""
+        """This session's events as they occur, until it ends or a turn fails (see `drain_session_events`)."""
         session = self._get(session_id)
         async for event in drain_session_events(session):
             yield event
@@ -774,11 +617,8 @@ def _message_content(text: str, attachments: Sequence[IncomingFile]) -> list[dic
 
 
 class _Session:
-    """One SDK-owned session's mutable state: the SDK client, the shared
-    event sequencer/queue, the outbound message stream driving the
-    bidirectional connection, and the pending-approvals queue KTD1 calls
-    for (respond_to_permission resolves a Future here, unblocking the
-    can_use_tool callback the SDK is awaiting on)."""
+    """The state of one session: its client, its events, the messages on their way to Claude, and the permission
+    questions that wait for an answer."""
 
     def __init__(
         self,
@@ -800,13 +640,10 @@ class _Session:
         self.pending: dict[str, asyncio.Future] = {}
         self.pending_details: dict[str, tuple[str, Any]] = {}
         self.tool_started_at: dict[str, float] = {}
-        # When the conversation last moved (see _CONVERSATION_EVENT_TYPES): a thought's duration is the gap since then, so
-        # one that follows a slow tool starts at the tool's result, not at its call.
+        # When the conversation last moved (see _CONVERSATION_EVENT_TYPES). A thought's duration is the gap since then,
+        # so one that follows a slow tool starts at the tool's result, not at its call.
         self.last_step_at = monotonic()
         self.housekeeping_tasks: set[str] = set()
-        # Bug fix (user report): shared across every session this adapter
-        # drives (see SDKAdapter.__init__'s own comment) - not this
-        # session's own private tracker.
         self.rate_limit_estimator = rate_limit_estimator
         self.client: Any = None
         self.reader_task: Optional[asyncio.Task] = None
@@ -853,8 +690,7 @@ class _Session:
         return event
 
     def end(self, reason: str) -> None:
-        """Emit `session_ended` at most once - interrupt(), disconnect(),
-        and a natural end-of-stream in read_loop can all reach here."""
+        """Emits `session_ended`, once: a disconnect, a crash and the end of the stream can all reach here."""
         if self._ended:
             return
         self._ended = True
@@ -863,10 +699,8 @@ class _Session:
         self.emit("session_ended", reason=reason)
 
     async def prompt_stream(self):
-        """The AsyncIterable prompt the SDK's bidirectional streaming
-        client consumes (KTD1) - each item is written verbatim as a JSON
-        line to the CLI subprocess's stdin, so the shape must match the
-        SDK's own streaming user-message format exactly."""
+        """What the SDK reads the user's messages from. Each item goes to the CLI as it is, so its shape must be the
+        SDK's streaming user message."""
         while True:
             content = await self.outbound.get()
             yield {
@@ -877,19 +711,13 @@ class _Session:
             }
 
     async def can_use_tool(self, tool_name: str, tool_input: dict, context: Any):
-        """The KTD1 callback: block until `respond_to_permission` resolves
-        the Future for this request, then translate the decision into the
-        SDK's PermissionResultAllow/Deny.
+        """Asks the phone and waits for its answer. The session's permission mode decides which calls get here;
+        nothing else in this app judges a call.
 
-        Each Allow covers one request: allowing `Bash` once must not let a
-        later, different command run unasked. What the user chose to
-        repeat is a project rule instead (permission_rules.py), checked
-        first and never for a call on the never-allow list. A rule hit is
-        still emitted, marked `auto_approved` and `judged_by: "rule"`, so
-        the feed shows what ran.
-
-        The session's chosen native permission mode decides which calls
-        reach this callback at all; nothing else here judges a call."""
+        An Allow covers this one request: allowing `Bash` once must not let a later, different command run unasked.
+        What the user chose to repeat is a project rule (permission_rules.py), looked up first, and never for a call on
+        the never-allow list. A call a rule allowed is still emitted, marked `auto_approved`, so the feed shows what
+        ran."""
         request_id = getattr(context, "tool_use_id", None) or str(uuid4())
         eligible = await asyncio.to_thread(permission_rules.is_rule_eligible, tool_name, tool_input, self.cwd)
         if eligible and self.permission_rules_path is not None:
@@ -909,17 +737,9 @@ class _Session:
 
         decision, message = await self._ask(request_id, tool_name, tool_input, rule_eligible=eligible)
         if decision == "allow" and _is_structured_question(tool_input) and message:
-            # A structured-choice tool call can't be "allowed" through in
-            # the normal sense: allowing it just lets the real tool run,
-            # and this is a headless SDK session with no interactive
-            # terminal for it to read an answer from - it would come back
-            # empty. The deny-reason message is the only channel this
-            # callback has for returning free-form text to Claude, so the
-            # phone's chosen option rides back through it instead. Gated on
-            # decision == "allow" specifically - a real deny-with-reason on
-            # a structured question (message set, decision == "deny") must
-            # fall through to the plain deny path below with its own
-            # message intact, not get misread as an answered question.
+            # Allowing the question tool would run it, and with no terminal it comes back empty. The reason of a denial
+            # is the only text this callback can hand to Claude, so the chosen answer goes back as one. Only for an
+            # Allow: a real denial with a reason must reach Claude as that.
             return PermissionResultDeny(message=f"User answered: {message}")
         if decision == "allow":
             return PermissionResultAllow()
@@ -1056,11 +876,7 @@ class _Session:
         if future.done():
             return  # taken back a moment ago; `_ask` says so
         future.set_result((decision, message))
-        # U1 (connection-resilience plan): the one call site every
-        # resolution path shares - respond_to_permission and interrupt()'s
-        # deny-pending loop both land here - so both get durable recording
-        # for free, symmetric with permission_request's own auto_approved
-        # self-documenting shape.
+        # Every way a request is settled passes here, so each of them is recorded for a phone that replays the session.
         self.emit("permission_resolved", request_id=request_id, decision=decision, message=message)
 
     async def read_loop(self) -> None:
@@ -1077,15 +893,8 @@ class _Session:
             for request_id in list(self.pending):
                 self.resolve_permission(request_id, "deny", "Claude Code stopped before this was answered")
             self.emit("error", message=str(exc))
-            # Code-review fix (P1): previously only the normal-completion
-            # path below called self.end("completed") - this branch left
-            # `_ended` False forever, so is_active() reported True forever,
-            # the session stayed in SDKAdapter._sessions, and any reconnect
-            # attempt for this session_id was permanently blocked by
-            # connect()'s "already connected" guard until a full daemon
-            # restart. "crashed" is a distinct reason (mirroring
-            # disconnect()'s own "disconnected") so a durable session_ended
-            # event still records how this session actually stopped.
+            # Marks the session as over, so that a new process may take over its id. "crashed" keeps the registry from
+            # counting it as ended: the next message resumes it.
             self.end("crashed")
             if self.on_crashed is not None:
                 self.on_crashed()
@@ -1245,10 +1054,7 @@ class _Session:
                     self.on_cli_too_old()
             else:
                 self._announce_turn_finished(message.subtype)
-            # Bug fix (user report): this turn's own token usage, recorded
-            # regardless of is_error - a failed turn still spent tokens
-            # getting there. See rate_limit_estimator.py's own docstring
-            # for why this exists.
+            # A failed turn spent tokens too.
             self.rate_limit_estimator.record_turn_usage(
                 message.model_usage, session_id=self.session_id, resumed=self.resumed
             )
@@ -1292,10 +1098,7 @@ class _Session:
                 description=message.description,
                 tool_use_id=message.tool_use_id,
             )
-            # Bug fix (user report): a periodic progress tick is exactly
-            # when a token-hungry subagent's usage would otherwise go
-            # unnoticed until it finally finishes - record and re-estimate
-            # here too, not only at the notification below.
+            # Counted while it runs, not only at its end: a subagent can use a lot by then.
             self.rate_limit_estimator.record_task_usage(
                 message.task_id, message.usage, session_id=self.session_id
             )
@@ -1310,13 +1113,7 @@ class _Session:
             if message.status in TERMINAL_TASK_STATUSES:
                 self._task_ended(message.task_id)
         elif isinstance(message, TaskNotificationMessage):
-            # The authoritative "this task is over" signal - stop_task()'s
-            # own docstring says a stopped task always reports here with
-            # status 'stopped'; a naturally-finished one reports 'completed'
-            # or 'failed'. All three are terminal (claude_agent_sdk's own
-            # TERMINAL_TASK_STATUSES agrees, though that frozenset also
-            # includes TaskUpdatedMessage's 'killed', not reachable from
-            # this message type).
+            # Always the end of a task, whatever its status says.
             self.emit(
                 "task_update",
                 phase="notification",
@@ -1327,22 +1124,14 @@ class _Session:
             )
             # The task_update above goes out first, so the held "waiting for input" lands after it.
             self._task_ended(message.task_id)
-            # Bug fix (user report): this task's final usage total - see
-            # record_task_usage's own docstring for why only the delta
-            # since the last progress tick (if any) actually gets added.
             self.rate_limit_estimator.record_task_usage(
                 message.task_id, message.usage, session_id=self.session_id
             )
             self._emit_rate_limit_estimates()
 
     def _emit_rate_limit_estimates(self) -> None:
-        """Bug fix (user report): a fresh guess for every window with
-        enough real history to extrapolate from, sent right after new
-        token usage was just recorded - see rate_limit_estimator.py's own
-        module docstring for what this can and can't do. A window with no
-        real reading yet, or only one (nothing to calibrate a slope from),
-        is silently skipped rather than guessing at it - see estimate()'s
-        own docstring for why None isn't "assume zero"."""
+        """A new guess for every usage window that has enough real readings to go by, sent after tokens were counted.
+        See rate_limit_estimator.py for what it can and cannot know."""
         for rate_limit_type in self.rate_limit_estimator.calibrated_types():
             utilization = self.rate_limit_estimator.estimate(rate_limit_type)
             if utilization is None:
@@ -1355,17 +1144,9 @@ class _Session:
             self.emit("rate_limit_estimate", rate_limit_type=rate_limit_type, utilization=utilization)
 
     def _handle_rate_limit(self, message: RateLimitEvent) -> None:
-        # Pushed by the CLI only on a status transition (e.g.
-        # allowed -> allowed_warning), one window (five_hour/seven_day/...)
-        # per event - there's no on-demand "get current usage" call, so the
-        # phone only ever learns what's changed since this session started,
-        # not necessarily every window's live state. `utilization` is
-        # nullable in the CLI's own payload (claude_agent_sdk's parser reads
-        # it as `info.get("utilization")` with no default) - a null here
-        # means the CLI itself didn't report a percentage for this
-        # transition, not a bug on this side. Logged at info level (fires
-        # rarely - only on an actual status transition) so a real payload
-        # can be inspected without needing debug logging enabled.
+        # The CLI sends one window at a time, and only when its status changes, so a phone may not know every window.
+        # `utilization` can be null in the CLI's own message. Logged at info level because it is rare and its real
+        # shape is worth seeing.
         info = message.rate_limit_info
         logger.info("rate_limit_event for %s: %r", self.session_id, info.raw)
         self.emit(
@@ -1378,11 +1159,6 @@ class _Session:
             overage_resets_at=info.overage_resets_at,
             raw=info.raw,
         )
-        # Bug fix (user report): a real reading always wins - recalibrates
-        # (or starts calibrating) this window's own estimate from here.
-        # Skipped when rate_limit_type itself is nullable-and-null in the
-        # CLI's own payload - nothing to calibrate for a window we don't
-        # even know the identity of.
         if info.rate_limit_type is not None:
             self.sent_estimates.pop(info.rate_limit_type, None)
             self.rate_limit_estimator.record_real_reading(info.rate_limit_type, info.utilization)
