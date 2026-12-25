@@ -1,9 +1,11 @@
 import json
+from pathlib import Path
 
 import pytest
 
 from companion.adapters.events import (
     MAX_TOOL_RESULT_CONTENT_CHARS,
+    TRANSIENT_EVENT_TYPES,
     Event,
     EventSequencer,
     truncate_tool_result_content,
@@ -32,6 +34,31 @@ def test_emit_rejects_unknown_event_type():
     seq = EventSequencer("session-1")
     with pytest.raises(ValueError):
         seq.emit("not_a_real_type")
+
+
+def test_a_thought_is_a_registered_event_type_and_an_unregistered_one_still_raises():
+    seq = EventSequencer("session-1")
+
+    event = seq.emit("thought", text="Checking the tests", duration_ms=1200)
+
+    assert event.type == "thought"
+    assert event.data == {"text": "Checking the tests", "duration_ms": 1200}
+    with pytest.raises(ValueError):
+        seq.emit("thoughts")
+
+
+def test_a_thought_is_stored_and_replayed_not_transient():
+    event = EventSequencer("session-1").emit("thought", text="", duration_ms=0)
+
+    assert "thought" not in TRANSIENT_EVENT_TYPES
+    assert "transient" not in event.to_dict()
+
+
+@pytest.mark.parametrize("adapter_file", ["observe_adapter.py", "codex_adapter.py"])
+def test_the_observe_and_codex_adapters_never_emit_a_thought(adapter_file):
+    source = (Path(__file__).parent.parent / "adapters" / adapter_file).read_text()
+
+    assert '"thought"' not in source and "'thought'" not in source
 
 
 def test_event_roundtrips_through_dict():

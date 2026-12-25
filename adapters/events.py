@@ -175,6 +175,11 @@ EVENT_TYPES = frozenset(
         # A file the agent sent to the phone (`send_to_phone`): {offer_id, name, mime, size, sha256, kind, caption}.
         # No bytes and no path; the phone downloads it with `fetch_file`. Stored, so it survives replay.
         "file_offer",
+        # One block of Claude's reasoning (SDK-owned only): {text, duration_ms}. `text` is the model's thinking
+        # summary, possibly empty and capped; `duration_ms` is the time since the conversation last moved (status
+        # readings aside), so it spans the thinking itself. Stored and replayed like the conversation, unlike the transient answers
+        # below. A subagent's thinking is not sent. ObserveAdapter/CodexAdapter never emit it.
+        "thought",
     }
 )
 

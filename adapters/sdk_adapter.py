@@ -42,6 +42,7 @@ from claude_agent_sdk import (
     TaskUpdatedMessage,
     TERMINAL_TASK_STATUSES,
     TextBlock,
+    ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
@@ -86,6 +87,39 @@ _LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS = 10.0
 AFK_SERVER = "afk"
 SEND_TO_PHONE = "send_to_phone"
 SEND_TO_PHONE_TOOL = f"mcp__{AFK_SERVER}__{SEND_TO_PHONE}"
+
+# A thought's text is a summary the phone shows a line or two of; this keeps one long reasoning block from
+# bloating the relay's stored events. Longer text is cut at a word boundary and ends with THOUGHT_TRIMMED_MARK.
+MAX_THOUGHT_TEXT_CHARS = 1500
+THOUGHT_TRIMMED_MARK = "…"
+
+# Readings and background progress that can arrive while Claude is still thinking. They do not end the stretch a
+# thought is measured over; otherwise a thought beside a busy subagent would report a second instead of a minute.
+_STATUS_EVENT_TYPES = frozenset(
+    {
+        "context_usage",
+        "rate_limit",
+        "rate_limit_estimate",
+        "session_model",
+        "session_permission_mode",
+        "task_update",
+    }
+)
+
+
+def trim_thought_text(text: str) -> str:
+    """`text` as is when it fits the cap, else its start cut at a word boundary (a hard cut when the cap holds no
+    whitespace), marked as trimmed and no longer than the cap."""
+    if len(text) <= MAX_THOUGHT_TEXT_CHARS:
+        return text
+    budget = MAX_THOUGHT_TEXT_CHARS - len(THOUGHT_TRIMMED_MARK)
+    head = text[:budget]
+    if not text[budget].isspace():
+        boundary = max(head.rfind(" "), head.rfind("\n"), head.rfind("\t"))
+        if boundary > 0:
+            head = head[:boundary]
+    return head.rstrip() + THOUGHT_TRIMMED_MARK
+
 
 # How long background tasks may stay silent before a held-back "waiting for input" is announced anyway.
 STALE_TASK_SECONDS = 600.0
@@ -654,6 +688,9 @@ class _Session:
         self.pending: dict[str, asyncio.Future] = {}
         self.pending_details: dict[str, tuple[str, Any]] = {}
         self.tool_started_at: dict[str, float] = {}
+        # When the conversation last moved (see _STATUS_EVENT_TYPES): a thought's duration is the gap since then, so
+        # one that follows a slow tool starts at the tool's result, not at its call.
+        self.last_step_at = monotonic()
         # Bug fix (user report): shared across every session this adapter
         # drives (see SDKAdapter.__init__'s own comment) - not this
         # session's own private tracker.
@@ -688,6 +725,8 @@ class _Session:
 
     def emit(self, type_: str, **data: Any) -> Event:
         event = self.sequencer.emit(type_, **data)
+        if type_ not in _STATUS_EVENT_TYPES:
+            self.last_step_at = monotonic()
         self.events.put_nowait(event)
         return event
 
@@ -996,7 +1035,15 @@ class _Session:
     def _handle_message(self, message: Any) -> None:
         if isinstance(message, AssistantMessage):
             for block in message.content:
-                if isinstance(block, TextBlock):
+                if isinstance(block, ThinkingBlock):
+                    # A subagent's reasoning is not this session's current thought, so the phone never sees it.
+                    if message.parent_tool_use_id is None:
+                        self.emit(
+                            "thought",
+                            text=trim_thought_text(block.thinking),
+                            duration_ms=(monotonic() - self.last_step_at) * 1000,
+                        )
+                elif isinstance(block, TextBlock):
                     # The raw refusal is also the failed turn's error, which says it in plain words.
                     if cli_too_old_message(block.text) is None:
                         self.emit("assistant_message", text=block.text)

@@ -26,12 +26,20 @@ from claude_agent_sdk import (
     TaskStartedMessage,
     TaskUpdatedMessage,
     TextBlock,
+    ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
 )
 
-from companion.adapters.sdk_adapter import SDKAdapter, cli_too_old_message, context_reading_is_free
+from companion.adapters.sdk_adapter import (
+    MAX_THOUGHT_TEXT_CHARS,
+    SDKAdapter,
+    _Session,
+    cli_too_old_message,
+    context_reading_is_free,
+)
+from companion.rate_limit_estimator import RateLimitEstimator
 
 
 class FakeSDKClient:
@@ -1257,6 +1265,200 @@ async def test_large_tool_result_content_is_truncated(adapter):
 
     assert len(result_event.data["content"]) < len(huge_output)
     assert "truncated" in result_event.data["content"]
+
+
+def _thinking(text: str = "Let me look at the config.") -> ThinkingBlock:
+    return ThinkingBlock(thinking=text, signature="sig-never-sent")
+
+
+@pytest.mark.asyncio
+async def test_a_thinking_block_is_emitted_before_the_tool_call_of_the_same_message(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(
+        AssistantMessage(
+            content=[_thinking(), ToolUseBlock(id="t1", name="Read", input={})],
+            model="claude",
+        )
+    )
+    thought = await _next_within(events)
+    call = await _next_within(events)
+
+    assert (thought.type, call.type) == ("thought", "tool_call")
+    assert thought.data["text"] == "Let me look at the config."
+    assert set(thought.data) == {"text", "duration_ms"}  # the signature is never sent
+
+
+@pytest.mark.asyncio
+async def test_a_thinking_block_with_empty_text_still_emits_a_thought(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(AssistantMessage(content=[_thinking("")], model="claude"))
+    thought = await _next_within(events)
+
+    assert thought.type == "thought"
+    assert thought.data["text"] == ""
+    assert thought.data["duration_ms"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_two_thinking_blocks_in_one_message_emit_two_thoughts_and_the_second_is_near_instant(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(AssistantMessage(content=[_thinking("first"), _thinking("second")], model="claude"))
+    first = await _next_within(events)
+    second = await _next_within(events)
+
+    assert [first.data["text"], second.data["text"]] == ["first", "second"]
+    assert second.data["duration_ms"] < 100
+
+
+@pytest.mark.asyncio
+async def test_thinking_inside_a_subagents_message_emits_no_thought(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(
+        AssistantMessage(
+            content=[_thinking("inside the subagent"), TextBlock(text="subagent says hi")],
+            model="claude",
+            parent_tool_use_id="toolu-parent",
+        )
+    )
+    client.push(AssistantMessage(content=[_thinking("top level")], model="claude"))
+    next_event = await _next_within(events)
+
+    assert next_event.type == "assistant_message"  # the subagent's own text is unchanged
+    assert next_event.data["text"] == "subagent says hi"
+    thought = await _next_within(events)
+    assert thought.data["text"] == "top level"
+
+
+def test_thought_text_over_the_cap_is_trimmed_at_a_word_boundary_and_marked():
+    words = ("alpha " * 600).strip()  # well over the cap, every word 5 letters
+
+    event = _thought_from(words)
+
+    text = event.data["text"]
+    assert text.endswith("…")
+    assert len(text) <= MAX_THOUGHT_TEXT_CHARS
+    assert text[:-1].split(" ")[-1] == "alpha"  # never cut mid-word
+    assert words.startswith(text[:-1])
+
+
+def test_thought_text_with_no_spaces_over_the_cap_is_cut_at_the_cap_and_marked():
+    event = _thought_from("x" * (MAX_THOUGHT_TEXT_CHARS + 50))
+
+    assert event.data["text"] == "x" * (MAX_THOUGHT_TEXT_CHARS - 1) + "…"
+
+
+def test_thought_text_exactly_at_the_cap_is_untouched():
+    text = ("word " * 400)[:MAX_THOUGHT_TEXT_CHARS]
+    assert len(text) == MAX_THOUGHT_TEXT_CHARS
+
+    assert _thought_from(text).data["text"] == text
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _thought_from(text: str):
+    """Runs one assistant message holding one thinking block through a session and returns the thought emitted."""
+    session = _bare_session()
+    session._handle_message(AssistantMessage(content=[_thinking(text)], model="claude"))
+    return session.events.get_nowait()
+
+
+def _bare_session() -> _Session:
+    return _Session("s1", rate_limit_estimator=RateLimitEstimator())
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = _Clock()
+    monkeypatch.setattr("companion.adapters.sdk_adapter.monotonic", fake)
+    return fake
+
+
+def _drain(session) -> list:
+    out = []
+    while not session.events.empty():
+        out.append(session.events.get_nowait())
+    return out
+
+
+def test_a_first_thought_of_a_turn_measures_from_the_user_message(clock):
+    session = _bare_session()
+    clock.now = 2000.0
+    session.emit("user_message", text="go")
+    clock.now = 2003.5
+
+    session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
+
+    thought = _drain(session)[-1]
+    assert thought.type == "thought"
+    assert thought.data["duration_ms"] == pytest.approx(3500)
+
+
+def test_a_thought_after_a_tool_result_measures_from_that_result_not_the_call(clock):
+    session = _bare_session()
+    clock.now = 2000.0
+    session._handle_message(AssistantMessage(content=[ToolUseBlock(id="t1", name="Bash", input={})], model="claude"))
+    clock.now = 2010.0  # a ten second command
+    session._handle_message(UserMessage(content=[ToolResultBlock(tool_use_id="t1", content="ok", is_error=False)]))
+    clock.now = 2012.0
+
+    session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
+
+    thought = _drain(session)[-1]
+    assert thought.type == "thought"
+    assert thought.data["duration_ms"] == pytest.approx(2000)
+
+
+@pytest.mark.parametrize(
+    "type_",
+    ["task_update", "context_usage", "rate_limit", "rate_limit_estimate", "session_model", "session_permission_mode"],
+)
+def test_a_status_event_arriving_mid_thought_does_not_shorten_it(clock, type_):
+    session = _bare_session()
+    clock.now = 2000.0
+    session.emit("user_message", text="go")
+    clock.now = 2039.0
+    session.emit(type_)
+    clock.now = 2040.0
+
+    session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
+
+    assert _drain(session)[-1].data["duration_ms"] == pytest.approx(40_000)
+
+
+def test_a_second_thought_in_one_message_measures_from_the_first(clock):
+    session = _bare_session()
+    clock.now = 2000.0
+    session.emit("user_message", text="go")
+    clock.now = 2004.0
+
+    session._handle_message(AssistantMessage(content=[_thinking("a"), _thinking("b")], model="claude"))
+
+    first, second = _drain(session)[-2:]
+    assert first.data["duration_ms"] == pytest.approx(4000)
+    assert second.data["duration_ms"] == pytest.approx(0)
 
 
 @pytest.mark.asyncio
