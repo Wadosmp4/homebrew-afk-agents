@@ -1,43 +1,24 @@
-"""Companion daemon: persistent, reconnecting, authenticated connection to
-the relay's /ws/companion gateway (see relay/app.py's WebSocket auth
-contract), with periodic heartbeats - plus the wiring that turns the SDK
-(U3) and observe-only (U4) adapters from standalone classes into a live
-remote-control loop:
+"""The companion daemon: one persistent connection to the relay's /ws/companion gateway (relay/gateway.py has the
+contract), and the wiring that turns the agent adapters into something a phone can control.
 
-  - Inbound `{"type": "action", "action": {...}}` messages (a phone's
-    send_message/interrupt/respond_to_permission/start_session, forwarded
-    verbatim by the relay - see relay/app.py) are routed to whichever
-    adapter owns the named `session_id`.
-  - `start_session` is the one action with no `session_id` yet: it always
-    targets the SDK adapter (KD5 - only companion-started sessions are
-    SDK-owned), which mints a fresh session_id and connects with the
-    caller-supplied `cwd`.
-  - Every adapter's event stream (`subscribe(session_id)`) is forwarded to
-    the relay as `{"type": "event", "event": {...}}` - forwarding starts
-    right after `start_session` for a new SDK-owned session, and
-    `_watch_active_sessions` (re)starts it for any other session (an
-    observe-only one U4 just discovered, or an SDK-owned one whose
-    forwarder died with a previous connection) by polling both adapters'
+  - `{"type": "action", "action": {...}}` from the relay is a phone's command. One that names a session goes to the
+    adapter that has it; the others are about this computer (companion/actions).
+  - `start_session` names no session yet: the chosen agent's adapter starts one in the folder the phone named.
+  - Every adapter's event stream (`subscribe(session_id)`) is forwarded as `{"type": "event", "event": {...}}`.
+    Forwarding begins with the session, and `_watch_active_sessions` begins it for any other one by polling
     `discover_sessions()`.
 
-State machine (`CompanionDaemon.state`):
+State (`CompanionDaemon.state`):
 
     connecting -> connected -> reconnecting -> connecting -> ... -> stopped
 
-A failed or dropped connection never raises out of `run()` - it always
-falls back to `reconnecting` with exponential backoff (reset to
-`reconnect_initial_delay` on every successful connect), per R1 (persistent
-connection with automatic reconnect and heartbeats) and the System-Wide
-Impact note that a companion restart must re-arm connectivity rather than
-require manual intervention. Losing the relay connection cancels the
-current connection's heartbeat/receive/observe-scan tasks, but SDK-owned
-sessions and their adapter-side state are untouched - only the outward
-forwarding pauses until reconnect (KTD1/R4 own session lifecycle, not this
-module).
+or `login_refused` (until this computer has a new login) and `version_blocked` (until it is upgraded).
 
-Runs as a macOS `launchd` user agent per KTD6 - see companion/launchd/ and
-companion/README.md for install instructions. `main()` below is the
-entrypoint the plist invokes (`python3 -m companion.daemon`).
+A failed or dropped connection never raises out of `run()`: it connects again, with exponential backoff that a
+successful connect resets. Losing the connection ends that connection's tasks, but the sessions go on; only forwarding
+pauses until the next one.
+
+`main()` is what the service manager runs; companion/README.md says how to install it.
 """
 from __future__ import annotations
 
@@ -93,32 +74,9 @@ logger = logging.getLogger(__name__)
 
 
 def _companion_version() -> str:
-    """Update Safety plan (U1), KTD1: reads this companion's own version
-    via the installed package's metadata rather than a hand-maintained
-    `__version__` string that could drift from the two pyproject.toml
-    files (pyproject.toml, companion/pyproject.toml) already kept in sync
-    manually per the release runbook - the installed package's own
-    metadata is authoritative regardless of Homebrew, pip, or editable
-    install.
-
-    A real Homebrew/pip install always has this metadata, but this
-    project's own local dev/test workflow runs straight from a source
-    checkout with no `pip install -e .` step (confirmed: no CI workflow
-    runs the Python test suite at all, and every daemon-integration test
-    here starts a real `CompanionDaemon` against a real relay expecting it
-    to connect) - `importlib.metadata.version` raises
-    `PackageNotFoundError` in exactly that case. Falling back straight to
-    "0.0.0" there would make a source checkout's own daemon permanently
-    fail relay/app.py's version floor against every relay, including the
-    embedded ones this test suite spins up - not a hypothetical, this
-    broke `test_daemon_connects_authenticates_and_sends_heartbeats` and
-    friends the first time this landed. So: fall back to reading this
-    version straight out of `companion/pyproject.toml` (a sibling of this
-    file when running from source) before falling back further to "0.0.0"
-    - itself always below any relay version floor - only if that file is
-    also missing or unparseable (some other packaging layout this hasn't
-    anticipated), so a broken lookup still degrades to "rejected as too
-    old" rather than crashing every connection attempt."""
+    """This companion's version, from the installed package's metadata, so that it cannot drift from what was installed.
+    A source checkout has none and reads companion/pyproject.toml beside this file. "0.0.0", below every relay's floor,
+    only when that is missing too: a broken lookup is then refused as too old instead of crashing."""
     try:
         return importlib.metadata.version(PACKAGE_NAME)
     except importlib.metadata.PackageNotFoundError:
@@ -144,10 +102,7 @@ def _floor_already_met(reason: str) -> bool:
     return tuple(int(n) for n in own.groups()) >= tuple(int(n) for n in match.groups())
 
 
-# Read once at import time (daemon startup) and cached for the process
-# lifetime (KTD1) - every hello this companion ever sends (_connect_and_serve
-# below) reports this same value, rather than re-reading package metadata on
-# every reconnect.
+# Read once: every hello of this process reports the same version.
 COMPANION_VERSION = _companion_version()
 
 # What this companion supports beyond the base protocol, told to the relay in every hello and passed on to phones
@@ -175,29 +130,10 @@ REFUSED_LOGIN_RETRY_SECONDS = 15 * 60.0
 # never depends on or waits for it.
 DEFAULT_STATUS_SOCKET_PATH = os.path.expanduser("~/.config/afk-agents/status.sock")
 
-# code-review finding (P1): the post-restart SDK-resume fast path below
-# (`_adapter_for(session_id, include_observed=False)` before ever trying
-# `_try_resume_sdk_session`) previously applied to every action kind on
-# every session_id, not just the narrow "just restarted, an SDK session's
-# in-memory state was wiped" race it was built for. A session_id that was
-# never SDK-owned at all (a real, ordinary observed session - e.g. a
-# `claude` CLI session running directly in a terminal) has no
-# session_registry row and no prior sdk_adapter history, so
-# `_try_resume_sdk_session` had nothing to distinguish it from a genuinely
-# resumable one - any action, including a read-only one like git_status,
-# could trigger a real SDK resume attempt as a side effect, converting a
-# passive observed session into an SDK-owned one and risking a resume
-# against a transcript a separate terminal process is actively using.
-# Restricting the fast path to the two action kinds that actually need a
-# live, resumed SDK connection to do anything meaningful - starting a new
-# turn, or answering a pending permission prompt mid-turn - means every
-# other action kind resolves via the normal include_observed=True lookup
-# first, so an already-known observed session's git_status/interrupt/
-# end_session/etc. just reaches observe_adapter (a no-op there for the
-# write-shaped ones) exactly as it did before this diff, with no resume
-# side effect. The restart race this fast path exists for only matters for
-# these two kinds anyway - nothing else needs a *live* SDK client to have
-# an effect.
+# The actions that need a live Claude process. For these a resume is tried before an observed session of the same id is
+# accepted, because after a restart ObserveAdapter can find a session's transcript before anything has resumed it. For
+# every other kind the observed session answers: resuming on, say, a git_status would take over a transcript that a
+# `claude` in someone's terminal is still writing.
 _RESUME_WORTHY_ACTION_KINDS = frozenset({"send_message", "respond_to_permission"})
 
 # What the phone is told about a session whose agent stopped because this companion did.
@@ -216,10 +152,8 @@ def _describe_action(action: dict[str, Any]) -> str:
     return f"{action.get('kind')!r} for session {action.get('session_id')!r} (fields: {', '.join(fields) or 'none'})"
 
 
-# KTD3: outrank CLAUDE_CODE_OAUTH_TOKEN in the CLI's own auth precedence,
-# so an ambient value (this daemon process's own inherited os.environ, or
-# a phone-set cli_env entry) could otherwise silently defeat the "personal"
-# identity switch.
+# These win over CLAUDE_CODE_OAUTH_TOKEN inside the CLI, so one set in the daemon's environment would defeat the
+# "personal" login.
 _PRECEDENCE_ENV_KEYS_TO_NEUTRALIZE_FOR_PERSONAL = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
 
@@ -253,10 +187,6 @@ class CompanionDaemon:
         attachments_root: Optional[str] = None,
     ):
         self.config = config
-        # Companion-Local Token Entry & SQLite Config plan, KTD2: the
-        # shared session_registry.db file, not the legacy JSON path -
-        # config.py's own load_config/save_config now read/write a table
-        # inside it.
         # Made at the first connection: it creates this computer's keys.
         self.keyring: Optional[Keyring] = None
         self.config_path = config_path or DEFAULT_SESSION_REGISTRY_PATH
@@ -294,19 +224,8 @@ class CompanionDaemon:
             auto_approve=config.observe_auto_approve,
             permission_rules_path=self.permission_rules_path,
         )
-        # Multi-Agent Adapter plan (009), U1: the third adapter this
-        # registry was always meant to grow into (see U2's comment below) -
-        # CodexAdapter finally goes live here, wired into start_session's
-        # dispatch (below) rather than sitting orphaned.
         self.codex_adapter = codex_adapter or CodexAdapter()
-        # Multi-Agent Adapter plan (009), U2: dispatch/lookup/broadcast call
-        # sites iterate this registry instead of naming self.sdk_adapter/
-        # self.observe_adapter directly, so adding a third adapter (e.g.
-        # CodexAdapter) only means appending it here - the named attributes
-        # above stay too, for the call sites that intentionally mean "the
-        # Claude-Code-specific adapter" (persistence gated on `adapter is
-        # self.sdk_adapter`, observe-only settings actions, etc.), which
-        # this plan deliberately leaves untouched (KTD2).
+        # Lookups go through this list, in this order. The named attributes stay for what only one adapter can do.
         self.adapters: list[AdapterProtocol] = [self.sdk_adapter, self.observe_adapter, self.codex_adapter]
         # One entry per agent a phone can start a session with. A new agent is a new `_connect_*` method and an entry
         # here; nothing else in the start path changes.
@@ -334,11 +253,7 @@ class CompanionDaemon:
         # status_socket.py; the daemon only supplies the path and
         # _count_active_sessions.
         self.status_socket_path = status_socket_path or DEFAULT_STATUS_SOCKET_PATH
-        # A lambda deferring the attribute lookup to call time, not a bound
-        # method reference captured here - the latter would freeze in this
-        # exact _count_active_sessions object, so a test's
-        # monkeypatch.setattr(daemon, "_count_active_sessions", ...) after
-        # construction would silently never reach status_server's calls.
+        # Looked up at call time, so a test can replace `_count_active_sessions` afterwards.
         self.status_server = StatusSocketServer(self.status_socket_path, lambda: self._count_active_sessions())
         self.state = "connecting"
         self.connect_attempts = 0
@@ -381,39 +296,12 @@ class CompanionDaemon:
         # Actions from the phone in progress. The loop itself keeps only weak references to tasks, so one that nothing
         # else holds can be collected before it finishes.
         self._action_tasks: set[asyncio.Task] = set()
-        # code-review finding (P1): write_session_file's own read-compare-
-        # write conflict check (git_status.py) is race-safe only *within*
-        # one call - nothing serializes two concurrently-dispatched saves
-        # for the same (session_id, path), so each can pass its own check
-        # against the same pre-write content and one silently overwrites
-        # the other. (session_id, path) -> asyncio.Lock, created lazily via
-        # _write_session_file_lock_for below and never removed - the same
-        # per-key-forever tradeoff session_registry.py's own lack of
-        # pruning already accepts, and one lock per distinct edited file
-        # this daemon has ever seen is not a real memory concern.
+        # (session_id, path) -> lock, so that two saves of one file cannot both pass write_session_file's conflict check
+        # against the same old content. Never removed: one small lock per file edited.
         self._write_session_file_locks: dict[tuple[str, str], asyncio.Lock] = {}
-        # Agent Limit Handoff plan, U3: the one currently-serving connection
-        # (or None while connecting/reconnecting) - set/cleared by
-        # _serve_connection. AgentLimitCoordinator._start_agent_handoff
-        # needs a `ws` to spawn the handed-off session's own forwarder on
-        # (via _start_session_for_agent), but it's reached from
-        # resolve_agent_limit_offer, several calls below the one place `ws`
-        # is naturally in scope (_dispatch_session_scoped_action) -
-        # threading it down through every intermediate signature was
-        # rejected in favor of this, since there is only ever at most one
-        # live connection at a time (this module's own docstring:
-        # "connecting -> connected -> ..."). Read via the get_active_ws
-        # callback passed to AgentLimitCoordinator below, rather than that
-        # class holding a stale copy.
+        # The connection being served, or None between connections. AgentLimitCoordinator starts a session from a place
+        # that has no `ws` at hand.
         self._active_ws: Optional["websockets.WebSocketClientProtocol"] = None
-        # Code-review fix (whole-codebase SOLID/DRY audit): the
-        # (agent, rate_limit_type)-keyed offer-tracking state and the
-        # handoff orchestration logic (KTD3/KTD6 - deriving/escalating/
-        # resolving agent_limit_offer, composing a digest+diff, starting
-        # and seeding the destination session) used to live directly on
-        # CompanionDaemon as ~345 lines of its own methods - the single
-        # most self-contained concern in this already-large file, so it's
-        # now its own collaborator instead. See agent_limit_coordinator.py.
         self.agent_limits = AgentLimitCoordinator(
             sdk_adapter=self.sdk_adapter,
             codex_adapter=self.codex_adapter,
@@ -432,19 +320,8 @@ class CompanionDaemon:
     async def run(self) -> None:
         await self.observe_adapter.start()
         try:
-            # Update Safety plan (U3), R4/R6, code review finding: started
-            # here (inside the try, ahead of the while loop) rather than
-            # before it - a failure in status_server.start() (e.g. a
-            # permission error, or two daemon instances contending for the
-            # same default status_socket_path, exactly the scenario
-            # status_socket_path's own constructor comment calls out) must
-            # still reach the finally below and tear down the
-            # already-started observe_adapter, not leak its socket. Started
-            # ahead of the connect/reconnect loop, not inside it, because
-            # the precheck must keep answering "how many active sessions"
-            # even while this daemon is offline or stuck reconnecting to
-            # the relay - exactly the situation an operator most needs it
-            # to still work in.
+            # Inside the try, so a failure here still stops the observe adapter. Before the connect loop, because
+            # `precheck` must be answered while this daemon is offline too.
             await self.status_server.start()
             # Started before connecting: retention must hold even while the relay is unreachable.
             self._sweep_task = asyncio.create_task(self._sweep_attachments_loop())
@@ -455,25 +332,9 @@ class CompanionDaemon:
                 try:
                     await self._connect_and_serve()
                 except (OSError, websockets.exceptions.WebSocketException) as exc:
-                    # Update Safety plan (U2/R10/KTD9): a 4402 close (a
-                    # ConnectionClosed, which is itself a WebSocketException
-                    # - already caught by this clause) names this
-                    # companion's own version as below the relay's
-                    # supported floor (KTD6) - retrying would just get
-                    # rejected again forever, with the rejection message
-                    # never surfacing anywhere an operator would see it
-                    # (this daemon has no interactive UI of its own). A
-                    # plain `return` here is not enough: main() has no
-                    # sys.exit after asyncio.run(daemon.run()), so exiting
-                    # cleanly would just have launchd/brew's KeepAlive
-                    # respawn the process into the exact retry loop this
-                    # exists to eliminate (see this file's module docstring
-                    # and Formula/afk-agents.rb's service block).
-                    # Blocking on _stop_event instead keeps the process
-                    # alive - satisfying KeepAlive's "long-running service"
-                    # expectation - while genuinely never reconnecting; only
-                    # an explicit stop() call or the next deliberate service
-                    # restart ends it.
+                    # This version is below the relay's floor, so connecting again would only be refused again. It
+                    # waits here rather than ending, because launchd or systemd would start an ended process again,
+                    # into the same refusal.
                     if (
                         isinstance(exc, websockets.exceptions.ConnectionClosed)
                         and exc.code == 4402
@@ -509,12 +370,7 @@ class CompanionDaemon:
             await cancel_and_wait(self._sweep_task)
             await self.observe_adapter.stop()
             await self.status_server.stop()
-            # A still-active SDK-owned/Codex session's own background task
-            # (SDKAdapter's reader_task, CodexAdapter's stream_task) would
-            # otherwise outlive this daemon shutdown, leaked - orphaned,
-            # pending, and destroyed by the interpreter with no one left to
-            # await it (asyncio's own "Task was destroyed but it is
-            # pending!" warning). disconnect_all() cancels and awaits each.
+            # A session's background task would otherwise outlive the daemon and be destroyed while pending.
             await self.sdk_adapter.disconnect_all()
             await self.codex_adapter.disconnect_all()
         self.state = "stopped"
@@ -586,11 +442,7 @@ class CompanionDaemon:
                 self._last_close_code = ws.close_code
 
     async def _authenticate_and_serve(self, ws) -> None:
-        # Reports this companion's own
-        # version at connect time - the relay is the sole enforcement
-        # point for version compatibility, so this daemon makes no
-        # attempt to interpret or validate the relay's own version in
-        # return, only to report its own honestly.
+        # The relay decides which versions work together; this only reports its own.
         await ws.send(json.dumps(self._hello()))
         reply = json.loads(await ws.recv())
         if reply.get("type") != "ack":
@@ -672,17 +524,8 @@ class CompanionDaemon:
             await asyncio.gather(*tasks, return_exceptions=True)
             if isinstance(ws, SealedLink):
                 ws.ended()
-            # Every entry in self._forwarding was spawned against *this*
-            # connection's `ws`. Left alone, a still-blocked forwarder
-            # (idle on adapter.subscribe()'s queue, having sent nothing
-            # yet) keeps its session_id marked "being forwarded"
-            # indefinitely - so a reconnect's _watch_active_sessions
-            # would see the session_id already present and never restart
-            # it, silently dropping events sent to it after the reconnect
-            # (regression: see test_sdk_session_forwarding_resumes_after_relay_reconnect).
-            # Cancelling explicitly here, rather than waiting for each
-            # forwarder to discover the dead socket on its own next send,
-            # is what actually makes forwarding resume on the new connection.
+            # These forwarders were made for this connection. One left alone, idle on its queue, would keep its session
+            # marked as forwarded, and the next connection would never start another.
             forwarder_tasks = list(self._forwarding.values())
             for task in forwarder_tasks:
                 task.cancel()
@@ -819,11 +662,7 @@ class CompanionDaemon:
             await self._sleep_or_stop(attachments.SWEEP_INTERVAL_SECONDS)
 
     async def _handle_action(self, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any]) -> None:
-        # `_serve_connection` spawns this via asyncio.create_task (fire-and-
-        # forget, per action) - an exception here would otherwise surface
-        # only as asyncio's own "exception was never retrieved" warning
-        # instead of our own logging, and would silently drop that one
-        # action rather than the intended log-and-continue.
+        # Runs as a task of its own, so nothing else would report a failure.
         try:
             await self._dispatch_action(ws, action)
         except Exception:
@@ -1026,16 +865,9 @@ class CompanionDaemon:
             logger.exception("action %r failed for session %r", kind, session_id)
 
     async def _gather_active_sessions(self) -> list[dict[str, Any]]:
-        """The combined snapshot _handle_list_active_sessions sends to the
-        phone - extracted (Update Safety plan U3, KTD11) so
-        _count_active_sessions below can share it rather than separately
-        re-deriving its own view of which sessions exist. Mixes
-        genuinely-live sessions from all three adapters (`active: True`,
-        from each adapter's own discover_sessions()/is_active()) with
-        restart-recovered-but-not-yet-reconnected sessions the
-        session_registry still remembers from before a restart, which are
-        deliberately appended below with `active: False` (R4/KTD3) - see
-        that section's own comment."""
+        """Every session this computer knows of, for the phone's list and for `_count_active_sessions`: the live ones of
+        all three adapters and, with `active: False`, those the registry remembers from before a restart that nothing
+        has resumed yet."""
         live_sdk_session_ids = set(self.sdk_adapter.discover_sessions())
         sessions = [
             {
@@ -1043,11 +875,6 @@ class CompanionDaemon:
                 "cwd": self.sdk_adapter.get_cwd(sid),
                 "mode": "sdk_owned",
                 "active": bool(self.sdk_adapter.is_active(sid)),
-                # Cross-Session Digest plan (010): mirrors KTD4's "claude_code"
-                # default (also session_started's own default, per Multi-Agent
-                # Adapter plan KTD4) - this snapshot path was the one gap that
-                # plan's own review flagged (correctness residual risk) as
-                # never carrying agent, unlike the live session_started event.
                 "agent": "claude_code",
             }
             for sid in live_sdk_session_ids
@@ -1057,11 +884,6 @@ class CompanionDaemon:
                 "cwd": self.codex_adapter.get_cwd(sid),
                 "mode": "sdk_owned",
                 "active": bool(self.codex_adapter.is_active(sid)),
-                # Code-review fix: this snapshot previously only knew
-                # about sdk_adapter/observe_adapter (from before
-                # codex_adapter existed) - a live Codex session was
-                # entirely absent from it, disappearing from the phone's
-                # list on any remount that lost live-witnessed state.
                 "agent": "codex",
             }
             for sid in self.codex_adapter.discover_sessions()
@@ -1071,31 +893,18 @@ class CompanionDaemon:
                 "cwd": self.observe_adapter.get_cwd(sid),
                 "mode": "observe_only",
                 "active": bool(self.observe_adapter.is_active(sid)),
-                # Code-review fix: an observed session can genuinely be
-                # Codex now (ObserveAdapter.get_agent) - the "claude_code"
-                # literal here used to be correct unconditionally, back
-                # when this was the only agent ObserveAdapter could ever
-                # discover.
                 "agent": self.observe_adapter.get_agent(sid) or "claude_code",
             }
             for sid in self.observe_adapter.discover_sessions()
         ]
-        # R4/KTD3: a session known from before a restart isn't in
-        # sdk_adapter.discover_sessions() at all yet (that's purely
-        # in-memory, wiped by the restart) - list it anyway, unreconnected
-        # (active=False), so it's visible without "stay lazy" requiring it
-        # to be proactively reconnected to a live CLI process first.
+        # A restart empties sdk_adapter's memory, so these are listed from the registry, without starting them.
         try:
             async with self._session_registry_lock:
                 known = await asyncio.to_thread(
                     session_registry.list_known_sessions, status="active", path=self.session_registry_path
                 )
         except Exception:
-            # code-review finding: unlike the resume-safety read above, a
-            # failure here only affects *visibility* of restart-recovered
-            # sessions, not R5's resume-safety guarantee - degrade to just
-            # the live in-memory sessions already gathered above rather
-            # than dropping this whole response.
+            # The live sessions are still worth sending without the ones the registry remembers.
             logger.exception("session_registry read failed while listing active sessions")
             known = []
         sessions.extend(
@@ -1106,17 +915,8 @@ class CompanionDaemon:
         return sessions
 
     async def _count_active_sessions(self) -> int:
-        """Update Safety plan (U3), R4/R5/R6, KTD11: how many sessions this
-        daemon currently considers active - the pre-upgrade check an
-        operator runs themselves before `brew upgrade` (never a hook
-        Homebrew runs on its own - see this unit's plan). Shares
-        _gather_active_sessions's combined list rather than separately
-        re-deriving "what counts as a session" - that list deliberately
-        mixes truly-live sessions with restart-recovered-but-not-yet-
-        reconnected ones appended with `active: False` (see that method's
-        own docstring), so filtering on the `active` flag here (not a bare
-        `len()`) is what keeps this count from overstating how many
-        sessions an upgrade could actually disrupt."""
+        """How many sessions a restart would cut, which `precheck` and `update` ask. Those only remembered from before
+        an earlier restart do not count."""
         sessions = await self._gather_active_sessions()
         # An observed session runs in its own terminal or app, and goes on there whatever happens to this daemon.
         return sum(1 for session in sessions if session["active"] and session["mode"] == "sdk_owned")
@@ -1124,42 +924,15 @@ class CompanionDaemon:
     async def _persist_sdk_session_registry(
         self, session_id: str, *, model: Optional[str] = None, permission_mode: Optional[str] = None
     ) -> None:
-        """None (the default) for either argument leaves that one field as
-        it was already saved: a mode-only change
-        must not clobber a model already on file (and vice versa), since
-        session_registry.upsert_session takes a full row, not a partial
-        update.
+        """Records a live change of mode or model, so that a resume after a restart picks it up; the change itself has
+        been applied already. None leaves that field as saved.
 
-        Permission-mode-picker plan (U3): called by the
-        set_session_permission_mode/set_session_model dispatch branches
-        above, on success only, purely so a later companion-restart resume
-        picks up the live change - this is not what applies either change
-        live (that's the direct session.client.set_permission_mode/
-        set_model call inside SDKAdapter itself).
-
-        R5/code-review finding: SDKAdapter.set_session_permission_mode/
-        set_session_model can still win their own race against a
-        concurrently-dispatched end_session (their CLIConnectionError
-        catch only covers the client already having been disconnected -
-        it says nothing about which of the two _sessions-lookups ran
-        first), successfully applying the change and returning True just
-        before end_session's disconnect() actually pops the session.
-        upsert_session always sets status='active' unconditionally (by
-        design, for the ordinary resume path), so without the status check
-        below, that legitimately-successful live change's own persistence
-        write could silently flip an end_session that raced ahead of it
-        (registry already marked 'ended', synchronously, before disconnect
-        - see end_session's own dispatch above) back to 'active' - the
-        exact silent resurrection R5 exists to prevent, just via a
-        different door than _try_resume_sdk_session's own status check."""
+        A session marked ended is left alone: upsert_session sets the status to 'active', so a change that raced with
+        `end_session` would bring back a session the user ended."""
         cwd = self.sdk_adapter.get_cwd(session_id)
         if cwd is None:
             return  # shouldn't happen for a live SDK session, but never crash persistence over it
-        # The load and save below must be one atomic read-modify-write, not
-        # just the save - two concurrently-dispatched live changes for this
-        # session each read the pre-change file, so locking only the write
-        # would still let the second save silently overwrite the first
-        # change's data with stale data.
+        # Read and written under one lock: two changes at once would otherwise each save over the other's.
         async with self._session_registry_lock:
             saved = await asyncio.to_thread(session_registry.get_session, session_id, self.session_registry_path)
             if saved is not None and saved.status == "ended":
@@ -1176,25 +949,9 @@ class CompanionDaemon:
             )
 
     def _adapter_for(self, session_id: str, *, include_observed: bool = True) -> Optional[AdapterProtocol]:
-        # U2 (KTD2): iterates the registry rather than naming sdk_adapter/
-        # observe_adapter - preserves today's short-circuit order (SDK-owned
-        # sessions resolve before observed ones) since self.adapters is
-        # constructed in that same order in __init__.
-        #
-        # `include_observed=False` restricts this to actively-controlled
-        # adapters (sdk_adapter/codex_adapter), skipping observe_adapter
-        # entirely. The action dispatch below calls it this way *before*
-        # attempting an SDK resume: observe_adapter polls the same on-disk
-        # transcript directory an SDK-owned session's own transcript lives
-        # in, and can independently discover a just-restarted session's
-        # file before anything has resumed it - with observe_adapter left
-        # in the normal priority list at that point, this method would
-        # return it directly (list order only matters when a session_id
-        # already appears in *some* adapter's discover_sessions() - it
-        # doesn't make the SDK resume path get tried first), permanently
-        # routing every action for that session_id to observe_adapter
-        # (a no-op there for send_message and friends) instead of ever
-        # calling _try_resume_sdk_session.
+        # In the order of self.adapters, so a Claude session this companion runs is found before the same one observed
+        # from its transcript. `include_observed=False` is for a caller that has to try a resume first (see
+        # _RESUME_WORTHY_ACTION_KINDS).
         adapters = self.adapters if include_observed else [a for a in self.adapters if a is not self.observe_adapter]
         for adapter in adapters:
             if session_id in adapter.discover_sessions():
@@ -1241,12 +998,7 @@ class CompanionDaemon:
                 resume=resume,
                 model=saved.model if saved is not None else None,
                 permission_mode=saved.permission_mode if saved is not None else None,
-                # Same as the start_session call site above: cli_path/
-                # cli_env are Mac-level settings, always read from
-                # self.config directly - there's no saved
-                # session_registry.py equivalent for either. cli_env goes
-                # through _effective_cli_env, same reasoning as
-                # start_session.
+                # Settings of this computer, not of the session: the registry has neither.
                 cli_path=self.config.cli_path,
                 cli_env=self._effective_cli_env(),
             )
@@ -1266,36 +1018,13 @@ class CompanionDaemon:
         return self.sdk_adapter
 
     async def _watch_active_sessions(self, ws: "websockets.WebSocketClientProtocol") -> None:
-        """Restarts forwarding for any session not currently being
-        forwarded on *this* connection - both directions matter:
+        """Begins forwarding, on this connection, for every session that has none: an observed one just discovered
+        (there is no callback for that, only the list) and one whose forwarder ended with the connection before.
 
-        - U4 has no "new session discovered" callback, only the growing
-          `discover_sessions()` list, so an observe-only session is only
-          ever noticed by polling.
-        - An SDK-owned session's forwarding is wired to one specific `ws`
-          at `start_session` time. If the relay connection drops and
-          `_serve_connection` reconnects on a new `ws`, that session is
-          still running (session.events keeps queuing) but nothing is
-          re-forwarding it - _serve_connection's cleanup cancels the old
-          connection's forwarder tasks and clears `self._forwarding` on
-          disconnect specifically so this loop sees every still-active
-          session as needing a fresh forwarder here, on the new `ws`.
-
-        A session_id can (rarely, but really) be discoverable by both
-        ObserveAdapter and sdk_adapter/codex_adapter at once - ObserveAdapter
-        scans the same on-disk transcript directory an SDK-owned session's
-        own transcript lives in, and its poll can occasionally notice a
-        fresh file before that session_id's own resume/connect() has
-        finished registering it. _spawn_forwarder's "already forwarding"
-        guard means whichever adapter's tick wins that race would otherwise
-        keep the session_id's forwarder slot *permanently* - if
-        ObserveAdapter won, the SDK-owned session's own events would never
-        be forwarded at all, not even after the resume completes, since the
-        guard never re-checks who actually owns a session_id once claimed.
-        sdk_adapter/codex_adapter are authoritative for a session_id they
-        actively control; an ObserveAdapter forwarder found holding that
-        slot is reclaimed and replaced below rather than left to win by
-        having gotten there first."""
+        One session id can be in ObserveAdapter and in one of our own adapters at once: ObserveAdapter reads the same
+        transcripts, and can see a new file before that session's own start or resume has finished. Ours is
+        authoritative. A forwarder that ObserveAdapter got in first is replaced, or the session's own events would never
+        be sent."""
         await self._close_left_open(ws)
         while True:
             await self._sleep_or_stop(self.config.observe_scan_interval)
@@ -1357,11 +1086,8 @@ class CompanionDaemon:
             logger.exception("could not record where session %r stands", event.session_id)
 
     async def _reclaim_forwarder(self, session_id: str) -> None:
-        """Cancels and awaits an ObserveAdapter forwarder wrongly holding a
-        session_id that sdk_adapter/codex_adapter now also claims (see
-        _watch_active_sessions's own comment), then clears both bookkeeping
-        dicts so the immediately-following _spawn_forwarder call below can
-        claim it for the authoritative adapter instead."""
+        """Ends an ObserveAdapter forwarder for a session that one of our own adapters has, so that `_spawn_forwarder`
+        can give its place to the right one."""
         task = self._forwarding.pop(session_id, None)
         self._forwarding_adapter.pop(session_id, None)
         if task is not None:
@@ -1426,27 +1152,12 @@ class CompanionDaemon:
             self._forwarding_adapter.pop(session_id, None)
 
     def _effective_cli_env(self) -> dict[str, str]:
-        """KTD1/KTD3: the env a new SDK-owned session actually launches
-        with. "vscode" (the default) or "personal" with no token configured
-        yet both pass self.config.cli_env through completely unchanged -
-        today's behavior, byte for byte. "personal" with a configured
-        token merges CLAUDE_CODE_OAUTH_TOKEN in.
+        """The environment a new Claude session starts with: the configured one, plus CLAUDE_CODE_OAUTH_TOKEN when the
+        account is "personal" and has a token.
 
-        claude_agent_sdk's own subprocess transport merges this
-        dict ON TOP OF this daemon process's own inherited os.environ
-        (`{**inherited_env, **options.env}` - see
-        claude_agent_sdk._internal.transport.subprocess_cli), not the
-        other way around - so removing a precedence-key from cli_env only
-        helps when that key was never ambient in the daemon's own
-        environment to begin with. When it IS ambient (e.g. this
-        companion's own ANTHROPIC_API_KEY, set for digest_use_api -
-        see CompanionConfig's docstring), only an explicit override in the
-        returned dict can take precedence over it; an empty string is the
-        best currently-verifiable neutralization available. Whether the
-        `claude` CLI itself treats an empty value as "unset" rather than
-        "set to nothing" is not confirmed outside a real machine - a
-        residual uncertainty of the same shape as KTD1/KTD5's, not
-        something this method can close further from here."""
+        The SDK lays this over the daemon's own environment, so a key that wins over the token and is set there
+        (ANTHROPIC_API_KEY for digest_use_api, say) has to be overridden, not left out. An empty string is the closest
+        there is to unset; that the CLI treats it so has not been confirmed."""
         if self.config.active_account != "personal" or self.config.personal_oauth_token is None:
             return self.config.cli_env
         env = dict(self.config.cli_env)
@@ -1458,12 +1169,7 @@ class CompanionDaemon:
         return env
 
     def _secret_values(self) -> tuple[str, ...]:
-        """KTD8: current secret values to redact from forwarded content -
-        filters out personal_oauth_token when unset (None) rather than
-        passing an empty-string redaction target. codex_personal_api_key
-        (U2) gets the same treatment - a Codex session's own forwarded
-        tool output is just as capable of echoing a configured secret back
-        verbatim as an SDK-owned Claude session is."""
+        """The secrets to take out of what is forwarded: any session's output can quote one of them."""
         return tuple(
             value
             for value in (

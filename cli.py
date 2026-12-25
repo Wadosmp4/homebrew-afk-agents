@@ -1,60 +1,18 @@
-"""Command-line entry point for the companion, installed as `afk-agents`
-(see the repo-root pyproject.toml's [project.scripts] and the Homebrew formula).
+"""The `afk-agents` command (see the repo-root pyproject.toml's [project.scripts] and the Homebrew formula).
 
-Seven subcommands:
+- `run`: starts the daemon, same as `python3 -m companion.daemon`.
+- `setup`: the one command for any computer, in any state. With a login already stored it shows a code for pairing a
+  phone. Without one, either a phone that is already paired approves this computer, or an invitation's one-time code
+  (relay/bootstrap_companion.py) is claimed and a code for the first phone is shown.
+- `pair`: the approval by a phone alone, without the questions. relay/pairing.py has the request, approve and claim.
+- `configure`: writes the config from an address and a token obtained some other way.
+- `pairing-code`: a code for another phone.
+- `token set <claude|codex>`: stores a personal token, typed at this computer's own terminal and never sent anywhere.
+- `rules`: lists or removes this computer's "always allow" project rules.
+- `precheck`: how many sessions a restart would cut, for whoever upgrades by hand.
+- `update`: takes a new version (companion/updater.py).
 
-- `run`       - starts the daemon (companion.daemon.main), same as the
-  existing `python3 -m companion.daemon`.
-- `setup`     - the one command for any Mac, in any state: if it already
-  has a device token, this is just `pairing-code` below; if not, it asks
-  one question to tell apart the two ways an unconfigured Mac can get its
-  first token - either it's an additional Mac and some phone is already
-  paired (same request/approve/claim flow as `pair` below, minus needing
-  to already know that's the right command), or it's the very first Mac
-  ever and needs the one-time bootstrap code a relay operator generated
-  locally (see relay/bootstrap_companion.py). Either way it finishes by
-  printing a phone pairing code if one is actually needed - no relay URL,
-  database, or token ever typed by hand (`--relay-url` falls back to the
-  AFK_RELAY_URL env var - see companion/config.py's DEFAULT_RELAY_URL).
-- `pair`      - the direct form of `setup`'s additional-Mac branch, for
-  when you already know a phone is paired and don't want the extra
-  question: requests a short code from the relay, prints it for you to
-  enter in the mobile app, polls until that already-paired phone approves
-  it, then writes the config itself. No database access, no admin
-  secret, no manually copying a token between two commands - see
-  relay/pairing.py's module comment for the full request/approve/claim
-  design this drives.
-- `configure` - the lower-level fallback: writes the config directly from
-  a relay URL and device token you already have some other way
-  (scripting, a token claimed some other way, etc).
-- `pairing-code` - print a relay address + short code for another phone,
-  once this companion already has its own device token (from `setup`,
-  `pair`, or `configure`) - authenticates the relay's POST
-  /pairing/register itself instead of requiring a raw curl call.
-- `token set <claude|codex>` - interactively set this Mac's own personal
-  Claude/Codex token with masked input (`getpass`), stored locally with
-  zero network transit. Refuses to run with piped/non-interactive stdin
-  rather than silently accepting a plaintext value. A running companion
-  needs restarting to pick up the change.
-- `precheck`   - Update Safety plan (U3), R4-R6: reports how many sessions
-  the currently-running daemon considers active, before an operator runs
-  `brew upgrade` - purely informational (R5), never blocks or fails the
-  upgrade itself, and there is no way to make `brew upgrade` pause on it
-  (Homebrew has no pre-upgrade hook - see this unit's plan). Talks to the
-  daemon's status socket (companion/daemon.py's `_start_status_socket`) as
-  a plain client; if that daemon isn't running or doesn't answer, this
-  reports "unreachable" plainly (R6) rather than raising or exiting
-  nonzero, following hook_bridge.py's own fail-open-on-OSError posture.
-
-- `update`    - take a new companion version from the command line: finds the
-  newest release, refuses to restart over running sessions unless `--force`,
-  upgrades through whatever installed this copy (Homebrew or pip) and
-  restarts the service (brew services / launchd / systemd). See
-  companion/updater.py.
-
-Only stdlib (`urllib`) for the HTTP calls these need - deliberately not
-adding `httpx`/`requests` as a dependency just for this, since every
-dependency here is one more entry in the Homebrew formula's resource list.
+Only the standard library makes the HTTP calls: every dependency is one more entry in the Homebrew formula.
 """
 from __future__ import annotations
 
@@ -459,29 +417,9 @@ def _rules_remove(args: argparse.Namespace) -> None:
 
 
 def _precheck(args: argparse.Namespace) -> None:
-    """Update Safety plan (U3), R4-R6: this is a standalone pre-check the
-    operator runs themselves before `brew upgrade` - Homebrew has no
-    pre-upgrade hook to wire this into (see this module's docstring), so it
-    is never invoked automatically and never blocks the upgrade regardless
-    of what it reports (R5). Deliberately does not import anything from
-    `relay/` - companion/pyproject.toml's own packages list already keeps
-    `relay/` out of a Homebrew install entirely, so this stays a plain
-    client of the daemon's own local status socket (companion/daemon.py's
-    `_start_status_socket`), sharing hook_bridge.py's connect+recv-until-
-    close helper and its fail-open-on-OSError posture: an unreachable
-    daemon (not running, socket gone, unresponsive) is reported plainly
-    rather than raised as an error (R6), and this function never calls
-    sys.exit with a nonzero code - AE4 is explicit that "unreachable" must
-    not look like it blocked anything.
-
-    Code review finding (correctness): a daemon that IS reachable but
-    fails internally counting sessions (companion/daemon.py's
-    `_handle_status_connection` exception branch) used to print the exact
-    same "unreachable" message as a daemon that isn't running at all -
-    genuinely different situations for an operator deciding whether to
-    upgrade anyway. That branch's response now carries an `error` field;
-    this function reports it distinctly rather than folding it into
-    "unreachable"."""
+    """For whoever is about to run `brew upgrade` by hand: Homebrew has no hook that could ask this. Only informs, so it
+    never exits with an error. A daemon that answers but could not count says so in `error`, which must not read like
+    one that cannot be reached."""
     try:
         response = hook_bridge.read_unix_socket_response(args.status_socket_path, timeout=5.0)
     except OSError:
