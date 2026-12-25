@@ -3194,6 +3194,13 @@ async def test_start_session_records_the_resolved_cwd_as_recent(running_daemon, 
 
 
 @pytest.mark.asyncio
+async def test_a_session_that_ended_while_it_was_starting_is_not_noted_as_running(running_daemon):
+    daemon, _port, _fake_clients = running_daemon
+    await daemon._record_started_session("ended-already", daemon.sdk_adapter, "/tmp/some-repo", None, None)
+    assert session_registry.get_session("ended-already", daemon.session_registry_path) is None
+
+
+@pytest.mark.asyncio
 async def test_a_session_that_runs_is_not_reported_as_failed_when_noting_it_fails(
     running_daemon, phone_token, tmp_path
 ):
@@ -6310,6 +6317,7 @@ async def test_a_session_whose_end_could_not_be_written_is_still_over_on_this_co
     try:
         await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
         session_id = (await phone.next_event())["session_id"]
+        await _wait_until(lambda: session_registry.get_session(session_id, daemon.session_registry_path) is not None)
         send = daemon._send_event
 
         async def write_fails(ws, event):

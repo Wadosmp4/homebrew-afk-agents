@@ -789,15 +789,17 @@ class CompanionDaemon:
         # recent projects.
         if adapter is self.sdk_adapter:
             async with self._session_registry_lock:
-                await asyncio.to_thread(
-                    session_registry.upsert_session,
-                    session_id,
-                    cwd=cwd,
-                    model=model,
-                    permission_mode=permission_mode,
-                    has_messages=False,
-                    path=self.session_registry_path,
-                )
+                # Not one that has ended already: a row written now would say that it still runs.
+                if session_id in adapter.discover_sessions():
+                    await asyncio.to_thread(
+                        session_registry.upsert_session,
+                        session_id,
+                        cwd=cwd,
+                        model=model,
+                        permission_mode=permission_mode,
+                        has_messages=False,
+                        path=self.session_registry_path,
+                    )
         async with self._recents_lock:
             await asyncio.to_thread(projects.record_recent, cwd, self.recents_path)
 
