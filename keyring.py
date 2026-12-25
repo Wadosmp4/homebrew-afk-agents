@@ -19,8 +19,21 @@ MAX_EPOCHS = 16
 # How far a command's send time may be from this computer's clock, either way.
 COMMAND_MAX_AGE_SECONDS = 24 * 3600
 
+# The events whose type the relay is told. It keeps the inbox by the first six. Of the others it puts the newest in front
+# of a catch-up, or a phone that missed the change would show the permission mode or model the session started with.
 _STATE_CLASSES = frozenset(
-    {"session_started", "permission_request", "permission_resolved", "waiting_for_input", "session_ended", "error"}
+    {
+        "session_started",
+        "permission_request",
+        "permission_resolved",
+        "waiting_for_input",
+        "session_ended",
+        "error",
+        "session_model",
+        "session_permission_mode",
+        "session_sandbox",
+        "session_auto_approve",
+    }
 )
 _PAIRING_SECRETS_TABLE = "CREATE TABLE IF NOT EXISTS pairing_secrets (secret TEXT PRIMARY KEY, expires_at REAL)"
 _PUSH_CATEGORIES = {

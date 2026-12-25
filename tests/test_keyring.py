@@ -315,6 +315,10 @@ def test_the_header_session_must_be_the_sealed_one(path, clock):
         ("waiting_for_input", {}, ("waiting_for_input", None, "waiting_for_input")),
         ("error", {}, ("error", None, "error")),
         ("session_started", {"cwd": "/x"}, ("session_started", None, None)),
+        ("session_model", {"model": "opus"}, ("session_model", None, None)),
+        ("session_permission_mode", {"mode": "plan"}, ("session_permission_mode", None, None)),
+        ("session_sandbox", {"sandbox": "read-only"}, ("session_sandbox", None, None)),
+        ("session_auto_approve", {"auto_approve": True}, ("session_auto_approve", None, None)),
         ("assistant_message", {"text": "x"}, ("content", None, None)),
     ],
 )
