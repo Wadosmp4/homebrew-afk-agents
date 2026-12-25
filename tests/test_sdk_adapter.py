@@ -976,7 +976,9 @@ async def test_task_progress_still_feeds_the_rate_limit_estimator_after_a_typed_
     await events.__anext__()  # session_started
 
     recorded = []
-    adapter._rate_limit_estimator.record_task_usage = lambda task_id, usage: recorded.append((task_id, usage))
+    adapter._rate_limit_estimator.record_task_usage = lambda task_id, usage, session_id: recorded.append(
+        (task_id, usage, session_id)
+    )
 
     client.push(
         TaskStartedMessage(
@@ -995,7 +997,7 @@ async def test_task_progress_still_feeds_the_rate_limit_estimator_after_a_typed_
     progress = await events.__anext__()
     assert started.data["task_type"] == "local_agent"
     assert "task_type" not in progress.data
-    assert recorded == [("task-1", {"total_tokens": 100, "tool_uses": 3, "duration_ms": 5000})]
+    assert recorded == [("task-1", {"total_tokens": 100, "tool_uses": 3, "duration_ms": 5000}, "s1")]
 
 
 @pytest.mark.asyncio
