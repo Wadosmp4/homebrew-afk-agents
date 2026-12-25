@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from .adapters.events import truncate_tool_result_content
+from .adapters.events import shorten_tool_input, truncate_tool_result_content
 from .attachments import ATTACHMENT_NOTE_HEADER, attachment_kind, is_valid_id, parse_attachment_note
 from .projects import DEFAULT_PROJECTS_DIR
 
@@ -33,22 +33,6 @@ _TAIL_SCAN_BYTES = 65536  # last ~64KB - enough to find a recent, valid timestam
 # with a marker, don't silently drop everything" posture (U9/R14) - recent
 # activity is what a "what happened in this session" browse actually needs.
 _MAX_HISTORY_EVENTS = 2000
-# A tool call's input can hold a whole file (a Write) or a long diff; the reply carries up to _MAX_HISTORY_EVENTS of
-# them in one sealed frame, which is limited in size, so each text in an input is cut here rather than the whole frame
-# being trimmed and sealed again several times on the way out.
-_MAX_TOOL_INPUT_TEXT_CHARS = 8192
-
-
-def _shorten_tool_input(value):
-    if isinstance(value, str):
-        if len(value) <= _MAX_TOOL_INPUT_TEXT_CHARS:
-            return value
-        return value[:_MAX_TOOL_INPUT_TEXT_CHARS] + f"\n… [shortened, {len(value)} chars total]"
-    if isinstance(value, list):
-        return [_shorten_tool_input(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _shorten_tool_input(item) for key, item in value.items()}
-    return value
 
 
 def parse_time(timestamp: str) -> datetime:
@@ -346,7 +330,7 @@ def _events_from_entry(entry: dict, tool_started_at: dict[str, str]) -> list[dic
                         "data": {
                             "tool_use_id": block["id"],
                             "tool": block["name"],
-                            "input": _shorten_tool_input(block.get("input")),
+                            "input": shorten_tool_input(block.get("input")),
                         },
                     }
                 )
@@ -430,3 +414,21 @@ def _duration_since(tool_started_at: dict[str, str], tool_use_id: Optional[str],
     except ValueError:
         return None
     return max((end - start).total_seconds() * 1000, 0.0)
+
+
+def read_history_page(
+    session_id: str, projects_dir: Optional[str] = None, *, limit: int, skip: int
+) -> tuple[Optional[list[dict]], bool]:
+    """`limit` events of a session after leaving out its `skip` newest, and whether older ones remain. Reads only as
+    much of the transcript's end as that takes, so the first pages of a long session cost the same as a short one's."""
+    wanted = skip + limit
+    events = None
+    if wanted < _MAX_HISTORY_EVENTS:
+        events = read_recent_events(session_id, projects_dir, at_least=wanted + 1)
+    if events is None or len(events) <= wanted:
+        events = read_session_history(session_id, projects_dir)
+    if events is None:
+        return None, False
+    end = max(0, len(events) - skip)
+    start = max(0, end - limit)
+    return events[start:end], start > 0

@@ -760,6 +760,10 @@ class _FakeReclaimAdapter:
     async def disconnect(self, session_id):
         raise NotImplementedError
 
+    def forget(self, session_id):
+        if session_id in self.session_ids:
+            self.session_ids.remove(session_id)
+
     async def respond_to_permission(self, session_id, request_id, decision, *, message=""):
         raise NotImplementedError
 
@@ -826,7 +830,7 @@ def _count_test_daemon(tmp_path, *, sdk=None, observe=None, codex=None, status_s
 async def test_count_active_sessions_counts_only_active_true_across_adapters(tmp_path):
     """R4 (Update Safety plan U3), AE3 + test scenario 4: the pre-check's
     whole point is a count of sessions an upgrade could actually disrupt -
-    genuinely active ones (active: True) across all three adapters, not
+    genuinely active ones (active: True) that this daemon runs, not
     every session this daemon has ever heard of. One inactive session
     (mirroring a restart-recovered-but-not-yet-reconnected entry -
     _gather_active_sessions's own docstring) must not be counted."""
@@ -836,6 +840,8 @@ async def test_count_active_sessions_counts_only_active_true_across_adapters(tmp
     fake_sdk.add_session("sdk-1", active=True)
     fake_codex.add_session("codex-1", active=True)
     fake_observe.add_session("observe-1", active=False)
+    # Runs in its own terminal: an upgrade of this daemon does not touch it, and the person cannot end it from here.
+    fake_observe.add_session("observe-2", active=True)
     daemon = _count_test_daemon(tmp_path, sdk=fake_sdk, observe=fake_observe, codex=fake_codex)
 
     assert await daemon._count_active_sessions() == 2
@@ -1609,31 +1615,73 @@ async def test_a_session_that_completes_naturally_also_marks_the_registry_row_en
 
 
 @pytest.mark.asyncio
-async def test_a_crashed_session_marks_the_registry_row_ended(running_daemon, phone_token):
-    """A crash ends the session like a normal completion does, so the registry row is marked 'ended'. A row left
-    'active' would block every later reconnect for that session id until the daemon restarted."""
+async def test_a_message_to_a_crashed_session_brings_it_back(running_daemon, phone_token):
+    """A crash is not the person ending the session. Its registry row stays active, which is what lets the next message
+    resume it; marked ended, that message would go to a process that is no longer there and never be answered."""
     daemon, port, fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
         await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
-        started = await phone.next_event()
-        session_id = started["session_id"]
-
+        session_id = (await phone.next_event())["session_id"]
         fake_clients[0].push(RuntimeError("subprocess died"))
-        error_event = await phone.next_event()
-        assert error_event["type"] == "error"
+        assert (await phone.next_event())["type"] == "error"
+        assert (await phone.next_event())["type"] == "session_ended"
+        # Long enough for the daemon to look at its sessions again, as it does every second or so.
+        await _wait_until(lambda: session_id in daemon._forwarding)
+        # The row is written a moment after the start is announced.
+        await _wait_until(
+            lambda: session_registry.get_session(session_id, daemon.session_registry_path) is not None, timeout=5.0
+        )
 
-        session_ended_event = await phone.next_event()
-        assert session_ended_event["type"] == "session_ended"
-
-        # The daemon forwards session_ended to the phone before it writes the registry, so wait for the write.
-        def _row_ended() -> bool:
-            row = session_registry.get_session(session_id, daemon.session_registry_path)
-            return row is not None and row.status == "ended"  # the row may not be written at the first poll
-
-        await _wait_until(_row_ended, timeout=5.0)
+        await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "still there?"})
+        await _wait_until(lambda: len(fake_clients) == 2, timeout=5.0)
+        await _wait_until(lambda: daemon.sdk_adapter.is_active(session_id) is True, timeout=5.0)
+        seen = [await phone.next_event(timeout=5.0) for _ in range(2)]
+        assert [e["type"] for e in seen] == ["session_started", "user_message"]
+        row = session_registry.get_session(session_id, daemon.session_registry_path)
+        assert row.status == "active"
     finally:
         await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_a_message_to_a_session_the_person_ended_is_answered_as_unavailable(running_daemon, phone_token):
+    daemon, port, fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
+        session_id = (await phone.next_event())["session_id"]
+        fake_clients[0].push(_STOP)  # the CLI finished by itself; the adapter still lists the session
+        assert (await phone.next_event())["type"] == "session_ended"
+        await _wait_until(
+            lambda: session_registry.get_session(session_id, daemon.session_registry_path).status == "ended", timeout=5.0
+        )
+        await phone.send_action({"kind": "send_message", "session_id": session_id, "text": "one more"})
+        assert (await phone.next_event(timeout=5.0))["type"] == "session_unavailable"
+        assert len(fake_clients) == 1
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_a_fault_while_serving_a_connection_does_not_end_the_daemon_or_its_sessions(running_daemon, monkeypatch):
+    daemon, _port, fake_clients = running_daemon
+    await daemon.sdk_adapter.connect("s1", cwd="/tmp")
+    failures = []
+
+    async def fails_once(*args, _real=daemon._watch_active_sessions):
+        if not failures:
+            failures.append(1)
+            raise RuntimeError("a bug")
+        await _real(*args)
+
+    monkeypatch.setattr(daemon, "_watch_active_sessions", fails_once)
+    attempts = daemon.connect_attempts
+    await daemon._active_ws.ws.close()
+    await _wait_until(lambda: failures and daemon.connect_attempts >= attempts + 2 and daemon.state == "connected", timeout=5)
+
+    assert daemon.sdk_adapter.is_active("s1") is True
+    assert not fake_clients[0].disconnected
 
 
 @pytest.mark.asyncio

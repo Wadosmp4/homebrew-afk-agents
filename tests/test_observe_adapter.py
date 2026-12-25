@@ -1673,3 +1673,120 @@ async def test_a_dispatch_hook_failure_is_logged_and_still_returns_the_fallback_
 
     assert response == {}
     assert "dispatch exploded" in caplog.text
+
+
+def _said(text: str, **fields) -> dict:
+    return {"type": "assistant", "cwd": "/repo", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}, **fields}
+
+
+def _queued(adapter, session_id) -> list:
+    queue, events = adapter._sessions[session_id].events, []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+    return events
+
+
+async def _running_adapter(tmp_path, **options):
+    (tmp_path / "projects" / "repo").mkdir(parents=True, exist_ok=True)
+    adapter = ObserveAdapter(
+        projects_dir=str(tmp_path / "projects"), socket_path=_short_socket_path(), watch_poll_interval=FAST_POLL,
+        tail_poll_interval=FAST_POLL, stale_check_interval=FAST_POLL, **options,
+    )
+    await adapter.start()
+    return adapter
+
+
+async def test_a_session_picked_up_again_after_a_day_shows_from_there_on(tmp_path):
+    transcript = tmp_path / "projects" / "repo" / "yesterday.jsonl"
+    transcript.parent.mkdir(parents=True)
+    _write_line(transcript, _said("from yesterday"))
+    os.utime(transcript, (1, 1))
+    adapter = await _running_adapter(tmp_path)
+    try:
+        await _wait_until(lambda: transcript in adapter._stale)
+        adapter.open_session("yesterday")
+        await asyncio.sleep(FAST_POLL * 5)
+        assert adapter.discover_sessions() == []
+
+        _write_line(transcript, _said("back again"))
+        await _wait_until(lambda: "yesterday" in adapter.discover_sessions())
+        texts = []
+
+        def arrived():
+            texts.extend(e.data["text"] for e in _queued(adapter, "yesterday") if e.type == "assistant_message")
+            return bool(texts)
+
+        await _wait_until(arrived)
+        assert texts == ["back again"]
+    finally:
+        await adapter.stop()
+
+
+async def test_with_more_sessions_than_places_the_latest_are_watched(tmp_path):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    now = datetime.now().timestamp()
+    for age, name in enumerate(["z-newest", "m-middle", "a-oldest"]):
+        _write_line(folder / f"{name}.jsonl", _said("hi"))
+        os.utime(folder / f"{name}.jsonl", (now - age * 60, now - age * 60))
+    adapter = await _running_adapter(tmp_path, max_watched_sessions=2)
+    try:
+        await _wait_until(lambda: len(adapter.discover_sessions()) == 2)
+        assert set(adapter.discover_sessions()) == {"z-newest", "m-middle"}
+    finally:
+        await adapter.stop()
+
+
+async def test_a_deleted_transcript_ends_its_session_without_an_error(adapter, tmp_path):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir()
+    _write_line(folder / "gone.jsonl", _said("hi"))
+    await _wait_until(lambda: "gone" in adapter.discover_sessions())
+    session = adapter._sessions["gone"]
+    os.remove(folder / "gone.jsonl")
+    await asyncio.wait_for(session.tail_task, timeout=2)
+
+    events = _queued(adapter, "gone")
+    assert "error" not in [e.type for e in events]
+    # "disconnected" is an end that notifies nobody.
+    assert [e.data["reason"] for e in events if e.type == "session_ended"] == ["disconnected"]
+
+
+async def test_a_large_transcript_that_appears_whole_does_not_hold_up_everything_else(adapter, tmp_path):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir()
+    line = json.dumps(_said("x" * 900)) + "\n"
+    whole = folder / "fork.tmp"
+    whole.write_text(line * 12_000)  # about 12 MB
+    await _wait_until(lambda: adapter._initial_scan_done)  # what is there before it counts as old
+    longest, running = 0.0, True
+
+    async def feel_the_loop():
+        nonlocal longest
+        loop = asyncio.get_running_loop()
+        while running:
+            before = loop.time()
+            await asyncio.sleep(0.001)
+            longest = max(longest, loop.time() - before)
+
+    feeling = asyncio.create_task(feel_the_loop())
+    adapter.open_session("fork")
+    whole.rename(folder / "fork.jsonl")
+    await _wait_until(
+        lambda: "fork" in adapter._sessions and adapter._sessions["fork"].events.qsize() >= 12_000, timeout=20
+    )
+    running = False
+    await feeling
+    # Read in one go this took over a second at a time, growing with the square of the size.
+    assert longest < 0.5
+
+
+async def test_a_session_another_adapter_runs_is_let_go(adapter, tmp_path):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir()
+    _write_line(folder / "ours.jsonl", _said("hi"))
+    await _wait_until(lambda: "ours" in adapter.discover_sessions())
+    adapter.forget("ours")
+    _write_line(folder / "ours.jsonl", _said("more"))
+    await asyncio.sleep(FAST_POLL * 10)
+    assert adapter.discover_sessions() == []

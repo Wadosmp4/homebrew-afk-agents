@@ -787,7 +787,8 @@ async def test_a_second_turn_after_two_real_readings_emits_a_calibrated_estimate
     client.push(_rate_limit_event("five_hour", 0.50))
     await events.__anext__()  # rate_limit - now calibrated: 10,000 tokens/1.0
 
-    client.push(_result_message({"m": {"inputTokens": 500, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}}))
+    # The CLI reports the session's running total: 500 more than after the first turn.
+    client.push(_result_message({"m": {"inputTokens": 1500, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}}))
     await events.__anext__()  # waiting_for_input
     estimate_event = await events.__anext__()
     assert estimate_event.type == "rate_limit_estimate"
@@ -999,7 +1000,9 @@ async def test_task_progress_still_feeds_the_rate_limit_estimator_after_a_typed_
     await events.__anext__()  # session_started
 
     recorded = []
-    adapter._rate_limit_estimator.record_task_usage = lambda task_id, usage: recorded.append((task_id, usage))
+    adapter._rate_limit_estimator.record_task_usage = lambda task_id, usage, session_id: recorded.append(
+        (task_id, usage, session_id)
+    )
 
     client.push(
         TaskStartedMessage(
@@ -1018,7 +1021,7 @@ async def test_task_progress_still_feeds_the_rate_limit_estimator_after_a_typed_
     progress = await events.__anext__()
     assert started.data["task_type"] == "local_agent"
     assert "task_type" not in progress.data
-    assert recorded == [("task-1", {"total_tokens": 100, "tool_uses": 3, "duration_ms": 5000})]
+    assert recorded == [("task-1", {"total_tokens": 100, "tool_uses": 3, "duration_ms": 5000}, "s1")]
 
 
 @pytest.mark.asyncio
@@ -2729,6 +2732,97 @@ async def test_any_other_failed_turn_keeps_its_session_and_its_own_text(adapter)
     assert error.data["message"] == "API Error: 500 overloaded"
     assert adapter.discover_sessions() == ["s1"]
     assert not client.disconnected
+
+
+def _drain(session) -> list:
+    events = []
+    while not session.events.empty():
+        events.append(session.events.get_nowait())
+    return events
+
+
+async def _ask_in_background(adapter, request_id="r1"):
+    session = adapter._sessions["s1"]
+    context = type("Context", (), {"tool_use_id": request_id})()
+    asking = asyncio.create_task(session.can_use_tool("Bash", {"command": "rm -rf build"}, context))
+    while request_id not in session.pending:
+        await asyncio.sleep(0)
+    return session, asking
+
+
+async def test_a_question_claude_takes_back_leaves_the_phone_and_the_session_goes_on(adapter):
+    await adapter.connect("s1")
+    session, asking = await _ask_in_background(adapter)
+    asking.cancel()  # what the SDK does on the CLI's control_cancel_request
+    with pytest.raises(asyncio.CancelledError):
+        await asking
+
+    resolved = [e for e in _drain(session) if e.type == "permission_resolved"]
+    assert [(e.data["request_id"], e.data["decision"]) for e in resolved] == [("r1", "deny")]
+    assert adapter.pending_request_ids() == []
+    await adapter.interrupt("s1")
+    assert adapter._test_clients["latest"].interrupted
+    await adapter.disconnect("s1")
+    assert adapter._test_clients["latest"].disconnected
+
+
+async def test_answering_a_question_at_the_moment_claude_takes_it_back_does_not_raise(adapter):
+    await adapter.connect("s1")
+    session, asking = await _ask_in_background(adapter)
+    session.pending["r1"].cancel()
+    session.resolve_permission("r1", "allow")
+    with pytest.raises(asyncio.CancelledError):
+        await asking
+
+
+async def test_a_crash_answers_what_was_waiting_and_stops_the_process(adapter):
+    await adapter.connect("s1")
+    session, asking = await _ask_in_background(adapter)
+    client = adapter._test_clients["latest"]
+    client.push(RuntimeError("unreadable message"))
+    while not client.disconnected:
+        await asyncio.sleep(0)
+
+    result = await asking
+    assert "stopped" in result.message
+    assert [e.type for e in _drain(session)][-3:] == ["permission_resolved", "error", "session_ended"]
+
+
+async def test_an_estimate_is_sent_only_when_the_shown_percent_changes(adapter):
+    await adapter.connect("s1")
+    session, client = adapter._sessions["s1"], adapter._test_clients["latest"]
+
+    def total(tokens):
+        return _result_message({"m": {"inputTokens": tokens, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}})
+
+    client.push(_rate_limit_event("five_hour", 0.10))
+    client.push(total(100_000))
+    client.push(_rate_limit_event("five_hour", 0.20))  # 1,000,000 tokens to the full window
+    for tokens in range(101_000, 131_000, 1000):  # thirty turns, three percent
+        client.push(total(tokens))
+    for _ in range(200):
+        await asyncio.sleep(0)
+
+    sent = [round(e.data["utilization"] * 100) for e in _drain(session) if e.type == "rate_limit_estimate"]
+    assert sent == sorted(set(sent)) and set(sent) >= {21, 22, 23} and len(sent) <= 4
+
+
+async def test_a_subscription_to_a_crashed_session_ends_when_the_session_is_brought_back(adapter):
+    """The daemon forwards a session id once. A subscription still waiting on the crashed one would hold that place,
+    and nothing the revived session says would reach the phone."""
+    await adapter.connect("s1")
+    adapter._test_clients["latest"].push(RuntimeError("subprocess died"))
+    assert [e.type async for e in adapter.subscribe("s1")] == ["session_started", "error", "session_ended"]
+
+    async def forward():
+        return [e.type async for e in adapter.subscribe("s1")]
+
+    waiting = asyncio.create_task(forward())
+    await asyncio.sleep(0)
+    await adapter.connect("s1")
+
+    assert await asyncio.wait_for(waiting, timeout=1) == []
+    assert (await adapter.subscribe("s1").__anext__()).type == "session_started"
 
 
 # Thought summaries: asked for with a CLI option only new enough versions know, and never at the cost of the session.

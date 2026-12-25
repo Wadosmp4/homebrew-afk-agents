@@ -60,7 +60,7 @@ from typing import Any, Callable, Optional
 from ..attachments import attachment_metadata, format_attachment_note
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
-from .events import Event, EventSequencer
+from .events import Event, EventSequencer, shorten_tool_input, truncate_tool_result_content
 
 logger = logging.getLogger(__name__)
 
@@ -821,7 +821,7 @@ class CodexAdapter:
                     "tool_call",
                     tool_use_id=item_id,
                     tool=_tool_name_for_item(item),
-                    input=_tool_input_for_item(item),
+                    input=shorten_tool_input(_tool_input_for_item(item)),
                 )
             return
 
@@ -832,7 +832,12 @@ class CodexAdapter:
             if item_type in _TOOL_ITEM_TYPES or _is_spawn_subagent_call(item):
                 open_item_ids.discard(item_id)
                 content, is_error = _tool_result_for_item(item)
-                session.emit("tool_result", tool_use_id=item_id, content=content, is_error=is_error)
+                session.emit(
+                    "tool_result",
+                    tool_use_id=item_id,
+                    content=truncate_tool_result_content(content),
+                    is_error=is_error,
+                )
             elif item_type == "agentMessage":
                 session.emit("assistant_message", text=getattr(item, "text", ""))
             return

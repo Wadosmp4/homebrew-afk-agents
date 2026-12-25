@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import hmac
 import json
+import re
 import os
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
@@ -51,7 +52,8 @@ def b64encode(data: bytes) -> str:
 
 
 def b64decode(text: str) -> bytes:
-    if not isinstance(text, str) or any(c not in _B64_ALPHABET for c in text):
+    # A regular expression, because this runs over every byte of a file sent from the phone.
+    if not isinstance(text, str) or _BASE64URL.fullmatch(text) is None:
         raise ValueError("not base64url")
     try:
         return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
@@ -59,7 +61,7 @@ def b64decode(text: str) -> bytes:
         raise ValueError("not base64url") from exc
 
 
-_B64_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]*")
 
 
 def bind(*fields: Any) -> bytes:

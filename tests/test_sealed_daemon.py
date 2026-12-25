@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import sqlite3
 
 import pytest
 
@@ -12,6 +13,7 @@ from companion.config import CompanionConfig, save_config
 from companion.daemon import CompanionDaemon
 from companion.keyring import Keyring
 from companion.sealed_link import MAX_FRAME_BYTES, SealedLink
+from companion.secret_store import SecretStoreError
 
 COMPUTER_ID, PHONE_ID = "computer-1", "phone-1"
 
@@ -213,3 +215,51 @@ def test_every_connection_sends_the_current_keys_to_the_trusted_phones(link, tmp
     [message] = link.ws.sent
     assert message["type"] == "key_grant" and message["device_id"] == PHONE_ID
     assert phone.epochs(message["grant"])
+
+
+async def test_a_command_that_cannot_be_recorded_is_dropped_and_the_next_one_works(link, tmp_path, monkeypatch):
+    """Recording a command's id is what stops it running twice, so with the disk full it must not run. The daemon, and
+    every session it runs, must outlive that."""
+    phone = Phone(link.keyring.public_key)
+    await link.receive(phone.offer(link.keyring.new_pairing_secret(ttl=300)))
+    daemon = CompanionDaemon(
+        link.keyring.config, config_path=link.keyring.path, status_socket_path=str(tmp_path / "s")
+    )
+    handled = []
+
+    async def handle(_ws, action):
+        handled.append(action["kind"])
+
+    monkeypatch.setattr(daemon, "_handle_action", handle)
+    open_action, full = link.keyring.open_action, [True]
+
+    def disk(wire):
+        if full.pop() if full else False:
+            raise sqlite3.OperationalError("database or disk is full")
+        return open_action(wire)
+
+    monkeypatch.setattr(link.keyring, "open_action", disk)
+
+    async def frames():
+        yield json.dumps(phone.action({"kind": "list_projects"}, "c1"))
+        yield json.dumps(phone.action({"kind": "get_cli_settings"}, "c2"))
+
+    link.ws.__class__ = type("Frames", (Socket,), {"__aiter__": lambda self: frames()})
+    await daemon._receive_loop(link)
+    await asyncio.sleep(0)
+
+    assert handled == ["get_cli_settings"]
+
+
+async def test_a_locked_keychain_does_not_end_the_connection(link, tmp_path, monkeypatch):
+    daemon = CompanionDaemon(
+        link.keyring.config, config_path=link.keyring.path, status_socket_path=str(tmp_path / "s")
+    )
+    daemon.keyring = link.keyring
+
+    def locked():
+        daemon._stop_event.set()
+        raise SecretStoreError("the Keychain is locked")
+
+    monkeypatch.setattr(link.keyring, "rotate_if_due", locked)
+    await daemon._rotate_keys_loop(link)

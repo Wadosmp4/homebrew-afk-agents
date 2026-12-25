@@ -2,13 +2,18 @@
 here, so no send site can leave a message readable. See docs/protocol/e2ee-v1.md."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import contextlib
 import json
 import logging
 from typing import Any, Optional
 
+import websockets.exceptions
+
 from . import e2ee
+from .event_outbox import EventOutbox, needs_confirmation
 from .keyring import Keyring, event_header
 
 logger = logging.getLogger(__name__)
@@ -19,6 +24,8 @@ _CLEAR_TRANSFER_FIELDS = ("kind", "transfer_id", "size", "offset")
 # Phone commands about trust, answered here and never shown to a session.
 _FORGET_PHONE = "forget_phone"
 _TRUST_PHONE = "trust_phone"
+# How long to wait before sending again an event the relay was too busy for.
+BUSY_RETRY_SECONDS = 1.0
 
 
 def _trim(value: Any, limit: int) -> Any:
@@ -32,9 +39,18 @@ def _trim(value: Any, limit: int) -> Any:
 
 
 class SealedLink:
-    def __init__(self, ws: Any, keyring: Keyring) -> None:
+    def __init__(self, ws: Any, keyring: Keyring, outbox: Optional[EventOutbox] = None) -> None:
         self.ws = ws
         self.keyring = keyring
+        self.outbox = outbox if outbox is not None else EventOutbox()
+        # What earlier connections left unconfirmed. Events sent from now on wait until it has been written to this
+        # connection, so a session's events reach the relay in the order they happened.
+        self._unconfirmed = self.outbox.waiting()
+        self._caught_up = asyncio.Event()
+        if not self._unconfirmed:
+            self._caught_up.set()
+        self._retries: set[asyncio.Task] = set()
+        self._written: set[str] = set()
 
     def __aiter__(self):
         return self.ws.__aiter__()
@@ -42,13 +58,29 @@ class SealedLink:
     async def close(self, *args: Any, **kwargs: Any) -> None:
         await self.ws.close(*args, **kwargs)
 
+    def ended(self) -> None:
+        """The connection is over."""
+        for task in self._retries:
+            task.cancel()
+        self.outbox.connection_ended(self._written)
+
     # --- sending ---
 
     async def send(self, text: str) -> None:
         message = json.loads(text)
         if message.get("type") == "event":
-            frame = self._event_frame(message)
-        elif message.get("type") == "transfer":
+            event = self._seal_event(message["event"])
+            if event is None:
+                return
+            if not needs_confirmation(event):
+                await self._write_event(event)
+                return
+            # Kept before anything here can wait: a caller cancelled from now on has not lost it.
+            ref = self.outbox.add(event)
+            await self._caught_up.wait()
+            await self._write_event(event, ref)
+            return
+        if message.get("type") == "transfer":
             sealed = self._seal_transfer(message.get("device_id"), message.get("transfer"))
             frame = None if sealed is None else json.dumps({**message, "transfer": sealed})
         else:
@@ -56,11 +88,36 @@ class SealedLink:
         if frame is not None:
             await self.ws.send(frame)
 
-    def _event_frame(self, message: dict[str, Any]) -> Optional[str]:
+    async def resend_unconfirmed(self) -> None:
+        """Runs once at the start of a connection, beside the loop that reads the answers."""
+        for ref, event in self._unconfirmed:
+            await self._write_event(event, ref)
+        if self._unconfirmed:
+            logger.info("sent %d events again that the relay had not confirmed", len(self._unconfirmed))
+            self._unconfirmed = []
+        self._caught_up.set()
+
+    async def _send_when_less_busy(self, ref: str) -> None:
+        await asyncio.sleep(BUSY_RETRY_SECONDS)
+        event = self.outbox.get(ref)
+        if event is not None:
+            with contextlib.suppress(OSError, websockets.exceptions.WebSocketException):
+                await self._write_event(event, ref)
+
+    async def _write_event(self, event: dict[str, Any], ref: Optional[str] = None) -> None:
+        if ref is not None:
+            self._written.add(ref)
+        # The token is added as it is written, because it may have been replaced since the event was sealed.
+        await self.ws.send(self._event_frame(event, ref))
+
+    def _event_frame(self, event: dict[str, Any], ref: Optional[str] = None) -> str:
+        message = {"token": self.keyring.config.device_token, "type": "event", "event": event}
+        return json.dumps(message if ref is None else {**message, "ref": ref})
+
+    def _seal_event(self, event: dict[str, Any]) -> Optional[dict[str, Any]]:
         if self.keyring.computer_id is None:
             logger.warning("not sending an event: the relay has not said which computer this is")
             return None
-        event = message["event"]
         session_id, data = str(event.get("session_id")), event.get("data") or {}
         cls, request_id, push = event_header(event.get("type", ""), data)
         header = {key: value for key, value in (("request_id", request_id), ("push", push)) if value is not None}
@@ -68,9 +125,9 @@ class SealedLink:
         while True:
             body = {"type": event.get("type"), "data": data if limit is None else _trim(data, limit)}
             sealed = self.keyring.seal_event(session_id, cls, request_id, push, body)
-            frame = json.dumps({**message, "event": {**event, "type": cls, "data": {**header, "sealed": sealed}}})
-            if len(frame) <= MAX_FRAME_BYTES:
-                return frame
+            wire = {**event, "type": cls, "data": {**header, "sealed": sealed}}
+            if len(self._event_frame(wire)) <= MAX_FRAME_BYTES:
+                return wire
             if limit is not None and limit <= 64:
                 logger.warning("dropping a %s event too large to send even shortened", event.get("type"))
                 return None
@@ -96,6 +153,13 @@ class SealedLink:
     async def receive(self, message: dict[str, Any]) -> Optional[dict[str, Any]]:
         """The message as the daemon should handle it, or None when it was dealt with here or cannot be trusted."""
         kind = message.get("type")
+        if kind in ("ack", "error"):
+            busy = self.outbox.settle(message)
+            if busy is not None:
+                task = asyncio.create_task(self._send_when_less_busy(busy))
+                self._retries.add(task)
+                task.add_done_callback(self._retries.discard)
+            return message
         if kind == "action":
             return await self._receive_action(message.get("action"))
         if kind == "transfer":

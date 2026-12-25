@@ -127,3 +127,9 @@ def test_every_shared_vector_reproduces():
             D(message["key"]), message["purpose"], message["scope"], message["header"], message["envelope"]
         )
         assert opened == D(message["plaintext"])
+
+
+@pytest.mark.parametrize("text", ["a+b/", "ab==", "a b", "ab\n", "é", 7, None])
+def test_only_unpadded_base64url_is_decoded(text):
+    with pytest.raises(ValueError):
+        e2ee.b64decode(text)

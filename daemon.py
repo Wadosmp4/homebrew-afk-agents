@@ -81,6 +81,7 @@ from .adapters.events import Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
+from .event_outbox import EventOutbox
 from .secret_store import SecretStoreError
 from .token_rotation import CHECK_SECONDS as TOKEN_CHECK_SECONDS
 from .token_rotation import request_next_token
@@ -341,6 +342,7 @@ class CompanionDaemon:
         self.status_server = StatusSocketServer(self.status_socket_path, lambda: self._count_active_sessions())
         self.state = "connecting"
         self.connect_attempts = 0
+        self.event_outbox = EventOutbox()
         self.heartbeats_sent = 0
         self._stop_event = asyncio.Event()
         self._backoff = config.reconnect_initial_delay
@@ -487,6 +489,10 @@ class CompanionDaemon:
                         await self._stop_event.wait()
                     else:
                         logger.info("companion connection lost/failed: %s", exc)
+                except Exception:
+                    # Leaving this loop ends the daemon, and with it every Claude session it runs. No fault in
+                    # serving one connection is worth that.
+                    logger.exception("serving the relay connection failed - connecting again")
                 if self._stop_event.is_set():
                     break
                 if self._last_close_code == LOGIN_REFUSED_CLOSE_CODE:
@@ -554,8 +560,10 @@ class CompanionDaemon:
             setattr(self.config, config_field.name, getattr(stored, config_field.name))
         self.observe_adapter.set_required_entrypoints(frozenset(self.config.observe_entrypoints))
         self.observe_adapter.set_auto_approve(self.config.observe_auto_approve)
-        # The keys and trusted phones of the account before. The next connection makes one from the new login.
+        # The keys and trusted phones of the account before. The next connection makes one from the new login, and no
+        # phone it meets could open what was sealed with the old one.
         self.keyring = None
+        self.event_outbox.clear()
         self._backoff = self.config.reconnect_initial_delay
         logger.info("found a new login, connecting with it")
         return True
@@ -564,8 +572,13 @@ class CompanionDaemon:
         self._last_close_code = None
         # A connection that went quiet without closing (the Mac woke from sleep, a network change) is noticed within about
         # twenty seconds, not forty, so events are not sent into it for long.
+        # `close_timeout` is waited out twice on such a connection, for an answer that cannot come.
         async with websockets.connect(
-            self.config.relay_url, max_size=RELAY_MESSAGE_MAX_BYTES, ping_interval=10, ping_timeout=10
+            self.config.relay_url,
+            max_size=RELAY_MESSAGE_MAX_BYTES,
+            ping_interval=10,
+            ping_timeout=10,
+            close_timeout=1,
         ) as ws:
             try:
                 await self._authenticate_and_serve(ws)
@@ -596,13 +609,19 @@ class CompanionDaemon:
             self.keyring = Keyring(self.config, self.config_path)
         if isinstance(ack.get("device_id"), str):
             self.keyring.set_computer_id(ack["device_id"])
-        return SealedLink(ws, self.keyring)
+        return SealedLink(ws, self.keyring, self.event_outbox)
 
     async def _rotate_keys_loop(self, link: Any) -> None:
         # On every connection: a key made while a grant could not be delivered reaches the phones now.
         await link.send_grants()
         while not self._stop_event.is_set():
-            if self.keyring is not None and self.keyring.rotate_if_due():
+            try:
+                due = self.keyring is not None and self.keyring.rotate_if_due()
+            except (SecretStoreError, sqlite3.Error, OSError) as exc:
+                # A locked Keychain or a full disk. The current key goes on working until the next look.
+                logger.warning("could not renew the event key: %s", type(exc).__name__)
+                due = False
+            if due:
                 await link.send_grants()
             await self._sleep_or_stop(KEY_ROTATION_CHECK_SECONDS)
 
@@ -635,6 +654,9 @@ class CompanionDaemon:
             asyncio.create_task(self._watch_active_sessions(ws)),
             asyncio.create_task(self._stop_event.wait()),
         ]
+        # Not one of `tasks`: it finishes, and the first of those to finish ends the connection. If a write fails, the
+        # receive loop finds the connection closed too.
+        resend = asyncio.create_task(ws.resend_unconfirmed()) if isinstance(ws, SealedLink) else None
         try:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -643,9 +665,13 @@ class CompanionDaemon:
                     raise exc
         finally:
             self._active_ws = None
+            if resend is not None:
+                tasks.append(resend)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if isinstance(ws, SealedLink):
+                ws.ended()
             # Every entry in self._forwarding was spawned against *this*
             # connection's `ws`. Left alone, a still-blocked forwarder
             # (idle on adapter.subscribe()'s queue, having sent nothing
@@ -703,7 +729,8 @@ class CompanionDaemon:
 
     async def _receive_loop(self, ws: "websockets.WebSocketClientProtocol") -> None:
         """The single reader of this connection. Acks for messages the
-        daemon itself sent (hello/heartbeat/event) need no handling here;
+        daemon itself sent need no handling here (the sealed link settles
+        the ones that confirm an event);
         `{"type": "action", ...}` is the relay pushing a phone's action
         (see relay/app.py's action-forwarding contract), and
         `{"type": "plan", ...}` the account's plan (plan_state.py).
@@ -732,7 +759,13 @@ class CompanionDaemon:
                     continue
                 # In a running daemon this is always the sealed link; unit tests drive the loop with a plain socket.
                 if isinstance(ws, SealedLink):
-                    message = await ws.receive(message)
+                    try:
+                        message = await ws.receive(message)
+                    except (SecretStoreError, sqlite3.Error, OSError) as exc:
+                        # Opening a command records its id, so that it can never run twice. One that cannot be
+                        # recorded (a full disk, a locked file) is not run, and the rest go on.
+                        logger.error("dropping a message that could not be recorded: %s", type(exc).__name__)
+                        continue
                     if message is None:
                         continue
                 kind = message.get("type")
@@ -747,7 +780,7 @@ class CompanionDaemon:
                         message.get("transfer_id"), message.get("detail"), limit=message.get("limit")
                     )
                 elif kind == "error":
-                    # What this computer sent was refused (an event over the rate limit is dropped for good).
+                    # What this computer sent was refused. An event over the rate limit is sent again by the link.
                     logger.warning("the relay refused a message: %s", str(message.get("detail"))[:64])
                 elif kind == "plan":
                     # Applied here, in arrival order, so an action read after it already sees the new plan.
@@ -930,11 +963,13 @@ class CompanionDaemon:
         not good enough, so a resume is tried before falling back to it; for the rest, resume is the fallback."""
         if kind in _RESUME_WORTHY_ACTION_KINDS:
             adapter = self._adapter_for(session_id, include_observed=False)
-            if adapter is None:
-                adapter = await self._try_resume_sdk_session(session_id)
-            if adapter is None:
-                adapter = self._adapter_for(session_id)
-            return adapter
+            if adapter is not None and adapter.is_active(session_id) is not False:
+                return adapter
+            # None has it, or the one that does lost its process, where a message would wait for ever.
+            resumed = await self._try_resume_sdk_session(session_id)
+            if resumed is not None or adapter is not None:
+                return resumed
+            return self._adapter_for(session_id)
         adapter = self._adapter_for(session_id)
         if adapter is None:
             adapter = await self._try_resume_sdk_session(session_id)
@@ -1083,7 +1118,8 @@ class CompanionDaemon:
         `len()`) is what keeps this count from overstating how many
         sessions an upgrade could actually disrupt."""
         sessions = await self._gather_active_sessions()
-        return sum(1 for session in sessions if session["active"])
+        # An observed session runs in its own terminal or app, and goes on there whatever happens to this daemon.
+        return sum(1 for session in sessions if session["active"] and session["mode"] == "sdk_owned")
 
     async def _persist_sdk_session_registry(
         self, session_id: str, *, model: Optional[str] = None, permission_mode: Optional[str] = None
@@ -1268,12 +1304,14 @@ class CompanionDaemon:
             authoritative_ids = set(self.sdk_adapter.discover_sessions()) | set(self.codex_adapter.discover_sessions())
             for adapter in self.adapters:
                 for session_id in adapter.discover_sessions():
-                    if (
-                        adapter is not self.observe_adapter
-                        and session_id in authoritative_ids
-                        and self._forwarding_adapter.get(session_id) is self.observe_adapter
-                    ):
-                        await self._reclaim_forwarder(session_id)
+                    if session_id in authoritative_ids:
+                        if adapter is self.observe_adapter:
+                            # The same conversation, read from its transcript as well: kept, it would wait in memory
+                            # and be sent a second time when the session ends.
+                            adapter.forget(session_id)
+                            continue
+                        if self._forwarding_adapter.get(session_id) is self.observe_adapter:
+                            await self._reclaim_forwarder(session_id)
                     self._spawn_forwarder(ws, adapter, session_id)
 
     async def _read_left_open(self) -> list[OpenTurn]:
@@ -1350,7 +1388,12 @@ class CompanionDaemon:
                 # Every way a Claude session stops (end, interrupt, disconnect, a crash, the stream ending) emits
                 # session_ended, so this is where the registry learns it, whichever path got there. Observed
                 # sessions have no registry row.
-                if adapter is self.sdk_adapter and event.type == "session_ended":
+                # A crash is not an end: the conversation is on disk, and the next message for it resumes it.
+                if (
+                    adapter is self.sdk_adapter
+                    and event.type == "session_ended"
+                    and event.data.get("reason") != "crashed"
+                ):
                     async with self._session_registry_lock:
                         await asyncio.to_thread(
                             session_registry.mark_session_ended, session_id, self.session_registry_path

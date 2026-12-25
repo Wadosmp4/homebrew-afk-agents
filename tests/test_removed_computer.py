@@ -111,6 +111,10 @@ async def test_setup_pairs_a_removed_computer_again_and_the_running_service_conn
     keys_before = daemon.keyring.public_key
     _remove(app, computer_id, phone_id)
     await _until(lambda: daemon.state == "login_refused")
+    # Something that had not been confirmed when the login ended.
+    daemon.event_outbox.add(
+        {"session_id": "s-old", "event_id": 0, "type": "content", "timestamp": "now", "data": {"sealed": {"v": 1, "n": "AA", "c": "AA", "e": 1}}}
+    )
 
     # The person says they have no invitation, and approves the computer on the phone once its code is shown.
     monkeypatch.setattr("builtins.input", lambda _prompt: "n")
@@ -137,6 +141,10 @@ async def test_setup_pairs_a_removed_computer_again_and_the_running_service_conn
     # Phones pair with the key setup showed, not the one of the login before.
     assert daemon.keyring.public_key != keys_before
     assert daemon.keyring.computer_id == new_id
+    # What was sealed for the account before is not sent to this one.
+    await asyncio.sleep(0.2)
+    stored = app.state.db.query_all("SELECT DISTINCT session_id FROM replay_events")
+    assert "s-old" not in {row["session_id"] for row in stored}
 
 
 async def test_pairing_code_on_a_removed_computer_points_to_setup(relay, paired, capsys):
