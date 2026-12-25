@@ -50,6 +50,7 @@ class SealedLink:
         if not self._unconfirmed:
             self._caught_up.set()
         self._retries: set[asyncio.Task] = set()
+        self._written: set[str] = set()
 
     def __aiter__(self):
         return self.ws.__aiter__()
@@ -57,9 +58,11 @@ class SealedLink:
     async def close(self, *args: Any, **kwargs: Any) -> None:
         await self.ws.close(*args, **kwargs)
 
-    def stop_retries(self) -> None:
+    def ended(self) -> None:
+        """The connection is over."""
         for task in self._retries:
             task.cancel()
+        self.outbox.connection_ended(self._written)
 
     # --- sending ---
 
@@ -102,6 +105,8 @@ class SealedLink:
                 await self._write_event(event, ref)
 
     async def _write_event(self, event: dict[str, Any], ref: Optional[str] = None) -> None:
+        if ref is not None:
+            self._written.add(ref)
         # The token is added as it is written, because it may have been replaced since the event was sealed.
         await self.ws.send(self._event_frame(event, ref))
 

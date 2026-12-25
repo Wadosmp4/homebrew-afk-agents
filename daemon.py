@@ -598,11 +598,12 @@ class CompanionDaemon:
         finally:
             self._active_ws = None
             if resend is not None:
-                ws.stop_retries()
                 tasks.append(resend)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if isinstance(ws, SealedLink):
+                ws.ended()
             # Every entry in self._forwarding was spawned against *this*
             # connection's `ws`. Left alone, a still-blocked forwarder
             # (idle on adapter.subscribe()'s queue, having sent nothing

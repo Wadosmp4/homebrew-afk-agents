@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from companion import e2ee, sealed_link
+from companion import e2ee, event_outbox, sealed_link
 from companion.config import CompanionConfig, save_config
 from companion.daemon import CompanionDaemon
 from companion.event_outbox import EventOutbox
@@ -311,3 +311,49 @@ async def test_events_a_failing_database_refused_are_stored_once_it_is_back(tmp_
 
         await _wait_until(lambda: _messages_in_relay(app, daemon, session.session_id) == ["before", "during"], timeout=5)
         await _wait_until(lambda: len(daemon.event_outbox) == 0)
+
+
+async def test_an_event_that_can_never_be_stored_does_not_block_the_computer_for_good(tmp_path, pg_url, monkeypatch):
+    """Whatever the relay does with it (here it fails every time), one event must not keep all the others from
+    arriving: they wait behind it on every new connection."""
+    async with _running(tmp_path, pg_url) as (app, daemon, _tunnel, session):
+        cache, append, poison = app.state.event_cache, app.state.event_cache.append, []
+
+        def store(account_id, device_id, event):
+            nonce = event["data"]["sealed"]["n"]
+            if not poison:
+                poison.append(nonce)
+            if nonce == poison[0]:
+                raise RuntimeError("this one always fails")
+            return append(account_id, device_id, event)
+
+        monkeypatch.setattr(cache, "append", store)
+        for text in ("poison", "one", "two"):
+            session.emit("assistant_message", text=text)
+
+        await _wait_until(lambda: _messages_in_relay(app, daemon, session.session_id) == ["before", "one", "two"], timeout=10)
+        await _wait_until(lambda: len(daemon.event_outbox) == 0)
+
+
+async def test_only_an_event_that_ends_connection_after_connection_is_given_up(keyring, monkeypatch):
+    monkeypatch.setattr(event_outbox, "MAX_CONNECTIONS_PER_EVENT", 3)
+    outbox = EventOutbox()
+    first = SealedLink(Socket(), keyring, outbox)
+    await first.send(_message("one"))
+    await first.send(_message("two"))
+    first.ended()
+    SealedLink(Socket(), keyring, outbox).ended()  # over before anything was written to it
+    second = SealedLink(Socket(), keyring, outbox)
+    await second.resend_unconfirmed()
+    second.ended()
+    assert len(outbox) == 2
+
+    third = SealedLink(Socket(), keyring, outbox)
+    await third.resend_unconfirmed()
+    third.ended()
+
+    assert [_text(keyring, event) for _ref, event in outbox.waiting()] == ["two"]
+    fourth = SealedLink(Socket(), keyring, outbox)
+    await fourth.resend_unconfirmed()
+    fourth.ended()
+    assert len(outbox) == 1  # the count starts over for the next one
