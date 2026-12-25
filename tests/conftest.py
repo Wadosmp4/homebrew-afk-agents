@@ -14,6 +14,11 @@ afterward (see test_config.py), which safely overrides this default.
 """
 from __future__ import annotations
 
+import os
+import shutil
+import sys
+import tempfile
+
 import pytest
 
 import companion.config as config_module
@@ -25,6 +30,26 @@ from relay.settings import RelaySettings
 @pytest.fixture(autouse=True)
 def _isolate_default_config_path(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(tmp_path / "unused-legacy-config.json"))
+
+
+REAL_FOLDER = os.path.expanduser("~/.config/afk-agents")
+
+
+@pytest.fixture(autouse=True)
+def _nothing_in_the_real_folder(monkeypatch):
+    """A daemon that is not told where its files go uses the folder of the companion installed on this machine. Its
+    status and hook sockets are removed and made anew by whoever starts, so a test daemon would silently cut off the
+    real one. Every such default is moved for the test, to a short path because a socket's may only be about 100
+    characters."""
+    folder = tempfile.mkdtemp(prefix="afk-", dir="/tmp")
+    for name, module in list(sys.modules.items()):
+        if name != "companion" and not name.startswith("companion.") or name.startswith("companion.tests"):
+            continue
+        for attribute, value in list(vars(module).items()):
+            if isinstance(value, str) and value.startswith(REAL_FOLDER + os.sep) and attribute != "DEFAULT_CONFIG_PATH":
+                monkeypatch.setattr(module, attribute, folder + value[len(REAL_FOLDER):])
+    yield
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)
