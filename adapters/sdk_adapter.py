@@ -44,6 +44,7 @@ from claude_agent_sdk import (
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
     create_sdk_mcp_server,
     tool,
 )
@@ -1004,6 +1005,13 @@ class _Session:
                     self.emit("tool_call", tool_use_id=block.id, tool=block.name, input=block.input)
                 elif isinstance(block, ToolResultBlock):
                     self._handle_tool_result(block)
+        elif isinstance(message, UserMessage):
+            # The SDK parses a tool's result into a user-type message, so this is where results reach us. A
+            # plain-text user message (an echoed prompt) is a string and carries no result blocks.
+            if isinstance(message.content, list):
+                for block in message.content:
+                    if isinstance(block, ToolResultBlock):
+                        self._handle_tool_result(block)
         elif isinstance(message, ResultMessage):
             if message.is_error:
                 too_old = cli_too_old_message(message.result)

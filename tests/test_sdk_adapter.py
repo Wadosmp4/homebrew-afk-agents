@@ -28,6 +28,7 @@ from claude_agent_sdk import (
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
 )
 
 from companion.adapters.sdk_adapter import SDKAdapter, cli_too_old_message, context_reading_is_free
@@ -1007,12 +1008,17 @@ async def test_stop_task_returns_false_when_a_racing_end_session_already_disconn
         assert await adapter.stop_task("s1", "task-1") is False
 
 
+async def _next_within(events):
+    """The next event, or a failure instead of a hang when none arrives."""
+    return await asyncio.wait_for(events.__anext__(), timeout=3)
+
+
 @pytest.mark.asyncio
 async def test_tool_call_and_result_produce_events_with_duration(adapter):
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
-    await events.__anext__()  # session_started
+    await _next_within(events)  # session_started
 
     client.push(
         AssistantMessage(
@@ -1020,22 +1026,114 @@ async def test_tool_call_and_result_produce_events_with_duration(adapter):
             model="claude",
         )
     )
-    call_event = await events.__anext__()
+    call_event = await _next_within(events)
     assert call_event.type == "tool_call"
     assert call_event.data["tool"] == "Read"
     assert call_event.data["tool_use_id"] == "tool-1"
 
+    # The SDK delivers a tool's result as a user-type message, not inside an assistant message.
+    client.push(
+        UserMessage(content=[ToolResultBlock(tool_use_id="tool-1", content="file contents", is_error=False)])
+    )
+    result_event = await _next_within(events)
+    assert result_event.type == "tool_result"
+    assert result_event.data["tool_use_id"] == "tool-1"
+    assert result_event.data["content"] == "file contents"
+    assert result_event.data["is_error"] is False
+    assert result_event.data["duration_ms"] is not None
+    assert result_event.data["duration_ms"] >= 0
+    assert "tool-1" not in adapter._sessions["s1"].tool_started_at
+
+
+@pytest.mark.asyncio
+async def test_error_result_in_a_user_message_keeps_the_error_flag(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(UserMessage(content=[ToolResultBlock(tool_use_id="tool-1", content="boom", is_error=True)]))
+    result_event = await _next_within(events)
+    assert result_event.type == "tool_result"
+    assert result_event.data["is_error"] is True
+
+
+@pytest.mark.asyncio
+async def test_result_for_an_unseen_call_has_no_duration(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(UserMessage(content=[ToolResultBlock(tool_use_id="never-seen", content="late", is_error=False)]))
+    result_event = await _next_within(events)
+    assert result_event.type == "tool_result"
+    assert result_event.data["tool_use_id"] == "never-seen"
+    assert result_event.data["duration_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_user_message_with_plain_text_emits_nothing(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(UserMessage(content="an echoed prompt"))
+    client.push(AssistantMessage(content=[TextBlock(text="after")], model="claude"))
+    next_event = await _next_within(events)
+    assert next_event.type == "assistant_message"
+    assert next_event.data["text"] == "after"
+
+
+@pytest.mark.asyncio
+async def test_results_in_a_user_message_each_emit_in_order(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
     client.push(
         AssistantMessage(
-            content=[ToolResultBlock(tool_use_id="tool-1", content="file contents", is_error=False)],
+            content=[
+                ToolUseBlock(id="a", name="Read", input={}),
+                ToolUseBlock(id="b", name="Read", input={}),
+            ],
             model="claude",
         )
     )
-    result_event = await events.__anext__()
+    await _next_within(events)
+    await _next_within(events)
+    client.push(
+        UserMessage(
+            content=[
+                ToolResultBlock(tool_use_id="b", content="two", is_error=False),
+                ToolResultBlock(tool_use_id="a", content="one", is_error=False),
+            ]
+        )
+    )
+    first = await _next_within(events)
+    second = await _next_within(events)
+    assert [first.data["tool_use_id"], second.data["tool_use_id"]] == ["b", "a"]
+    assert adapter._sessions["s1"].tool_started_at == {}
+
+
+@pytest.mark.asyncio
+async def test_result_inside_an_assistant_message_still_emits(adapter):
+    await adapter.connect("s1")
+    client = adapter._test_clients["latest"]
+    events = adapter.subscribe("s1")
+    await _next_within(events)  # session_started
+
+    client.push(
+        AssistantMessage(
+            content=[ToolResultBlock(tool_use_id="tool-2", content="inline", is_error=False)],
+            model="claude",
+        )
+    )
+    result_event = await _next_within(events)
     assert result_event.type == "tool_result"
-    assert result_event.data["tool_use_id"] == "tool-1"
-    assert result_event.data["duration_ms"] is not None
-    assert result_event.data["duration_ms"] >= 0
+    assert result_event.data["tool_use_id"] == "tool-2"
 
 
 @pytest.mark.asyncio
@@ -1046,22 +1144,18 @@ async def test_large_tool_result_content_is_truncated(adapter):
     await adapter.connect("s1")
     client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
-    await events.__anext__()  # session_started
+    await _next_within(events)  # session_started
 
     client.push(
         AssistantMessage(
             content=[ToolUseBlock(id="tool-1", name="Bash", input={"command": "pytest"})], model="claude"
         )
     )
-    await events.__anext__()  # tool_call
+    await _next_within(events)  # tool_call
 
     huge_output = "PASS\n" * 5000  # well over the truncation threshold
-    client.push(
-        AssistantMessage(
-            content=[ToolResultBlock(tool_use_id="tool-1", content=huge_output, is_error=False)], model="claude"
-        )
-    )
-    result_event = await events.__anext__()
+    client.push(UserMessage(content=[ToolResultBlock(tool_use_id="tool-1", content=huge_output, is_error=False)]))
+    result_event = await _next_within(events)
 
     assert len(result_event.data["content"]) < len(huge_output)
     assert "truncated" in result_event.data["content"]
