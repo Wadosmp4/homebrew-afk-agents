@@ -1,5 +1,6 @@
 import pytest
 
+from companion import rate_limit_estimator
 from companion.rate_limit_estimator import RateLimitEstimator
 
 
@@ -63,8 +64,8 @@ def test_record_turn_usage_sums_across_multiple_models_and_all_four_token_fields
     estimator.record_real_reading("five_hour", 0.20)
 
     # 100+50+25+25 + 100+100+0+0 = 400 tokens moved utilization by 0.10 ->
-    # 4,000 tokens per 1.0 utilization. Confirm via a further extrapolation.
-    estimator.record_turn_usage({"m": {"inputTokens": 400, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}})
+    # 4,000 tokens per 1.0 utilization. Confirm via a further extrapolation: the session's total is now 400 more.
+    estimator.record_turn_usage({"m": {"inputTokens": 800, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}})
     assert estimator.estimate("five_hour") == pytest.approx(0.30)
 
 
@@ -91,8 +92,8 @@ def test_record_task_usage_only_counts_the_delta_for_a_repeated_task_id():
 
     estimator.record_real_reading("five_hour", 0.13)
     # Only 300 total tokens ever attributed to task-1 (not 100 + 300 = 400)
-    # moved utilization by 0.03 -> 10,000 tokens per 1.0 utilization.
-    estimator.record_turn_usage({"m": {"inputTokens": 1000, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}})
+    # moved utilization by 0.03 -> 10,000 tokens per 1.0 utilization. The turn's total includes the task's 300.
+    estimator.record_turn_usage({"m": {"inputTokens": 1300, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}})
     assert estimator.estimate("five_hour") == pytest.approx(0.23)
 
 
@@ -142,7 +143,7 @@ def test_task_totals_dict_does_not_grow_past_its_bound():
     distinct task_id ever seen must not get a permanent entry - the dict
     is capped, evicting the oldest entries once it grows past the bound."""
     estimator = RateLimitEstimator()
-    cap = estimator._MAX_TRACKED_TASKS
+    cap = rate_limit_estimator._MAX_TRACKED
 
     for i in range(cap + 250):
         estimator.record_task_usage(f"task-{i}", {"total_tokens": 10})
@@ -163,3 +164,48 @@ def test_each_rate_limit_type_calibrates_independently():
     # seven_day never got a second reading - stays uncalibrated.
     assert set(estimator.calibrated_types()) == {"five_hour"}
     assert estimator.estimate("seven_day") is None
+
+
+def _total(tokens: int) -> dict:
+    return {"m": {"inputTokens": tokens, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}}
+
+
+def _calibrated(session_id: str = "s1") -> RateLimitEstimator:
+    """10,000 tokens to the full window, at 20% with that session's total standing at 1,000."""
+    estimator = RateLimitEstimator()
+    estimator.record_real_reading("five_hour", 0.10)
+    estimator.record_turn_usage(_total(1000), session_id=session_id)
+    estimator.record_real_reading("five_hour", 0.20)
+    return estimator
+
+
+def test_each_turn_adds_only_what_the_sessions_running_total_grew_by():
+    estimator = _calibrated()
+    seen = []
+    for total in (2000, 3000, 4000):
+        estimator.record_turn_usage(_total(total), session_id="s1")
+        seen.append(round(estimator.estimate("five_hour"), 2))
+    assert seen == [0.30, 0.40, 0.50]
+
+
+def test_a_subagents_tokens_are_not_counted_again_in_the_turns_total():
+    estimator = _calibrated()
+    estimator.record_task_usage("t1", {"total_tokens": 600}, session_id="s1")
+    assert estimator.estimate("five_hour") == pytest.approx(0.26)
+    estimator.record_turn_usage(_total(2000), session_id="s1")
+    assert estimator.estimate("five_hour") == pytest.approx(0.30)
+
+
+def test_two_sessions_totals_are_kept_apart():
+    estimator = _calibrated()
+    estimator.record_turn_usage(_total(500), session_id="s2")
+    estimator.record_turn_usage(_total(1500), session_id="s1")
+    assert estimator.estimate("five_hour") == pytest.approx(0.30)
+
+
+def test_a_resumed_sessions_first_total_is_where_counting_starts():
+    estimator = _calibrated()
+    estimator.record_turn_usage(_total(900_000), session_id="s2", resumed=True)
+    assert estimator.estimate("five_hour") == pytest.approx(0.20)
+    estimator.record_turn_usage(_total(901_000), session_id="s2", resumed=True)
+    assert estimator.estimate("five_hour") == pytest.approx(0.30)

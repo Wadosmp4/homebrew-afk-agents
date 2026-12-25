@@ -53,6 +53,12 @@ class UnsupportedOperation:
     reason: str
 
 
+def release_subscribers(session: Any) -> None:
+    """Ends the subscriptions to a session that another one is about to replace under the same id. The daemon forwards
+    each id once, so a subscription left waiting on the old one would keep the new one's events from ever being sent."""
+    session.events.put_nowait(None)
+
+
 async def drain_session_events(session: Any) -> AsyncIterator[Event]:
     """Shared body for every adapter's `subscribe()` - each adapter's own
     `subscribe` delegates here (`async for event in drain_session_events(session):
@@ -81,10 +87,15 @@ async def drain_session_events(session: Any) -> AsyncIterator[Event]:
     turn into an unbounded wait."""
     while True:
         event = await session.events.get()
+        if event is None:
+            return  # see `release_subscribers`
         yield event
         if event.type in ("session_ended", "error"):
             while not session.events.empty():
-                yield session.events.get_nowait()
+                queued = session.events.get_nowait()
+                if queued is None:
+                    return
+                yield queued
             return
 
 

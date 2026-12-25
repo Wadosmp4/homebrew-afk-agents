@@ -16,14 +16,14 @@ from __future__ import annotations
 
 import os
 import shutil
-import sys
 import tempfile
 
 import pytest
 
 import companion.config as config_module
 import companion.daemon as daemon_module
-from companion import secret_store
+from companion import projects, secret_store
+from companion.adapters import observe_adapter
 from relay.settings import RelaySettings
 
 
@@ -39,15 +39,16 @@ REAL_FOLDER = os.path.expanduser("~/.config/afk-agents")
 def _nothing_in_the_real_folder(monkeypatch):
     """A daemon that is not told where its files go uses the folder of the companion installed on this machine. Its
     status and hook sockets are removed and made anew by whoever starts, so a test daemon would silently cut off the
-    real one. Every such default is moved for the test, to a short path because a socket's may only be about 100
-    characters."""
+    real one. The defaults a daemon falls back to are moved for the test, to a short path because a socket's may only
+    be about 100 characters."""
     folder = tempfile.mkdtemp(prefix="afk-", dir="/tmp")
-    for name, module in list(sys.modules.items()):
-        if name != "companion" and not name.startswith("companion.") or name.startswith("companion.tests"):
-            continue
-        for attribute, value in list(vars(module).items()):
-            if isinstance(value, str) and value.startswith(REAL_FOLDER + os.sep) and attribute != "DEFAULT_CONFIG_PATH":
-                monkeypatch.setattr(module, attribute, folder + value[len(REAL_FOLDER):])
+    for module, name in (
+        (daemon_module, "DEFAULT_STATUS_SOCKET_PATH"),
+        (daemon_module, "DEFAULT_SESSION_REGISTRY_PATH"),
+        (observe_adapter, "DEFAULT_SOCKET_PATH"),
+        (projects, "DEFAULT_RECENTS_PATH"),
+    ):
+        monkeypatch.setattr(module, name, os.path.join(folder, os.path.basename(getattr(module, name))))
     yield
     shutil.rmtree(folder, ignore_errors=True)
 

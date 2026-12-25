@@ -134,17 +134,17 @@ async def handle_read_session_history(
     if await _withheld(ctx, session_id):
         await _send_history(ctx, ws, session_id, [], withheld=True, requester=requester)
         return
-    events = await asyncio.to_thread(history.read_session_history, session_id)
-    events = events if events is not None else []
     # One page: `limit` events, after leaving out the `skip` newest ones the phone already has, so a long transcript
     # arrives as several small sealed frames and never as one large one that holds up the phone's scrolling. The
     # reply says whether older events remain, and echoes `skip` so a phone can tell this computer pages that way.
     page = _page_limit(limit)
     skipped = _page_skip(skip)
-    end = max(0, len(events) - skipped)
-    start = max(0, end - page) if page is not None else 0
-    partial = start > 0
-    events = events[start:end]
+    if page is not None:
+        events, partial = await asyncio.to_thread(history.read_history_page, session_id, limit=page, skip=skipped)
+    else:
+        events, partial = await asyncio.to_thread(history.read_session_history, session_id), False
+        events = events[: max(0, len(events) - skipped)] if events else events
+    events = events if events is not None else []
     # Sent straight over the websocket, not through the daemon's _send_event, so it needs its own redaction.
     redacted_events = _redact_secrets(events, ctx._secret_values())
     await _send_history(

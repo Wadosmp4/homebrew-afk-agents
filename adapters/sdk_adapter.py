@@ -61,7 +61,7 @@ from ..attachments import (
 from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
 from ..session_registry import DEFAULT_SESSION_REGISTRY_PATH
-from .base import cancel_and_wait, drain_session_events
+from .base import cancel_and_wait, drain_session_events, release_subscribers
 from .events import Event, EventSequencer, truncate_tool_result_content
 
 logger = logging.getLogger(__name__)
@@ -216,6 +216,8 @@ class SDKAdapter:
         resolved_cwd = os.path.realpath(cwd) if cwd else self._default_cwd
         session.cwd = resolved_cwd  # U10 (R16): the git-status scope
         self._sessions[session_id] = session
+        if existing is not None:
+            release_subscribers(existing)
         # `model=None`/`permission_mode=None` both leave ClaudeAgentOptions'
         # own default (whatever the bundled CLI resolves on its own)
         # untouched - the phone's model/permission-mode pickers only
@@ -276,6 +278,8 @@ class SDKAdapter:
         )
         session.client = self._client_factory(options)
         session.on_cli_too_old = lambda: self._release_old_cli(session)
+        session.on_crashed = lambda: self._in_background(self._stop_client(session))
+        session.resumed = resume is not None
 
         await session.client.connect(session.prompt_stream())
         # Code-review fix (P3, narrow race): a concurrently-dispatched
@@ -522,9 +526,17 @@ class SDKAdapter:
         further message would fail the same way. With it gone the next message resumes the session from its
         transcript (daemon._try_resume_sdk_session) in a new process, which runs whatever `claude` is installed
         by then."""
-        task = asyncio.create_task(self._drop_old_cli(session))
+        self._in_background(self._drop_old_cli(session))
+
+    def _in_background(self, work: Any) -> None:
+        task = asyncio.create_task(work)
         self._release_tasks.add(task)
         task.add_done_callback(self._release_tasks.discard)
+
+    @staticmethod
+    async def _stop_client(session: "_Session") -> None:
+        with contextlib.suppress(Exception):
+            await session.client.disconnect()
 
     async def _drop_old_cli(self, session: "_Session") -> None:
         if self._sessions.get(session.session_id) is not session:
@@ -533,6 +545,7 @@ class SDKAdapter:
         for request_id in list(session.pending):
             session.resolve_permission(request_id, "deny", "Claude Code was too old to go on with this")
         session.retire()
+        release_subscribers(session)
         await cancel_and_wait(session.reader_task)
         await cancel_and_wait(session.context_task)
         with contextlib.suppress(Exception):
@@ -676,6 +689,12 @@ class _Session:
         # Called once when a turn fails because the CLI under this session is too old, so the adapter can let go
         # of that process (see SDKAdapter._release_old_cli).
         self.on_cli_too_old: Optional[Callable[[], None]] = None
+        # Called when reading from the CLI failed, so the adapter can stop a process that may still be running.
+        self.on_crashed: Optional[Callable[[], None]] = None
+        # Whether this process took over an earlier conversation: its token totals then start from that one's.
+        self.resumed = False
+        # The whole percents last sent as estimates, by window.
+        self.sent_estimates: dict[str, int] = {}
 
     def retire(self) -> None:
         """Stops this session's own bookkeeping without announcing that it ended: its conversation goes on, in a
@@ -772,7 +791,14 @@ class _Session:
         self.emit(
             "permission_request", request_id=request_id, tool=tool_name, input=tool_input, rule_eligible=rule_eligible
         )
-        return await future
+        try:
+            return await future
+        except asyncio.CancelledError:
+            # Claude took the question back (it gave up on that tool call), so the card on the phone goes too.
+            if self.pending.pop(request_id, None) is not None:
+                self.pending_details.pop(request_id, None)
+                self.emit("permission_resolved", request_id=request_id, decision="deny", message="No longer needed")
+            raise
 
     # -- send_to_phone ------------------------------------------------------------------------------------------
 
@@ -883,6 +909,8 @@ class _Session:
         self.pending_details.pop(request_id, None)
         if future is None:
             raise KeyError(f"no pending permission request: {request_id}")
+        if future.done():
+            return  # taken back a moment ago; `_ask` says so
         future.set_result((decision, message))
         # U1 (connection-resilience plan): the one call site every
         # resolution path shares - respond_to_permission and interrupt()'s
@@ -902,6 +930,8 @@ class _Session:
             raise
         except Exception as exc:  # SDK/subprocess crash - surface, don't go quiet
             logger.warning("SDK-owned session %s crashed: %s", self.session_id, exc)
+            for request_id in list(self.pending):
+                self.resolve_permission(request_id, "deny", "Claude Code stopped before this was answered")
             self.emit("error", message=str(exc))
             # Code-review fix (P1): previously only the normal-completion
             # path below called self.end("completed") - this branch left
@@ -913,6 +943,8 @@ class _Session:
             # disconnect()'s own "disconnected") so a durable session_ended
             # event still records how this session actually stopped.
             self.end("crashed")
+            if self.on_crashed is not None:
+                self.on_crashed()
 
     async def _emit_context_usage(self) -> None:
         """Polled once when the session connects and once per completed turn (ResultMessage), not on every
@@ -1016,7 +1048,9 @@ class _Session:
             # regardless of is_error - a failed turn still spent tokens
             # getting there. See rate_limit_estimator.py's own docstring
             # for why this exists.
-            self.rate_limit_estimator.record_turn_usage(message.model_usage)
+            self.rate_limit_estimator.record_turn_usage(
+                message.model_usage, session_id=self.session_id, resumed=self.resumed
+            )
             self._emit_rate_limit_estimates()
         elif isinstance(message, RateLimitEvent):
             self._handle_rate_limit(message)
@@ -1056,7 +1090,9 @@ class _Session:
             # when a token-hungry subagent's usage would otherwise go
             # unnoticed until it finally finishes - record and re-estimate
             # here too, not only at the notification below.
-            self.rate_limit_estimator.record_task_usage(message.task_id, message.usage)
+            self.rate_limit_estimator.record_task_usage(
+                message.task_id, message.usage, session_id=self.session_id
+            )
             self._emit_rate_limit_estimates()
         elif isinstance(message, TaskUpdatedMessage):
             self.emit(
@@ -1088,7 +1124,9 @@ class _Session:
             # Bug fix (user report): this task's final usage total - see
             # record_task_usage's own docstring for why only the delta
             # since the last progress tick (if any) actually gets added.
-            self.rate_limit_estimator.record_task_usage(message.task_id, message.usage)
+            self.rate_limit_estimator.record_task_usage(
+                message.task_id, message.usage, session_id=self.session_id
+            )
             self._emit_rate_limit_estimates()
 
     def _emit_rate_limit_estimates(self) -> None:
@@ -1103,6 +1141,11 @@ class _Session:
             utilization = self.rate_limit_estimator.estimate(rate_limit_type)
             if utilization is None:
                 continue
+            # The phone shows whole percents, and every event stored pushes an older one out of the session's window.
+            percent = round(utilization * 100)
+            if self.sent_estimates.get(rate_limit_type) == percent:
+                continue
+            self.sent_estimates[rate_limit_type] = percent
             self.emit("rate_limit_estimate", rate_limit_type=rate_limit_type, utilization=utilization)
 
     def _handle_rate_limit(self, message: RateLimitEvent) -> None:
@@ -1135,6 +1178,7 @@ class _Session:
         # CLI's own payload - nothing to calibrate for a window we don't
         # even know the identity of.
         if info.rate_limit_type is not None:
+            self.sent_estimates.pop(info.rate_limit_type, None)
             self.rate_limit_estimator.record_real_reading(info.rate_limit_type, info.utilization)
 
     def _handle_tool_result(self, block: ToolResultBlock) -> None:

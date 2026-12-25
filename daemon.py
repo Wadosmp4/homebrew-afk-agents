@@ -473,6 +473,10 @@ class CompanionDaemon:
                         await self._stop_event.wait()
                     else:
                         logger.info("companion connection lost/failed: %s", exc)
+                except Exception:
+                    # Leaving this loop ends the daemon, and with it every Claude session it runs. No fault in
+                    # serving one connection is worth that.
+                    logger.exception("serving the relay connection failed - connecting again")
                 if self._stop_event.is_set():
                     break
                 self.state = "reconnecting"
@@ -500,8 +504,13 @@ class CompanionDaemon:
         self._last_close_code = None
         # A connection that went quiet without closing (the Mac woke from sleep, a network change) is noticed within about
         # twenty seconds, not forty, so events are not sent into it for long.
+        # `close_timeout` is waited out twice on such a connection, for an answer that cannot come.
         async with websockets.connect(
-            self.config.relay_url, max_size=RELAY_MESSAGE_MAX_BYTES, ping_interval=10, ping_timeout=10
+            self.config.relay_url,
+            max_size=RELAY_MESSAGE_MAX_BYTES,
+            ping_interval=10,
+            ping_timeout=10,
+            close_timeout=1,
         ) as ws:
             try:
                 await self._authenticate_and_serve(ws)
@@ -538,7 +547,13 @@ class CompanionDaemon:
         # On every connection: a key made while a grant could not be delivered reaches the phones now.
         await link.send_grants()
         while not self._stop_event.is_set():
-            if self.keyring is not None and self.keyring.rotate_if_due():
+            try:
+                due = self.keyring is not None and self.keyring.rotate_if_due()
+            except (SecretStoreError, sqlite3.Error, OSError) as exc:
+                # A locked Keychain or a full disk. The current key goes on working until the next look.
+                logger.warning("could not renew the event key: %s", type(exc).__name__)
+                due = False
+            if due:
                 await link.send_grants()
             await self._sleep_or_stop(KEY_ROTATION_CHECK_SECONDS)
 
@@ -675,7 +690,13 @@ class CompanionDaemon:
                     continue
                 # In a running daemon this is always the sealed link; unit tests drive the loop with a plain socket.
                 if isinstance(ws, SealedLink):
-                    message = await ws.receive(message)
+                    try:
+                        message = await ws.receive(message)
+                    except (SecretStoreError, sqlite3.Error, OSError) as exc:
+                        # Opening a command records its id, so that it can never run twice. One that cannot be
+                        # recorded (a full disk, a locked file) is not run, and the rest go on.
+                        logger.error("dropping a message that could not be recorded: %s", type(exc).__name__)
+                        continue
                     if message is None:
                         continue
                 kind = message.get("type")
@@ -861,11 +882,13 @@ class CompanionDaemon:
         not good enough, so a resume is tried before falling back to it; for the rest, resume is the fallback."""
         if kind in _RESUME_WORTHY_ACTION_KINDS:
             adapter = self._adapter_for(session_id, include_observed=False)
-            if adapter is None:
-                adapter = await self._try_resume_sdk_session(session_id)
-            if adapter is None:
-                adapter = self._adapter_for(session_id)
-            return adapter
+            if adapter is not None and adapter.is_active(session_id) is not False:
+                return adapter
+            # None has it, or the one that does lost its process, where a message would wait for ever.
+            resumed = await self._try_resume_sdk_session(session_id)
+            if resumed is not None or adapter is not None:
+                return resumed
+            return self._adapter_for(session_id)
         adapter = self._adapter_for(session_id)
         if adapter is None:
             adapter = await self._try_resume_sdk_session(session_id)
@@ -1014,7 +1037,8 @@ class CompanionDaemon:
         `len()`) is what keeps this count from overstating how many
         sessions an upgrade could actually disrupt."""
         sessions = await self._gather_active_sessions()
-        return sum(1 for session in sessions if session["active"])
+        # An observed session runs in its own terminal or app, and goes on there whatever happens to this daemon.
+        return sum(1 for session in sessions if session["active"] and session["mode"] == "sdk_owned")
 
     async def _persist_sdk_session_registry(
         self, session_id: str, *, model: Optional[str] = None, permission_mode: Optional[str] = None
@@ -1198,12 +1222,14 @@ class CompanionDaemon:
             authoritative_ids = set(self.sdk_adapter.discover_sessions()) | set(self.codex_adapter.discover_sessions())
             for adapter in self.adapters:
                 for session_id in adapter.discover_sessions():
-                    if (
-                        adapter is not self.observe_adapter
-                        and session_id in authoritative_ids
-                        and self._forwarding_adapter.get(session_id) is self.observe_adapter
-                    ):
-                        await self._reclaim_forwarder(session_id)
+                    if session_id in authoritative_ids:
+                        if adapter is self.observe_adapter:
+                            # The same conversation, read from its transcript as well: kept, it would wait in memory
+                            # and be sent a second time when the session ends.
+                            adapter.forget(session_id)
+                            continue
+                        if self._forwarding_adapter.get(session_id) is self.observe_adapter:
+                            await self._reclaim_forwarder(session_id)
                     self._spawn_forwarder(ws, adapter, session_id)
 
     async def _reclaim_forwarder(self, session_id: str) -> None:
@@ -1237,7 +1263,12 @@ class CompanionDaemon:
                 # Every way a Claude session stops (end, interrupt, disconnect, a crash, the stream ending) emits
                 # session_ended, so this is where the registry learns it, whichever path got there. Observed
                 # sessions have no registry row.
-                if adapter is self.sdk_adapter and event.type == "session_ended":
+                # A crash is not an end: the conversation is on disk, and the next message for it resumes it.
+                if (
+                    adapter is self.sdk_adapter
+                    and event.type == "session_ended"
+                    and event.data.get("reason") != "crashed"
+                ):
                     async with self._session_registry_lock:
                         await asyncio.to_thread(
                             session_registry.mark_session_ended, session_id, self.session_registry_path

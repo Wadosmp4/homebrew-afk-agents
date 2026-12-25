@@ -5,7 +5,7 @@ import asyncio
 import os
 
 from companion import daemon as daemon_module
-from companion import projects, session_registry
+from companion import projects
 from companion.adapters import observe_adapter
 from companion.config import CompanionConfig
 from companion.daemon import CompanionDaemon
@@ -16,7 +16,6 @@ def test_no_default_path_is_the_installed_companions():
     for path in (
         daemon_module.DEFAULT_STATUS_SOCKET_PATH,
         daemon_module.DEFAULT_SESSION_REGISTRY_PATH,
-        session_registry.DEFAULT_SESSION_REGISTRY_PATH,
         projects.DEFAULT_RECENTS_PATH,
         observe_adapter.DEFAULT_SOCKET_PATH,
     ):

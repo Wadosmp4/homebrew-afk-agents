@@ -249,6 +249,24 @@ def truncate_tool_result_content(content: Any) -> Any:
     return content
 
 
+# A tool call's input can hold a whole file (a Write) or a long diff.
+MAX_TOOL_INPUT_TEXT_CHARS = 8192
+
+
+def shorten_tool_input(value: Any) -> Any:
+    """A tool call's input as the feed shows it: each text in it cut to what a phone can use. Never for a permission
+    request, where the user has to see all of what they approve."""
+    if isinstance(value, str):
+        if len(value) <= MAX_TOOL_INPUT_TEXT_CHARS:
+            return value
+        return value[:MAX_TOOL_INPUT_TEXT_CHARS] + f"\n… [shortened, {len(value)} chars total]"
+    if isinstance(value, list):
+        return [shorten_tool_input(item) for item in value]
+    if isinstance(value, dict):
+        return {key: shorten_tool_input(item) for key, item in value.items()}
+    return value
+
+
 def _truncate_text(text: str) -> str:
     if len(text) <= MAX_TOOL_RESULT_CONTENT_CHARS:
         return text

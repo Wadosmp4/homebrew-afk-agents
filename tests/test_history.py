@@ -543,3 +543,43 @@ def test_recent_events_skips_broken_lines_and_is_none_without_a_transcript(tmp_p
     assert _texts(read_recent_events("s", str(tmp_path))) == ["ok"]
     assert read_recent_events("missing", str(tmp_path)) is None
     assert read_recent_events("../s", str(tmp_path)) is None
+
+
+def _long_transcript(tmp_path, count: int, padding: int = 0) -> list[dict]:
+    folder = tmp_path / "-repo"
+    folder.mkdir()
+    _write_transcript(folder / "long.jsonl", [_said(f"m{n} " + "x" * padding) for n in range(count)])
+    return history.read_session_history("long", str(tmp_path))
+
+
+def test_pages_of_history_join_up_to_the_whole(tmp_path):
+    whole = _long_transcript(tmp_path, 730)
+    pages, skip, older = [], 0, True
+    while older:
+        page, older = history.read_history_page("long", str(tmp_path), limit=150, skip=skip)
+        pages = page + pages
+        skip += len(page)
+    assert pages == whole
+    assert history.read_history_page("long", str(tmp_path), limit=150, skip=730) == ([], False)
+
+
+def test_the_first_page_of_a_long_session_reads_only_its_end(tmp_path, monkeypatch):
+    whole = _long_transcript(tmp_path, 1500, padding=3000)  # about 4.5 MB
+
+    def read_whole(*_args, **_kwargs):
+        raise AssertionError("the whole transcript was read")
+
+    monkeypatch.setattr(history, "read_session_history", read_whole)
+    page, older = history.read_history_page("long", str(tmp_path), limit=150, skip=0)
+    assert older and page == whole[-150:]
+
+
+def test_a_page_past_the_cap_ends_with_the_note_that_there_was_more(tmp_path):
+    whole = _long_transcript(tmp_path, 2100)
+    page, older = history.read_history_page("long", str(tmp_path), limit=150, skip=1900)
+    assert not older
+    assert page == whole[:101] and "truncated" in page[0]["data"]["message"].lower()
+
+
+def test_a_page_of_an_unknown_session_is_none(tmp_path):
+    assert history.read_history_page("nope", str(tmp_path), limit=10, skip=0) == (None, False)

@@ -1391,3 +1391,21 @@ async def test_text_only_send_message_still_turns_with_a_single_text_input(adapt
     user_event = await asyncio.wait_for(events.__anext__(), timeout=1)
     assert user_event.data == {"text": "hello"}
     assert adapter._test_clients["latest"].threads[0].turn_inputs == [TextInput(text="hello")]
+
+
+@pytest.mark.asyncio
+async def test_a_huge_output_reaches_the_phone_shortened(adapter):
+    await adapter.connect("s1", cwd="/repo")
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+    await adapter.send_message("s1", "print it")
+    await events.__anext__()  # user_message
+    turn_handle = adapter._test_clients["latest"].threads[0].turns[0]
+    item = CommandExecutionThreadItem(
+        id="item-1", command="cat big", commandActions=[], cwd="/repo", status=CommandExecutionStatus.completed,
+        type="commandExecution", aggregatedOutput="x" * 1_000_000,
+    )
+    turn_handle.push(ItemCompletedNotification(item=ThreadItem(item), completedAtMs=0, threadId="t1", turnId="turn-1"))
+    result = await asyncio.wait_for(events.__anext__(), timeout=1)
+    assert result.type == "tool_result"
+    assert len(result.data["content"]) < 10_000 and "truncated" in result.data["content"]

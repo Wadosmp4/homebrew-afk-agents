@@ -50,7 +50,13 @@ from .. import auto_approve as approval_policy
 from .. import permission_rules
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
-from .events import TRANSIENT_EVENT_TYPES, Event, EventSequencer, truncate_tool_result_content
+from .events import (
+    TRANSIENT_EVENT_TYPES,
+    Event,
+    EventSequencer,
+    shorten_tool_input,
+    truncate_tool_result_content,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +67,13 @@ DEFAULT_CODEX_SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
 DEFAULT_SOCKET_PATH = os.path.expanduser("~/.config/afk-agents/hooks.sock")
 DEFAULT_WATCH_POLL_INTERVAL = 1.0
 DEFAULT_TAIL_POLL_INTERVAL = 0.5
+# A transcript nobody has written to for a while is looked at this many times less often.
+QUIET_AFTER_SECONDS = 10 * 60
+QUIET_POLL_FACTOR = 4
+# How much of a transcript is read before other work gets a turn: a large file can appear whole (a forked session).
+TAIL_READ_BYTES = 1024 * 1024
+# How often transcripts too old to watch are looked at for new activity.
+DEFAULT_STALE_CHECK_INTERVAL = 10.0
 # Safeguards for pointing this at the real ~/.claude/projects, which can
 # hold months of history across every project ever touched - without
 # these, watching it reproduces the CPU-storm incident (tailing dozens of
@@ -129,6 +142,7 @@ class ObserveAdapter:
         auto_approve: bool = False,
         codex_sessions_dir: Optional[str] = None,
         permission_rules_path: Optional[str] = None,
+        stale_check_interval: float = DEFAULT_STALE_CHECK_INTERVAL,
     ):
         self.projects_dir = Path(projects_dir or DEFAULT_PROJECTS_DIR)
         # Where "always allow in this project" rules are kept; None turns rule matching off.
@@ -152,6 +166,12 @@ class ObserveAdapter:
         # Transcripts waiting for a free place, each with whether it already existed when the daemon started (so its
         # old content is skipped, not replayed as new, when it is finally watched).
         self._turned_away_for_cap: dict[Path, bool] = {}
+        # Transcripts too old to watch, each with its size when that was decided. Someone may go on with yesterday's
+        # session, and what they then write starts there.
+        self._stale: dict[Path, int] = {}
+        self._resume_at: dict[Path, int] = {}
+        self._stale_check_interval = stale_check_interval
+        self._next_stale_check = 0.0
         self._server: Optional[asyncio.AbstractServer] = None
         self._watch_task: Optional[asyncio.Task] = None
         # True only for the very first watch-loop pass: a file discovered
@@ -163,6 +183,12 @@ class ObserveAdapter:
 
     def discover_sessions(self) -> list[str]:
         return list(self._sessions)
+
+    def forget(self, session_id: str) -> None:
+        """Stops watching a session another adapter runs. Its transcript stays known, so it is not found again."""
+        session = self._sessions.pop(session_id, None)
+        if session is not None and session.tail_task is not None:
+            session.tail_task.cancel()
 
     def get_required_entrypoints(self) -> frozenset[str]:
         return self._required_entrypoints
@@ -430,10 +456,13 @@ class ObserveAdapter:
                 # (agent "codex", one directory level deeper for the
                 # YYYY/MM/DD nesting) - run through the same discover/dedup/
                 # cap/stale/tail pipeline below, just tagged by source.
-                candidates = await asyncio.to_thread(self._list_candidate_transcripts)
+                if time.monotonic() >= self._next_stale_check:
+                    self._next_stale_check = time.monotonic() + self._stale_check_interval
+                    for path in await asyncio.to_thread(self._woken_transcripts):
+                        self._resume_at[path] = self._stale.pop(path)
+                        self._known_transcripts.discard(path)
+                candidates = await asyncio.to_thread(self._new_transcripts)
                 for path, agent in candidates:
-                    if path in self._known_transcripts:
-                        continue
                     # Capped per agent (not against one shared total) so a burst of transcripts from one root can't
                     # consume the whole budget and starve the other's discovery - each agent gets the same ceiling.
                     # A transcript turned away for the cap is not remembered: it is looked at again on the next poll,
@@ -457,7 +486,9 @@ class ObserveAdapter:
                         self._known_transcripts.add(path)
                     if skip_reason is not None:
                         continue
-                    self._start_watching_transcript(path, agent, skip_existing_content=existed_at_startup)
+                    self._start_watching_transcript(
+                        path, agent, skip_existing_content=existed_at_startup, resume_at=self._resume_at.pop(path, None)
+                    )
                 self._initial_scan_done = True
             except asyncio.CancelledError:
                 raise
@@ -473,6 +504,29 @@ class ObserveAdapter:
                 # loop survives and keeps polling.
                 logger.warning("session discovery scan failed, will retry next poll: %s", exc)
             await asyncio.sleep(self._watch_poll_interval)
+
+    def _new_transcripts(self) -> list[tuple[Path, str]]:
+        """The candidates not decided on yet, latest written first: with more recent sessions than places, those are
+        the ones someone is looking for."""
+
+        def written_at(candidate: tuple[Path, str]) -> float:
+            try:
+                return candidate[0].stat().st_mtime
+            except OSError:
+                return 0.0
+
+        new = [c for c in self._list_candidate_transcripts() if c[0] not in self._known_transcripts]
+        return sorted(new, key=written_at, reverse=True) if len(new) > 1 else new
+
+    def _woken_transcripts(self) -> list[Path]:
+        """Those passed over as too old that have been written to since. Blocking, like the scan."""
+        fresh_after = time.time() - self._stale_after_seconds
+        woken = []
+        for path in list(self._stale):
+            with contextlib.suppress(OSError):
+                if path.stat().st_mtime > fresh_after:
+                    woken.append(path)
+        return woken
 
     def _list_candidate_transcripts(self) -> list[tuple[Path, str]]:
         """The synchronous glob half of the watch loop, run off the event
@@ -519,10 +573,11 @@ class ObserveAdapter:
         eligible, else a short skip reason (unused beyond truthiness
         today, but named for whoever adds logging here next)."""
         try:
-            mtime = path.stat().st_mtime
+            info = path.stat()
         except OSError:
             return "unreadable"
-        if time.time() - mtime > self._stale_after_seconds:
+        if time.time() - info.st_mtime > self._stale_after_seconds:
+            self._stale[path] = info.st_size
             return "stale"  # old history, not a live/recent session
         # required_entrypoints (KNOWN_ENTRYPOINTS) is a Claude Code-only
         # concept - see the module-level comment on KNOWN_ENTRYPOINTS - a
@@ -537,12 +592,14 @@ class ObserveAdapter:
                 return "entrypoint-mismatch"  # not written by a client the user chose to see
         return None
 
-    def _start_watching_transcript(self, path: Path, agent: str = "claude", *, skip_existing_content: bool) -> None:
+    def _start_watching_transcript(
+        self, path: Path, agent: str = "claude", *, skip_existing_content: bool, resume_at: Optional[int] = None
+    ) -> None:
         session_id = path.stem
         session = self._get_or_create(session_id, agent=agent)
         session.start()
-        initial_offset = 0
-        if skip_existing_content:
+        initial_offset = resume_at or 0
+        if skip_existing_content and resume_at is None:
             # Only for files that already existed at startup - they can
             # hold megabytes of real history from before this daemon ran,
             # and reading/emitting all of that as if it just happened is
@@ -556,22 +613,30 @@ class ObserveAdapter:
         session.tail_task = asyncio.create_task(self._tail_file(path, session, initial_offset))
 
     async def _tail_file(self, path: Path, session: "_ObserveSession", offset: int = 0) -> None:
-        pending = b""
+        pending = bytearray()
         try:
             while True:
                 with open(path, "rb") as f:
                     f.seek(offset)
-                    chunk = f.read()
-                if chunk:
-                    offset += len(chunk)
-                    pending += chunk
-                    while b"\n" in pending:
-                        line, pending = pending.split(b"\n", 1)
+                    chunk = f.read(TAIL_READ_BYTES)
+                offset += len(chunk)
+                pending += chunk
+                if b"\n" in chunk:
+                    *lines, rest = bytes(pending).split(b"\n")
+                    pending = bytearray(rest)
+                    for line in lines:
                         if line.strip():
                             self._normalize_line(session, line)
-                await asyncio.sleep(self._tail_poll_interval)
+                if len(chunk) == TAIL_READ_BYTES:
+                    await asyncio.sleep(0)
+                    continue
+                quiet = time.time() - session.last_activity > QUIET_AFTER_SECONDS
+                await asyncio.sleep(self._tail_poll_interval * (QUIET_POLL_FACTOR if quiet else 1))
         except asyncio.CancelledError:
             raise
+        except FileNotFoundError:
+            # Its owner deleted it. Nothing went wrong, so nobody is notified.
+            session.end("disconnected")
         except Exception as exc:  # pragma: no cover - defensive, mirrors U3's crash handling
             logger.warning("transcript tail for %s failed: %s", session.session_id, exc)
             session.emit("error", message=str(exc))
@@ -617,7 +682,7 @@ class ObserveAdapter:
                     session.announced_from_transcript = False
                     if entry_timestamp:
                         session.tool_started_at[block["id"]] = entry_timestamp
-                    session.emit("tool_call", tool_use_id=block["id"], tool=block["name"], input=block.get("input"))
+                    session.emit("tool_call", tool_use_id=block["id"], tool=block["name"], input=shorten_tool_input(block.get("input")))
             # The transcript says when a turn is over: its last assistant entry carries stop_reason "end_turn".
             # Without this, a session watched without the Stop hook never reports the end of a turn, and the phone
             # reads it as working for ever.
@@ -699,7 +764,7 @@ class ObserveAdapter:
                 "tool_call",
                 tool_use_id=call_id,
                 tool=payload.get("name"),
-                input=payload.get("arguments"),
+                input=shorten_tool_input(payload.get("arguments")),
             )
         elif item_type == "function_call_output":
             call_id = payload.get("call_id")

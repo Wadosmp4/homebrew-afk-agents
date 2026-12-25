@@ -50,22 +50,18 @@ class _WindowEstimate:
     tokens_per_utilization: Optional[float] = None
 
 
-class RateLimitEstimator:
-    # code-review finding (P3): a daemon-lifetime singleton (see this
-    # module's own docstring) means every distinct task_id ever seen would
-    # otherwise get a permanent dict entry with nothing to prune it, however
-    # long the process runs. A generous, fixed cap is the least invasive
-    # fix available here - this class has no signal at all for "this
-    # task's session has ended" (that's tracked elsewhere, per-adapter, not
-    # threaded through record_task_usage's call sites), so eviction is
-    # FIFO by first-seen order rather than anything session-aware. Losing
-    # an old, still-active task's running total this way would make its
-    # very next reading look like a brand-new task (delta = its full total
-    # rather than just the increment) - a one-time, small over-count for a
-    # metric that's explicitly an approximation already (see this module's
-    # own docstring), not a correctness issue worth a heavier mechanism.
-    _MAX_TRACKED_TASKS = 1000
+# Tasks and sessions whose totals are kept. Nothing here says when one is over, so the first seen go first; one that
+# is still running then counts its whole total once more, a small error in what is an approximation anyway.
+_MAX_TRACKED = 1000
 
+
+def _remember(totals: dict[str, int], key: str, value: int) -> None:
+    totals[key] = value
+    if len(totals) > _MAX_TRACKED:
+        del totals[next(iter(totals))]
+
+
+class RateLimitEstimator:
     def __init__(self) -> None:
         self._cumulative_tokens = 0
         self._windows: dict[str, _WindowEstimate] = {}
@@ -74,26 +70,37 @@ class RateLimitEstimator:
         # contributes only its own delta - TaskUsage.total_tokens is each
         # task's own running total, not an increment since the last one.
         self._task_totals: dict[str, int] = {}
+        # session_id -> the running total its last turn reported, and the tokens its tasks have added since.
+        self._session_totals: dict[str, int] = {}
+        self._counted_from_tasks: dict[str, int] = {}
 
-    def record_turn_usage(self, model_usage: Optional[dict[str, Any]]) -> None:
-        """ResultMessage.model_usage: keyed by model name, each a
-        claude_agent_sdk.ModelUsage dict - per-turn (this ResultMessage's
-        own completed turn), not cumulative for the session, so every call
-        adds directly to the running counter. None on a CLI/SDK version
-        that doesn't report it (or a test double) is a no-op, not an
-        error - an estimate that can't advance for a given turn is exactly
-        as honest as this class gets when the input data isn't there."""
+    def record_turn_usage(
+        self, model_usage: Optional[dict[str, Any]], *, session_id: str = "", resumed: bool = False
+    ) -> None:
+        """ResultMessage.model_usage: keyed by model name, each a claude_agent_sdk.ModelUsage dict. Each turn reports
+        the session's running total, subagents included, so only what it grew by is added, less what
+        `record_task_usage` already counted of it. `resumed`: the total may carry on from an earlier process, so the
+        first one is only where counting starts. None (a CLI that does not report it) is a no-op: an estimate that
+        can't advance for a given turn is exactly as honest as this class gets when the input data isn't there."""
         if not model_usage:
             return
-        for entry in model_usage.values():
-            self._cumulative_tokens += (
-                (entry.get("inputTokens") or 0)
-                + (entry.get("outputTokens") or 0)
-                + (entry.get("cacheReadInputTokens") or 0)
-                + (entry.get("cacheCreationInputTokens") or 0)
-            )
+        total = sum(
+            (entry.get("inputTokens") or 0)
+            + (entry.get("outputTokens") or 0)
+            + (entry.get("cacheReadInputTokens") or 0)
+            + (entry.get("cacheCreationInputTokens") or 0)
+            for entry in model_usage.values()
+        )
+        previous = self._session_totals.get(session_id)
+        _remember(self._session_totals, session_id, total)
+        counted = self._counted_from_tasks.pop(session_id, 0)
+        if previous is None and resumed:
+            return
+        # A total that went down was reset (`/clear`), and is all new.
+        grew = total - previous if previous is not None and total >= previous else total
+        self._cumulative_tokens += max(0, grew - counted)
 
-    def record_task_usage(self, task_id: str, usage: Optional[dict[str, Any]]) -> None:
+    def record_task_usage(self, task_id: str, usage: Optional[dict[str, Any]], *, session_id: str = "") -> None:
         """TaskProgressMessage/TaskNotificationMessage.usage
         (claude_agent_sdk.TaskUsage) - total_tokens is that task's own
         running cumulative total, so only the delta since the last known
@@ -107,14 +114,9 @@ class RateLimitEstimator:
         previous = self._task_totals.get(task_id, 0)
         if total > previous:
             self._cumulative_tokens += total - previous
-        self._task_totals[task_id] = total
-        if len(self._task_totals) > self._MAX_TRACKED_TASKS:
-            # Plain dicts preserve insertion order (3.7+), and assigning to
-            # an *existing* key above doesn't move it - so the first key in
-            # iteration order really is the oldest still-tracked task_id,
-            # not just an arbitrary one.
-            oldest_task_id = next(iter(self._task_totals))
-            del self._task_totals[oldest_task_id]
+            counted = self._counted_from_tasks.get(session_id, 0)
+            _remember(self._counted_from_tasks, session_id, counted + total - previous)
+        _remember(self._task_totals, task_id, total)
 
     def record_real_reading(self, rate_limit_type: str, utilization: Optional[float]) -> None:
         """A genuine RateLimitEvent for this window. Always replaces the
