@@ -170,7 +170,7 @@ def _summarize(transcript: Path) -> SessionSummary:
                 if not isinstance(message, dict):
                     continue
                 text = _first_text(message.get("content"))
-                if text:
+                if text and _is_the_users(entry, text):
                     preview = text[:_PREVIEW_MAX_CHARS]
                     break
     except OSError:
@@ -226,6 +226,33 @@ def _read_last_timestamp(transcript: Path) -> Optional[float]:
         except ValueError:
             continue
     return None
+
+
+# How text begins that Claude Code or an app puts into a transcript as a message of the user. It is not the person
+# speaking: shown as their words it would be noise, and it would crowd their real requests out of a summary.
+_MACHINE_TEXT_PREFIXES = (
+    "<task-notification",
+    "<command-",
+    "<local-command",
+    "<system-reminder",
+    "<bash-",
+    "<ci-monitor-event",
+    "<side-sessions-event",
+    "<scheduled-task",
+    "<agent-message",
+    "Another Claude session sent a message",
+    "[Request interrupted",
+    "This session is being continued",
+)
+
+
+def is_machine_text(text: str) -> bool:
+    return text.lstrip().startswith(_MACHINE_TEXT_PREFIXES)
+
+
+def _is_the_users(entry: dict, text: Any) -> bool:
+    """Whether the text of a user entry is what the person said."""
+    return isinstance(text, str) and entry.get("isMeta") is not True and not is_machine_text(text)
 
 
 def _first_text(content: Any) -> Optional[str]:
@@ -304,7 +331,8 @@ def _events_from_entry(entry: dict, tool_started_at: dict[str, str]) -> list[dic
                 )
     elif entry_type == "user":
         if isinstance(content, str):
-            events.append({"type": "user_message", "timestamp": timestamp, "data": {"text": content}})
+            if _is_the_users(entry, content):
+                events.append({"type": "user_message", "timestamp": timestamp, "data": {"text": content}})
         elif isinstance(content, list):
             with_attachments = _message_with_attachments(content, timestamp)
             if with_attachments is not None:
@@ -325,7 +353,7 @@ def _events_from_entry(entry: dict, tool_started_at: dict[str, str]) -> list[dic
                             },
                         }
                     )
-                elif block.get("type") == "text":
+                elif block.get("type") == "text" and _is_the_users(entry, block["text"]):
                     events.append({"type": "user_message", "timestamp": timestamp, "data": {"text": block["text"]}})
     return events
 

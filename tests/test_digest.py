@@ -489,20 +489,6 @@ def test_a_tool_call_without_a_result_reads_differently_from_a_finished_one(tool
     assert digest.recent_activity([call, _event("tool_result", tool_use_id="q1", content="ok")]) == answered
 
 
-def test_machine_written_user_messages_are_not_reported_as_the_persons_words():
-    notes = digest.recent_activity(
-        [
-            _event("user_message", text="ship it"),
-            _event("user_message", text="<task-notification>\nbuild done\n</task-notification>"),
-            _event("user_message", text="[Request interrupted by user]"),
-            _event("user_message", text="This session is being continued from a previous conversation"),
-            _event("user_message", text="<b> tags render wrong, please fix"),
-        ]
-    )
-
-    assert notes == "person: ship it\nperson: <b> tags render wrong, please fix"
-
-
 def test_the_last_word_is_the_start_of_the_latest_message_as_plain_short_text():
     events = [
         _event("assistant_message", text="old"),
@@ -523,7 +509,6 @@ def test_a_session_waits_on_the_person_only_until_it_is_answered():
     assert digest.waiting_on_person([plan]) == "A plan is waiting for your approval"
     assert digest.waiting_on_person([ask, _event("tool_result", tool_use_id="q", content="yes")]) is None
     assert digest.waiting_on_person([ask, _event("user_message", text="never mind")]) is None
-    assert digest.waiting_on_person([ask, _event("user_message", text="<task-notification>x")]) == "Keep it?"
     assert digest.waiting_on_person([_event("tool_call", tool_use_id="b", tool="Bash", input={})]) is None
 
 
@@ -556,9 +541,9 @@ def _asked(text):
 
 def test_the_last_request_is_the_persons_own_and_whole():
     events = [_asked("first"), _asked("fix the parser\n\nand its tests"), *_SAMPLE_EVENTS]
-    machine = [_asked("<system-reminder>note</system-reminder>"), _asked("  "), {"type": "user_message", "data": None}]
+    empty = [_asked("  "), {"type": "user_message", "data": None}]
 
-    assert digest.last_request([*events, *machine], max_chars=1000) == "fix the parser\n\nand its tests"
+    assert digest.last_request([*events, *empty], max_chars=1000) == "fix the parser\n\nand its tests"
     assert digest.last_request(_SAMPLE_EVENTS, max_chars=1000) is None
 
 

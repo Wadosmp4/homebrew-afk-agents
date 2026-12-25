@@ -31,8 +31,7 @@ from uuid import uuid4
 
 from .. import auto_approve as approval_policy
 from .. import permission_rules, private_files
-from ..digest import is_machine_text
-from ..history import parse_time
+from ..history import is_machine_text, parse_time
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
 from .events import (
