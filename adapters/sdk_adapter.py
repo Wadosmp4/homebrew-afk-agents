@@ -1104,6 +1104,7 @@ class _Session:
         wait held back for the turn before is then moot: this one announces its own end, and the old wait would be
         taken for it."""
         self._drop_held_wait()
+        self.last_step_at = monotonic()  # the wait for a task was no thinking
         if self.turn_over:
             self.turn_over = False
             self.emit("task_update", phase="turn_started")

@@ -1489,6 +1489,19 @@ def test_what_a_subagent_does_meanwhile_does_not_shorten_a_thought(clock):
     assert _drain(session)[-1].data["duration_ms"] == pytest.approx(60_000)
 
 
+def test_the_wait_for_a_task_is_no_part_of_the_thought_after_it(clock):
+    session = _bare_session()
+    clock.now = 2000.0
+    session.emit("assistant_message", text="A subagent is on it.")
+    clock.now = 2300.0
+    session._handle_message(_turn_opens())
+    clock.now = 2304.0
+
+    session._handle_message(AssistantMessage(content=[_thinking()], model="claude"))
+
+    assert _drain(session)[-1].data["duration_ms"] == pytest.approx(4_000)
+
+
 def test_a_second_thought_in_one_message_measures_from_the_first(clock):
     session = _bare_session()
     clock.now = 2000.0
