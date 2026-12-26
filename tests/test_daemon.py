@@ -222,6 +222,59 @@ async def test_daemon_connects_authenticates_and_sends_heartbeats(relay, compani
     assert daemon.state == "stopped"
 
 
+def _relay_that_goes_silent(listener: socket.socket) -> None:
+    """Accepts each computer and then neither reads nor closes, as when the network between them is gone."""
+    connections = []
+    with contextlib.suppress(OSError):  # the listener was closed
+        while True:
+            connection, _ = listener.accept()
+            connections.append(connection)  # held, or it would be closed
+            request = b""
+            while b"\r\n\r\n" not in request:
+                request += connection.recv(4096)
+            found = re.search(rb"(?i)sec-websocket-key: *(\S+)", request)
+            if found is None:  # the daemon asking for its next login
+                connection.close()
+                continue
+            key = found.group(1).decode()
+            connection.sendall(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                b"Sec-WebSocket-Accept: " + websockets.utils.accept_key(key).encode() + b"\r\n\r\n"
+            )
+            ack = json.dumps({"type": "ack", "device_id": "stub"}).encode()
+            connection.sendall(bytes([0x81, len(ack)]) + ack)
+    for connection in connections:
+        connection.close()
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_dies_under_a_large_message_is_given_up(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon_module, "HEARTBEAT_SEND_SECONDS", 0.5)
+    listener = socket.create_server(("127.0.0.1", 0))
+    threading.Thread(target=_relay_that_goes_silent, args=(listener,), daemon=True).start()
+    daemon = CompanionDaemon(
+        _fast_config(listener.getsockname()[1], "irrelevant-token"),
+        observe_adapter=_test_observe_adapter(tmp_path),
+        recents_path=str(tmp_path / "recent_projects.json"),
+        config_path=str(tmp_path / "companion_config.json"),
+        session_registry_path=str(tmp_path / "session_registry.db"),
+    )
+    task = asyncio.create_task(daemon.run())
+    await _wait_until(lambda: daemon.state == "connected")
+    dead = daemon._active_ws
+    # More than the system takes in for a connection nobody reads.
+    sending = asyncio.create_task(daemon._send_direct_event(dead, "s1", "file_content", content="x" * 20_000_000))
+    try:
+        await _wait_until(lambda: daemon._active_ws not in (dead, None), timeout=8)
+    finally:
+        await asyncio.wait({sending}, timeout=5)
+        sending.cancel()
+        listener.close()
+        await asyncio.gather(sending, return_exceptions=True)
+        daemon.stop()
+        await asyncio.wait_for(task, timeout=8)
+
+
 @pytest.mark.asyncio
 async def test_connect_and_serve_reports_its_own_version_in_the_hello_payload(tmp_path):
     """The relay's version floor works on what the hello says. A bare stub relay is enough to see that; how the relay

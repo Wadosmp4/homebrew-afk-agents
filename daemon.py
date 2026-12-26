@@ -113,6 +113,11 @@ COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "pl
 # How often to see whether the event key is due for renewal.
 KEY_ROTATION_CHECK_SECONDS = 60 * 60
 
+# How long a heartbeat may wait to be written. The library's own ping does not notice a dead connection while something
+# large is on its way: it first waits, without a limit, for that to have been written. The relay closes a connection that
+# has not answered it for 20 seconds, so one this slow is lost either way.
+HEARTBEAT_SEND_SECONDS = 30.0
+
 # Close codes meaning "the relay is restarting": 1012 now, 1001 from a relay that predates it.
 RESTART_CLOSE_CODES = frozenset({1001, 1012})
 RESTART_RETRY_JITTER_S = 1.0
@@ -599,11 +604,13 @@ class CompanionDaemon:
             await self._sleep_or_stop(self.config.heartbeat_interval)
             if self._stop_event.is_set():
                 return
-            await ws.send(
-                json.dumps(
-                    {"token": self.config.device_token, "type": "heartbeat", "seq": self.heartbeats_sent}
-                )
-            )
+            heartbeat = {"token": self.config.device_token, "type": "heartbeat", "seq": self.heartbeats_sent}
+            try:
+                await asyncio.wait_for(ws.send(json.dumps(heartbeat)), HEARTBEAT_SEND_SECONDS)
+            except asyncio.TimeoutError:
+                raise websockets.exceptions.WebSocketException(
+                    f"nothing could be sent for {HEARTBEAT_SEND_SECONDS:.0f} seconds"
+                ) from None
             self.heartbeats_sent += 1
 
     async def _receive_loop(self, ws: "websockets.WebSocketClientProtocol") -> None:
