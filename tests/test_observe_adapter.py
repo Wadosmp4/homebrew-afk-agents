@@ -1963,6 +1963,29 @@ async def test_an_earlier_conversation_in_a_new_transcript_is_not_announced_turn
     await _wait_until(lambda: "waiting_for_input" in [e.type for e in _queued(adapter, "fork")])
 
 
+async def test_choosing_another_client_shows_its_running_sessions(tmp_path):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    _write_line(folder / "editor.jsonl", _said("before", entrypoint="claude-vscode"))
+    adapter = await _running_adapter(tmp_path, required_entrypoints=frozenset({"claude-desktop"}))
+    try:
+        await _wait_until(lambda: folder / "editor.jsonl" in adapter._other_clients)
+        adapter.open_session("editor")
+        adapter.set_required_entrypoints(frozenset({"claude-desktop", "claude-vscode"}))
+        await _wait_until(lambda: "editor" in adapter.discover_sessions())
+        _write_line(folder / "editor.jsonl", _said("after", entrypoint="claude-vscode"))
+        events = []
+
+        def arrived():
+            events.extend(_queued(adapter, "editor"))
+            return bool(_texts(events))
+
+        await _wait_until(arrived)
+        assert _texts(events) == ["after"]
+    finally:
+        await adapter.stop()
+
+
 async def test_a_folder_in_which_no_file_came_or_went_is_not_listed_again(tmp_path, monkeypatch):
     folder = tmp_path / "projects" / "repo"
     folder.mkdir(parents=True)

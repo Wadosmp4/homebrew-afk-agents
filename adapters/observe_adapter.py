@@ -82,8 +82,9 @@ _ENTRYPOINT_FIELD_BYTES = 128
 # transcripts.
 _OWN_CODEX_ORIGINATOR = "codex_python_sdk"
 _CODEX_FIRST_LINE_BYTES = 1024 * 1024
-# A reason to pass over a transcript for now, not for good.
+# Reasons to pass over a transcript: for now, and until the user chooses other clients.
 _NOT_YET_KNOWN = "not yet known"
+_OTHER_CLIENT = "of a client not chosen"
 
 
 def _codex_first_line(path: Path) -> Optional[dict]:
@@ -175,8 +176,11 @@ class ObserveAdapter:
         self._known_transcripts: set[Path] = set()
         self._opened_session_ids: set[str] = set()
         # Transcripts still to be decided on, each with whether what it holds is old (so that it is skipped, not
-        # replayed as new, when it is finally watched), such as those waiting for a free place.
+        # replayed as new, when it is finally watched): those waiting for a free place, and those of a client that has
+        # just been chosen.
         self._undecided: dict[Path, bool] = {}
+        # Transcripts passed over because the user did not choose the client that wrote them.
+        self._other_clients: set[Path] = set()
         # The agents of which the log has said that some sessions are left out.
         self._said_full: set[str] = set()
         # Each folder of transcripts with its time when it was last listed and what was in it, so that one in which no
@@ -207,9 +211,13 @@ class ObserveAdapter:
         return self._required_entrypoints
 
     def set_required_entrypoints(self, entrypoints: frozenset[str]) -> None:
-        """For transcripts found from now on. A session already watched stays, so that a setting does not take it from
-        under someone reading it, and one the old filter turned away stays out until the next restart."""
+        """A session already watched stays, so that a setting does not take it from under someone reading it. One the
+        old choice left out is looked at again, and shows from there on."""
         self._required_entrypoints = entrypoints
+        for path in self._other_clients:
+            self._known_transcripts.discard(path)
+            self._undecided[path] = True
+        self._other_clients.clear()
 
     def get_auto_approve(self) -> bool:
         return self._auto_approve
@@ -402,9 +410,12 @@ class ObserveAdapter:
                                 self._max_watched_sessions, agent, QUIET_AFTER_SECONDS // 60,
                             )
                         continue
+                    chosen = self._required_entrypoints
                     skip_reason = await asyncio.to_thread(
                         self._check_transcript_eligibility, path, agent
                     )
+                    if chosen is not self._required_entrypoints:
+                        continue  # chosen anew while this one was looked at by the old choice
                     # A transcript that is skipped stays skipped (known) so a huge projects_dir is not re-read on every
                     # poll; a young one that has not yet named its client is the exception.
                     del self._undecided[path]
@@ -412,6 +423,8 @@ class ObserveAdapter:
                         continue
                     self._known_transcripts.add(path)
                     resume_at = self._resume_at.pop(path, None)
+                    if skip_reason == _OTHER_CLIENT:
+                        self._other_clients.add(path)
                     if skip_reason is not None:
                         continue
                     # What is read from its start names the folder by itself.
@@ -525,7 +538,7 @@ class ObserveAdapter:
             if verdict == "unknown":
                 return _NOT_YET_KNOWN
             if verdict == "mismatch":
-                return "entrypoint-mismatch"  # not written by a client the user chose to see
+                return _OTHER_CLIENT
         if agent == "codex":
             try:
                 first = _codex_first_line(path)
