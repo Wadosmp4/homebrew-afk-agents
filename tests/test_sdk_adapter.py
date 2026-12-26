@@ -2872,15 +2872,28 @@ for line in sys.stdin:
     if message.get("type") == "control_request":
         response = {{"subtype": "success", "request_id": message["request_id"], "response": {{}}}}
         print(json.dumps({{"type": "control_response", "response": response}}), flush=True)
+    elif message.get("type") == "user":
+        # A picture Claude opened: the CLI has it in one line, twice.
+        picture = {{"type": "image", "source": {{"type": "base64", "media_type": "image/png", "data": "A" * {picture_chars}}}}}
+        content = [{{"type": "tool_result", "tool_use_id": "t1", "content": [picture]}}]
+        print(json.dumps({{"type": "user", "message": {{"role": "user", "content": content}}, "tool_use_result": picture}}), flush=True)
 """
 
 
 class _StubCli:
-    def __init__(self, folder, version="2.1.226 (Claude Code)", rejects=False):
+    def __init__(self, folder, version="2.1.226 (Claude Code)", rejects=False, picture_chars=0):
         self._log = folder / "starts.log"
         self.path = str(folder / "claude")
         with open(self.path, "w") as f:
-            f.write(_STUB_CLI.format(python=sys.executable, version=version, log=str(self._log), rejects=rejects))
+            f.write(
+                _STUB_CLI.format(
+                    python=sys.executable,
+                    version=version,
+                    log=str(self._log),
+                    rejects=rejects,
+                    picture_chars=picture_chars,
+                )
+            )
         (folder / "claude").chmod(0o755)
 
     @property
@@ -3166,3 +3179,20 @@ async def test_a_session_whose_claude_could_not_start_can_be_started_again():
     await adapter.connect("s1")
     assert adapter.is_active("s1")
     await adapter.disconnect("s1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("picture_chars", [650_000, 7_000_000])
+async def test_a_session_goes_on_after_claude_opened_a_picture(real_client_adapter, tmp_path, picture_chars):
+    """A screenshot, and one near the most the API takes. The SDK ends the session at a line over its limit."""
+    cli = _StubCli(tmp_path, picture_chars=picture_chars)
+    await real_client_adapter.connect("s1", cli_path=cli.path)
+    events = real_client_adapter.subscribe("s1")
+    await real_client_adapter.send_message("s1", "look at the screenshot")
+
+    seen = []
+    while "tool_result" not in seen:
+        event = await asyncio.wait_for(events.__anext__(), timeout=10)
+        assert event.type not in ("error", "session_ended"), event.data
+        seen.append(event.type)
+    assert real_client_adapter.is_active("s1") is True

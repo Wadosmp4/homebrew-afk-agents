@@ -69,6 +69,10 @@ from .events import Event, EventSequencer, shorten_tool_input, truncate_tool_res
 logger = logging.getLogger(__name__)
 
 ClientFactory = Callable[[ClaudeAgentOptions], Any]
+# The most characters one message of the CLI may have. The SDK ends the session at a longer one, and its own limit of 1 MB is
+# less than a screenshot: the CLI writes a file Claude opened as base64 and twice, and the API takes files up to 32 MB.
+_MAX_CLI_MESSAGE_CHARS = 128 * 1024 * 1024
+
 # (cli_path, the session's environment, its working directory) -> whether that CLI takes THOUGHT_SUMMARY_ARGS. Called
 # from a thread.
 SummarySupportCheck = Callable[[Optional[str], dict[str, str], Optional[str]], bool]
@@ -291,6 +295,7 @@ class SDKAdapter(OwnSessions):
             cli_path=cli_path,
             env=cli_env,
             extra_args=extra_args,
+            max_buffer_size=_MAX_CLI_MESSAGE_CHARS,
         )
         session.on_cli_too_old = lambda: self._release_old_cli(session)
         session.on_stream_over = lambda: self._in_background(self._stop_client(session))
