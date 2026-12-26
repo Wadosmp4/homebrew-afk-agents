@@ -11,7 +11,11 @@ from datetime import datetime
 
 import pytest
 
-from companion.adapters.observe_adapter import ObserveAdapter, _entrypoint_verdict
+from companion.adapters.observe_adapter import (
+    _ENTRYPOINT_SCAN_BYTES,
+    ObserveAdapter,
+    _entrypoint_verdict,
+)
 
 FAST_POLL = 0.01
 
@@ -1842,6 +1846,35 @@ async def test_the_log_says_once_that_sessions_are_left_out_and_names_no_old_one
             await adapter.stop()
     assert len([r for r in caplog.records if "not shown" in r.getMessage()]) == 1
     assert "old-" not in caplog.text
+
+
+@pytest.mark.parametrize("client, watched", [("claude-desktop", True), ("claude-vscode", False)])
+async def test_a_first_message_with_a_picture_does_not_hide_which_client_wrote_it(tmp_path, client, watched):
+    adapter = await _running_adapter(tmp_path, required_entrypoints=frozenset({"claude-desktop"}))
+    transcript = tmp_path / "projects" / "repo" / "picture.jsonl"
+    picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 300_000}}
+    # As Claude Code writes it: the client after the message.
+    line = json.dumps({"type": "user", "message": {"role": "user", "content": [picture]}, "entrypoint": client}) + "\n"
+    try:
+        # Half of the line first: a large one is not there in one piece.
+        with open(transcript, "a") as f:
+            f.write(line[:200_000])
+        await asyncio.sleep(FAST_POLL * 5)
+        assert adapter.discover_sessions() == []
+        with open(transcript, "a") as f:
+            f.write(line[200_000:])
+        await asyncio.sleep(FAST_POLL * 10)
+        assert adapter.discover_sessions() == (["picture"] if watched else [])
+    finally:
+        await adapter.stop()
+
+
+def test_a_client_named_across_two_blocks_of_the_file_is_found(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    named = '"entrypoint": "claude-desktop"'
+    for cut in range(1, len(named)):
+        transcript.write_text("x" * (_ENTRYPOINT_SCAN_BYTES - cut) + named + "\n")
+        assert _entrypoint_verdict(transcript, frozenset({"claude-desktop"})) == "match"
 
 
 async def test_a_folder_in_which_no_file_came_or_went_is_not_listed_again(tmp_path, monkeypatch):

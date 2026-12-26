@@ -69,7 +69,11 @@ DEFAULT_STALE_AFTER_SECONDS = 6 * 3600  # only watch transcripts touched recentl
 # they want to see. Each transcript line names the client that wrote it (`entrypoint`), and a session counts once one of
 # its lines names a chosen one. None chosen means no filter.
 KNOWN_ENTRYPOINTS = ("claude-desktop", "claude-vscode", "sdk-py", "sdk-ts")
+# The client comes after the message in a line, so a first message with pictures puts it megabytes into the file.
 _ENTRYPOINT_SCAN_BYTES = 65536
+_ENTRYPOINT_SCAN_BLOCKS = 512
+_ENTRYPOINT_FIELD = re.compile(rb'"entrypoint"\s*:\s*"([^"\\]{1,100})"')
+_ENTRYPOINT_FIELD_BYTES = 128
 
 
 # How the `openai-codex` package, through which this companion runs its Codex sessions, names itself in their
@@ -98,23 +102,24 @@ _INTERRUPTED = "[Request interrupted by user"
 
 
 def _entrypoint_verdict(path: Path, required_entrypoints: frozenset[str]) -> str:
-    """"match", "unknown" or "mismatch" from ONE read of the file's head. "unknown" is a short transcript that has not
-    said which client wrote it yet (it starts with bookkeeping lines, or was just created; the first real message
-    carries `entrypoint`): looked at again later, not turned away for good. Reading once matters: a second read could
-    see a message appended since the first and call a file of the right client a mismatch."""
+    """"match", "unknown" or "mismatch", by the first part of the file that names a client. "unknown" is a transcript
+    that has not said which client wrote it yet (it starts with bookkeeping lines, or the first message is still being
+    written): looked at again later, not turned away."""
+    named: set[bytes] = set()
+    before = b""
     try:
         with open(path, "rb") as f:
-            chunk = f.read(_ENTRYPOINT_SCAN_BYTES)
+            for _ in range(_ENTRYPOINT_SCAN_BLOCKS):
+                block = f.read(_ENTRYPOINT_SCAN_BYTES)
+                named.update(_ENTRYPOINT_FIELD.findall(before + block))
+                if named:
+                    break
+                if len(block) < _ENTRYPOINT_SCAN_BYTES:
+                    return "unknown"
+                before = block[-_ENTRYPOINT_FIELD_BYTES:]
     except OSError:
         return "mismatch"
-    if any(
-        re.search(rb'"entrypoint"\s*:\s*"' + re.escape(entrypoint.encode()) + rb'"', chunk) is not None
-        for entrypoint in required_entrypoints
-    ):
-        return "match"
-    if len(chunk) < _ENTRYPOINT_SCAN_BYTES and b'"entrypoint"' not in chunk:
-        return "unknown"
-    return "mismatch"
+    return "match" if any(entrypoint.encode() in named for entrypoint in required_entrypoints) else "mismatch"
 
 
 # Hook events that mean Claude is not at work and waits for something.
