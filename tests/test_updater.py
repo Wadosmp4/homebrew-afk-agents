@@ -99,7 +99,8 @@ def test_running_sessions_block_the_update_unless_forced():
     rec = Recorder()
     assert _update(rec, sessions=2) == 1
     assert rec.commands == []
-    assert "2 sessions running" in rec.text and "--force" in rec.text
+    assert "cut off 2 sessions" in rec.text and "--force" in rec.text
+    assert "end them" not in rec.text  # an ended session can never be continued
 
     forced = Recorder()
     assert _update(forced, sessions=2, force=True) == 0

@@ -74,6 +74,11 @@ class OpenTurns:
             turn.requests.remove(request_id)
         return before != (turn.turn_open, turn.requests)
 
+    def is_open(self, session_id: str) -> bool:
+        """Whether this session is at work or waits for an answer, by what this run has sent."""
+        turn = self._sessions.get(session_id)
+        return turn is not None and (turn.turn_open or bool(turn.requests))
+
     def save(self, session_id: str) -> None:
         turn = self._sessions.get(session_id)
         with self._db() as conn:

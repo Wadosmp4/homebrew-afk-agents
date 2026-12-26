@@ -1021,11 +1021,17 @@ class CompanionDaemon:
         return sessions
 
     async def _count_active_sessions(self) -> int:
-        """How many sessions a restart would cut, which `precheck` and `update` ask. Those only remembered from before
-        an earlier restart do not count."""
+        """How many sessions a restart would cut off, which `precheck` and `update` ask. An idle Claude session is none
+        of them: its next message takes it up again, which a Codex session cannot do."""
         sessions = await self._gather_active_sessions()
         # An observed session runs in its own terminal or app, and goes on there whatever happens to this daemon.
-        return sum(1 for session in sessions if session["active"] and session["mode"] == "sdk_owned")
+        return sum(
+            1
+            for session in sessions
+            if session["active"]
+            and session["mode"] == "sdk_owned"
+            and (session["agent"] == "codex" or self.open_turns.is_open(session["session_id"]))
+        )
 
     async def _persist_sdk_session_registry(
         self, session_id: str, *, model: Optional[str] = None, permission_mode: Optional[str] = None

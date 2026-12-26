@@ -842,20 +842,29 @@ def _count_test_daemon(tmp_path, *, sdk=None, observe=None, codex=None, status_s
 
 
 @pytest.mark.asyncio
-async def test_count_active_sessions_counts_only_active_true_across_adapters(tmp_path):
-    """The count tells someone about to upgrade how many sessions that would cut, so it takes only the active ones this
-    daemon runs."""
+async def test_the_count_is_of_the_sessions_a_restart_would_cut_off(tmp_path):
+    """It tells someone about to upgrade what that would cost, and an update refuses while it is not zero."""
     fake_sdk = _FakeCountAdapter()
     fake_codex = _FakeCountAdapter()
     fake_observe = _FakeCountAdapter()
     fake_sdk.add_session("sdk-1", active=True)
+    fake_sdk.add_session("sdk-asking", active=True)
+    # These lose nothing: the next message takes them up again.
+    fake_sdk.add_session("sdk-idle", active=True)
+    fake_sdk.add_session("sdk-new", active=True)
+    # A Codex session cannot be taken up again, so it counts even when it is idle.
     fake_codex.add_session("codex-1", active=True)
     fake_observe.add_session("observe-1", active=False)
     # Runs in its own terminal: an upgrade of this daemon does not touch it, and the person cannot end it from here.
     fake_observe.add_session("observe-2", active=True)
     daemon = _count_test_daemon(tmp_path, sdk=fake_sdk, observe=fake_observe, codex=fake_codex)
+    daemon.open_turns.note("sdk-1", "claude_code", "user_message", {})
+    daemon.open_turns.note("sdk-asking", "claude_code", "permission_request", {"request_id": "r1"})
+    daemon.open_turns.note("sdk-asking", "claude_code", "waiting_for_input", {})
+    daemon.open_turns.note("sdk-idle", "claude_code", "user_message", {})
+    daemon.open_turns.note("sdk-idle", "claude_code", "waiting_for_input", {})
 
-    assert await daemon._count_active_sessions() == 2
+    assert await daemon._count_active_sessions() == 3
 
 
 def test_the_watcher_knows_which_sessions_this_daemon_has_run(tmp_path):
@@ -898,6 +907,8 @@ async def test_status_socket_reports_the_active_session_count(tmp_path):
     fake_sdk.add_session("sdk-2", active=True)
     status_socket_path = _short_socket_path()
     daemon = _count_test_daemon(tmp_path, sdk=fake_sdk, status_socket_path=status_socket_path)
+    for session_id in fake_sdk.session_ids:
+        daemon.open_turns.note(session_id, "claude_code", "user_message", {})
 
     await daemon.status_server.start()
     try:

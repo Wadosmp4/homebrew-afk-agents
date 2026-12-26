@@ -490,7 +490,7 @@ def _precheck(args: argparse.Namespace) -> None:
         return
 
     plural = "s" if count != 1 else ""
-    print(f"The running companion daemon reports {count} active session{plural}.")
+    print(f"Restarting the companion now would cut off {count} session{plural}.")
     print("This is informational only - `brew upgrade` will proceed regardless of this count.")
 
 
@@ -751,7 +751,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     precheck_parser = subparsers.add_parser(
         "precheck",
-        help="Report how many sessions the running companion daemon considers active - run this before `brew upgrade` (never blocks it)",
+        help="Report how many sessions a restart of the companion would cut off - run this before `brew upgrade` (never blocks it)",
     )
     precheck_parser.add_argument(
         "--status-socket-path",

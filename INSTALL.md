@@ -106,7 +106,7 @@ The app is a test version. Updates arrive the same way: a new link (Android) or 
 afk-agents update
 ```
 
-It finds the newest version, upgrades whatever way you installed it (Homebrew or pip), and restarts the companion for you. If a session is running it stops and tells you, because a restart cuts a turn in progress; finish the session, or add `--force` to update anyway. `afk-agents update --check` only reports whether a newer version exists, and `--dry-run` shows what it would run.
+It finds the newest version, upgrades whatever way you installed it (Homebrew or pip), and restarts the companion for you. If a session is at work it stops and tells you, because a restart cuts off a turn in progress (and a Codex session cannot go on after one); wait until it is done, or add `--force` to update anyway. An idle Claude session does not matter: your next message takes it up again. `afk-agents update --check` only reports whether a newer version exists, and `--dry-run` shows what it would run.
 
 `update` exists from version 0.3.1. On 0.3.0, update once by hand, and from then on use the command:
 

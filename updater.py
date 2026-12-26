@@ -187,8 +187,8 @@ def run_update(
     if count and not force:
         plural = "s" if count != 1 else ""
         echo(
-            f"{count} session{plural} running right now. Updating restarts the companion, which cuts a turn "
-            "that is in progress. Finish or end them first, or run again with --force."
+            f"Updating restarts the companion, which would cut off {count} session{plural}: a turn in progress stops, "
+            "and a Codex session cannot go on afterwards. Wait until that is done, or run again with --force."
         )
         return 1
     if count is None and not force and is_running():

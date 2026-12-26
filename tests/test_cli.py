@@ -769,7 +769,7 @@ def test_precheck_reports_the_active_session_count_from_a_running_daemon(capsys)
 
     out = capsys.readouterr().out
     assert "2" in out
-    assert "active session" in out.lower()
+    assert "cut off 2 sessions" in out
 
 
 def test_precheck_reports_daemon_unreachable_when_the_socket_does_not_exist(capsys):
