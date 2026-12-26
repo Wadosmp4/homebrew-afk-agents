@@ -49,15 +49,19 @@ DEFAULT_CODEX_SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
 DEFAULT_SOCKET_PATH = os.path.expanduser("~/.config/afk-agents/hooks.sock")
 DEFAULT_WATCH_POLL_INTERVAL = 1.0
 DEFAULT_TAIL_POLL_INTERVAL = 0.5
-# A transcript nobody has written to for a while is looked at this many times less often.
+# A transcript nobody has written to for a while is looked at this many times less often, and its session leaves its
+# place to another one.
 QUIET_AFTER_SECONDS = 10 * 60
 QUIET_POLL_FACTOR = 4
 # How much of a transcript is read before other work gets a turn: a large file can appear whole (a forked session).
 TAIL_READ_BYTES = 1024 * 1024
 # How often transcripts too old to watch are looked at for new activity.
 DEFAULT_STALE_CHECK_INTERVAL = 10.0
+# A folder changed this recently is listed again whatever its time says: on some disks two changes within one tick of
+# the clock leave the same time.
+_FOLDER_SETTLED_SECONDS = 3.0
 # ~/.claude/projects can hold months of transcripts, some of them 70 MB and more. Following them all from the start
-# keeps the processor busy for minutes, so only recent ones are watched, and only so many at once.
+# keeps the processor busy for minutes, so only recent ones are watched, and only so many that are being written to.
 DEFAULT_MAX_WATCHED_SESSIONS = 20
 DEFAULT_STALE_AFTER_SECONDS = 6 * 3600  # only watch transcripts touched recently
 
@@ -148,9 +152,14 @@ class ObserveAdapter:
         self._sessions: dict[str, "_ObserveSession"] = {}
         self._known_transcripts: set[Path] = set()
         self._opened_session_ids: set[str] = set()
-        # Transcripts waiting for a free place, each with whether it already existed when the daemon started (so its
-        # old content is skipped, not replayed as new, when it is finally watched).
-        self._turned_away_for_cap: dict[Path, bool] = {}
+        # Transcripts still to be decided on, each with whether what it holds is old (so that it is skipped, not
+        # replayed as new, when it is finally watched), such as those waiting for a free place.
+        self._undecided: dict[Path, bool] = {}
+        # The agents of which the log has said that some sessions are left out.
+        self._said_full: set[str] = set()
+        # Each folder of transcripts with its time when it was last listed and what was in it, so that one in which no
+        # file has come or gone is not listed again on every pass.
+        self._listed: dict[Path, tuple[int, list[Path]]] = {}
         # Transcripts too old to watch, each with its size when that was decided. Someone may go on with yesterday's
         # session, and what they then write starts there.
         self._stale: dict[Path, int] = {}
@@ -319,16 +328,14 @@ class ObserveAdapter:
         hooks announced (`agent` None) included. Ended sessions stay in `_sessions`, for `is_active` and the like, but
         must not count: the limit is on sessions at once, not on all there ever were."""
         is_codex = agent == "codex"
-        # A session whose transcript has been quiet for as long as a transcript may be stale before it is not watched at
-        # all no longer holds a place: without this, sessions left open in a terminal for a day filled the budget and
-        # every newer session was skipped. Its tail keeps running, so it streams again if it wakes up.
+        # A place belongs to a session that is being used. Nothing says when one is closed on the computer, so one that
+        # has been quiet for a while gives its place up, or the sessions of a day would keep a new one from being
+        # watched. It is still followed, and takes a place again when it goes on.
         now = time.time()
         return sum(
             1
             for s in self._sessions.values()
-            if not s._ended
-            and (s.agent == "codex") == is_codex
-            and now - s.last_activity <= self._stale_after_seconds
+            if not s._ended and (s.agent == "codex") == is_codex and now - s.last_activity <= QUIET_AFTER_SECONDS
         )
 
     def get_agent(self, session_id: str) -> Optional[str]:
@@ -349,37 +356,43 @@ class ObserveAdapter:
                 # transcripts would hold up everything else on each pass.
                 if time.monotonic() >= self._next_stale_check:
                     self._next_stale_check = time.monotonic() + self._stale_check_interval
-                    for path in await asyncio.to_thread(self._woken_transcripts):
+                    woken, gone = await asyncio.to_thread(self._woken_transcripts)
+                    for path in woken:
                         self._resume_at[path] = self._stale.pop(path)
                         self._known_transcripts.discard(path)
+                    for path in gone:
+                        del self._stale[path]
+                        if path.stem in self._sessions:
+                            self._sessions[path.stem].end("disconnected")
                 candidates = await asyncio.to_thread(self._new_transcripts)
                 for path, agent in candidates:
+                    existed = self._undecided.setdefault(path, is_initial_scan)
                     # Capped per agent (not against one shared total) so a burst of transcripts from one root can't
                     # consume the whole budget and starve the other's discovery - each agent gets the same ceiling.
-                    # A transcript turned away for the cap is not remembered: it is looked at again on the next poll,
-                    # and watched as soon as an idle session has given its place up.
-                    agent_count = self._watched_count_for_agent(agent)
-                    if agent_count >= self._max_watched_sessions:
-                        if path not in self._turned_away_for_cap:
-                            self._turned_away_for_cap[path] = is_initial_scan
+                    # A transcript turned away for the cap stays undecided: it is looked at again on the next poll,
+                    # and watched as soon as a session that has gone quiet has given its place up.
+                    if self._watched_count_for_agent(agent) >= self._max_watched_sessions:
+                        if agent not in self._said_full:
+                            self._said_full.add(agent)
                             logger.info(
-                                "not watching %s yet: already watching %d %s sessions (max %d)",
-                                path, agent_count, agent, self._max_watched_sessions,
+                                "%d %s sessions are being used at once, so others are not shown until one has been "
+                                "quiet for %d minutes",
+                                self._max_watched_sessions, agent, QUIET_AFTER_SECONDS // 60,
                             )
                         continue
-                    existed_at_startup = self._turned_away_for_cap.pop(path, is_initial_scan)
                     skip_reason = await asyncio.to_thread(
                         self._check_transcript_eligibility, path, agent
                     )
-                    # A transcript that is skipped stays skipped (known) so a huge or stale projects_dir is not
-                    # re-read on every poll; a young one that has not yet named its client is the exception.
-                    if skip_reason != _NOT_YET_KNOWN:
-                        self._known_transcripts.add(path)
+                    # A transcript that is skipped stays skipped (known) so a huge projects_dir is not re-read on every
+                    # poll; a young one that has not yet named its client is the exception.
+                    del self._undecided[path]
+                    if skip_reason == _NOT_YET_KNOWN:
+                        continue
+                    self._known_transcripts.add(path)
+                    resume_at = self._resume_at.pop(path, None)
                     if skip_reason is not None:
                         continue
-                    self._start_watching_transcript(
-                        path, agent, skip_existing_content=existed_at_startup, resume_at=self._resume_at.pop(path, None)
-                    )
+                    self._start_watching_transcript(path, agent, skip_existing_content=existed, resume_at=resume_at)
                 self._initial_scan_done = True
             except asyncio.CancelledError:
                 raise
@@ -390,39 +403,74 @@ class ObserveAdapter:
 
     def _new_transcripts(self) -> list[tuple[Path, str]]:
         """The candidates not decided on yet, latest written first: with more recent sessions than places, those are
-        the ones someone is looking for."""
-
-        def written_at(candidate: tuple[Path, str]) -> float:
-            try:
-                return candidate[0].stat().st_mtime
-            except OSError:
-                return 0.0
-
-        new = [c for c in self._list_candidate_transcripts() if c[0] not in self._known_transcripts]
-        return sorted(new, key=written_at, reverse=True) if len(new) > 1 else new
-
-    def _woken_transcripts(self) -> list[Path]:
-        """Those passed over as too old that have been written to since. Blocking, like the scan."""
+        the ones someone is looking for. Those too old to watch are put aside here. Blocking."""
         fresh_after = time.time() - self._stale_after_seconds
-        woken = []
+        written_at: dict[Path, float] = {}
+        new = []
+        for path, agent in self._list_candidate_transcripts():
+            if path in self._known_transcripts:
+                continue
+            try:
+                info = path.stat()
+            except OSError:
+                continue  # it has gone since, or leads nowhere
+            if info.st_mtime < fresh_after:
+                self._stale[path] = info.st_size
+                self._known_transcripts.add(path)
+                self._undecided.pop(path, None)
+                continue
+            written_at[path] = info.st_mtime
+            new.append((path, agent))
+        new.sort(key=lambda candidate: written_at[candidate[0]], reverse=True)
+        return new
+
+    def _woken_transcripts(self) -> tuple[list[Path], list[Path]]:
+        """Of those passed over as too old, the ones that have been written to since and the ones that are gone.
+        Blocking, like the scan."""
+        fresh_after = time.time() - self._stale_after_seconds
+        woken, gone = [], []
         for path in list(self._stale):
-            with contextlib.suppress(OSError):
+            try:
                 if path.stat().st_mtime > fresh_after:
                     woken.append(path)
-        return woken
+            except FileNotFoundError:
+                gone.append(path)
+            except OSError:
+                continue
+        return woken, gone
 
     def _list_candidate_transcripts(self) -> list[tuple[Path, str]]:
         """(path, agent) of every transcript that could be watched, Claude's first. Blocking.
 
         Codex keeps a folder per day and never removes one, so only the days that can still hold a recent transcript
         are looked at, not the whole history on every pass."""
-        claude = [(p, "claude") for p in sorted(self.projects_dir.glob("*/*.jsonl"))]
+        folders: list[Path] = []
+        with contextlib.suppress(FileNotFoundError):
+            folders = sorted(self.projects_dir.iterdir())
+        claude = [(p, "claude") for folder in folders for p in self._transcripts_in(folder)]
         codex = [
             (p, "codex")
-            for date_dir in self._codex_candidate_date_dirs()
-            for p in sorted(date_dir.glob("rollout-*.jsonl"))
+            for folder in self._codex_candidate_date_dirs()
+            for p in self._transcripts_in(folder)
+            if p.name.startswith("rollout-")
         ]
         return claude + codex
+
+    def _transcripts_in(self, folder: Path) -> list[Path]:
+        """The transcripts in one folder, listed anew only when a file in it has come or gone, which changes the
+        folder's own time. Writing to a file that is there does not."""
+        try:
+            changed_at = folder.stat().st_mtime_ns
+            known = self._listed.get(folder)
+            if known is not None and known[0] == changed_at:
+                return known[1]
+            looked_at = time.time_ns()
+            found = [folder / name for name in sorted(os.listdir(folder)) if name.endswith(".jsonl")]
+        except OSError:
+            return []  # not a folder, or gone
+        if looked_at - changed_at > _FOLDER_SETTLED_SECONDS * 1e9:
+            self._listed[folder] = (changed_at, found)
+        return found
 
     def _codex_candidate_date_dirs(self) -> list[Path]:
         """The day folders that can hold a transcript written within `_stale_after_seconds`, and one more to be
@@ -437,13 +485,6 @@ class ObserveAdapter:
 
     def _check_transcript_eligibility(self, path: Path, agent: str = "claude") -> Optional[str]:
         """None when this transcript is to be watched, else why not. Blocking."""
-        try:
-            info = path.stat()
-        except OSError:
-            return "unreadable"
-        if time.time() - info.st_mtime > self._stale_after_seconds:
-            self._stale[path] = info.st_size
-            return "stale"  # old history, not a live/recent session
         # Only Claude Code names the client in its transcripts, so the filter leaves Codex alone.
         if agent == "claude" and self._required_entrypoints:
             verdict = _entrypoint_verdict(path, self._required_entrypoints)
@@ -463,17 +504,18 @@ class ObserveAdapter:
     def _start_watching_transcript(
         self, path: Path, agent: str = "claude", *, skip_existing_content: bool, resume_at: Optional[int] = None
     ) -> None:
-        session_id = path.stem
-        session = self._get_or_create(session_id, agent=agent)
+        session = self._get_or_create(path.stem, agent=agent)
         session.start()
-        initial_offset = resume_at or 0
-        if skip_existing_content and resume_at is None:
+        size = 0
+        with contextlib.suppress(OSError):
+            info = path.stat()
+            size, session.last_activity = info.st_size, info.st_mtime
+        if resume_at is not None:
+            offset = resume_at
+        else:
             # Whatever a file held before the companion started is history, not something that happens now.
-            try:
-                initial_offset = path.stat().st_size
-            except OSError:
-                initial_offset = 0
-        session.tail_task = asyncio.create_task(self._tail_file(path, session, initial_offset))
+            offset = size if skip_existing_content else 0
+        session.tail_task = asyncio.create_task(self._tail_file(path, session, offset))
 
     async def _tail_file(self, path: Path, session: "_ObserveSession", offset: int = 0) -> None:
         pending = bytearray()
@@ -498,7 +540,12 @@ class ObserveAdapter:
                 if len(chunk) == TAIL_READ_BYTES:
                     await asyncio.sleep(0)
                     continue
-                quiet = time.time() - session.last_activity > QUIET_AFTER_SECONDS
+                quiet_for = time.time() - session.last_activity
+                if quiet_for > self._stale_after_seconds:
+                    # From here on it is looked at with the other old ones, from the start of a half-written line.
+                    self._stale[path] = offset - len(pending)
+                    return
+                quiet = quiet_for > QUIET_AFTER_SECONDS
                 await asyncio.sleep(self._tail_poll_interval * (QUIET_POLL_FACTOR if quiet else 1))
         except asyncio.CancelledError:
             raise

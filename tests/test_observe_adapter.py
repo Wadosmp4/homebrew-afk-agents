@@ -1792,3 +1792,107 @@ async def test_a_session_another_adapter_runs_is_let_go(adapter, tmp_path):
     _write_line(folder / "ours.jsonl", _said("more"))
     await asyncio.sleep(FAST_POLL * 10)
     assert adapter.discover_sessions() == []
+
+
+def _texts(events) -> list[str]:
+    return [e.data["text"] for e in events if e.type == "assistant_message"]
+
+
+def _aged(path, minutes: float) -> None:
+    then = datetime.now().timestamp() - minutes * 60
+    os.utime(path, (then, then))
+
+
+async def test_a_session_in_use_is_watched_although_quiet_ones_came_first(tmp_path):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    for name in ("finished-1", "finished-2", "finished-3"):
+        _write_line(folder / f"{name}.jsonl", _said("done"))
+        _aged(folder / f"{name}.jsonl", 60)
+    adapter = await _running_adapter(tmp_path, max_watched_sessions=2)
+    try:
+        await _wait_until(lambda: len(adapter.discover_sessions()) == 3)
+        _write_line(folder / "just-begun.jsonl", _said("hi"))
+        await _wait_until(lambda: "just-begun" in adapter.discover_sessions())
+        # The others are not dropped for it: one that goes on shows again.
+        adapter.open_session("finished-1")
+        _write_line(folder / "finished-1.jsonl", _said("on again"))
+        await _wait_until(lambda: "on again" in _texts(_queued(adapter, "finished-1")))
+    finally:
+        await adapter.stop()
+
+
+async def test_the_log_says_once_that_sessions_are_left_out_and_names_no_old_ones(tmp_path, caplog):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    for i in range(4):
+        _write_line(folder / f"in-use-{i}.jsonl", _said("hi"))
+        _write_line(folder / f"old-{i}.jsonl", _said("hi"))
+        _aged(folder / f"old-{i}.jsonl", 60 * 24 * 30)
+    with caplog.at_level("INFO", logger="companion.adapters.observe_adapter"):
+        adapter = await _running_adapter(tmp_path, max_watched_sessions=2)
+        try:
+            await asyncio.sleep(FAST_POLL * 10)
+            assert len(adapter.discover_sessions()) == 2
+            # The old ones wait for no place, so nothing looks at them on every pass.
+            assert sorted(path.stem for path in adapter._undecided) == sorted(
+                {f"in-use-{i}" for i in range(4)} - set(adapter.discover_sessions())
+            )
+        finally:
+            await adapter.stop()
+    assert len([r for r in caplog.records if "not shown" in r.getMessage()]) == 1
+    assert "old-" not in caplog.text
+
+
+async def test_a_folder_in_which_no_file_came_or_went_is_not_listed_again(tmp_path, monkeypatch):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    _write_line(folder / "first.jsonl", _said("hi"))
+    _aged(folder, 5)
+    listed = []
+    listdir = os.listdir
+    monkeypatch.setattr(
+        "companion.adapters.observe_adapter.os.listdir", lambda path: listed.append(str(path)) or listdir(path)
+    )
+    adapter = await _running_adapter(tmp_path)
+    try:
+        await _wait_until(lambda: "first" in adapter.discover_sessions())
+        await asyncio.sleep(FAST_POLL * 10)
+        assert listed.count(str(folder)) == 1
+        _write_line(folder / "second.jsonl", _said("hi"))
+        await _wait_until(lambda: "second" in adapter.discover_sessions())
+    finally:
+        await adapter.stop()
+
+
+async def test_a_session_nobody_has_used_for_hours_is_no_longer_read_until_it_goes_on(tmp_path):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    for name in ("resumed", "deleted"):
+        _write_line(folder / f"{name}.jsonl", _said("before"))
+    adapter = await _running_adapter(tmp_path)
+    try:
+        await _wait_until(lambda: len(adapter.discover_sessions()) == 2)
+        adapter.open_session("resumed")
+        for name in ("resumed", "deleted"):
+            with open(folder / f"{name}.jsonl", "a") as f:
+                f.write(json.dumps(_said("half a line"))[:20])
+            await asyncio.sleep(FAST_POLL * 5)
+            _aged(folder / f"{name}.jsonl", 60 * 24)
+            adapter._sessions[name].last_activity -= 24 * 3600
+        await _wait_until(lambda: all(s.tail_task.done() for s in adapter._sessions.values()))
+
+        with open(folder / "resumed.jsonl", "a") as f:
+            f.write(json.dumps(_said("half a line"))[20:] + "\n")
+        (folder / "deleted.jsonl").unlink()
+        await _wait_until(lambda: adapter.is_active("deleted") is False)
+        events = []
+
+        def arrived():
+            events.extend(_queued(adapter, "resumed"))
+            return bool(_texts(events))
+
+        await _wait_until(arrived)
+        assert _texts(events) == ["half a line"]
+    finally:
+        await adapter.stop()
