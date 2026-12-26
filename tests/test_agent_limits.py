@@ -80,7 +80,8 @@ async def _reads(limits, agent, window, status, resets_at=LATER):
     data = {"rate_limit_type": window, "status": status, "resets_at": resets_at}
     limits.handle_rate_limit_reading("s2" if agent == "codex" else "s1", agent, data)
     while limits._tasks:
-        await asyncio.gather(*limits._tasks)
+        await asyncio.wait(limits._tasks)
+        await asyncio.sleep(0)
 
 
 async def _refused(limits):

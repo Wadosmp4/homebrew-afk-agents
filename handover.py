@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 from . import digest, git_status, history, private_files, session_registry
 from .adapters.cli_support import SessionStartError
+from .adapters.codex_adapter import CodexThreadGone
 from .agent_accounts import CLAUDE, CODEX, SECRET, AgentAccount
 from .attachments import is_valid_id
 from .limit_book import family_of
@@ -90,6 +91,8 @@ class _Source:
     model: Optional[str]
     permission_mode: Optional[str]
     sandbox: Optional[str]
+    # What Codex calls this conversation, once there is one.
+    thread_id: Optional[str]
 
 
 class Handovers:
@@ -193,7 +196,7 @@ class Handovers:
             source = await self._source(session_id)
             await self._check_target(source, target, stop)
             stop = await self._bring_to_rest(ws, source, stop)
-            takes_all = source.agent == target.agent == CLAUDE and not summary
+            takes_all = source.agent == target.agent and not summary
             try:
                 new_id = await self._start(ws, source, target, stop, takes_all)
             except SessionStartError as exc:
@@ -234,11 +237,7 @@ class Handovers:
             cwd = await asyncio.to_thread(history.find_transcript_cwd, session_id, str(ctx.observe_adapter.projects_dir))
         if cwd is None:
             raise HandoverRefused("The folder of this chat is not known on this computer.")
-        account = (
-            await ctx.login_gate.account_of(session_id, saved)
-            if agent == CLAUDE
-            else await asyncio.to_thread(ctx.accounts.of_row, saved, agent)
-        )
+        account = await ctx.login_gate.account_of(session_id, saved)
         return _Source(
             session_id,
             agent,
@@ -247,6 +246,7 @@ class Handovers:
             saved.model if saved is not None else None,
             saved.permission_mode if saved is not None else None,
             saved.sandbox if saved is not None else None,
+            saved.thread_id if saved is not None and saved.has_messages is not False else None,
         )
 
     async def _check_target(self, source: _Source, target: AgentAccount, stop: Optional[Stop]) -> None:
@@ -298,9 +298,13 @@ class Handovers:
         self, ws: Any, source: _Source, target: AgentAccount, stop: Optional[Stop], takes_all: bool
     ) -> str:
         ctx = self._ctx
-        copy = await asyncio.to_thread(self._copy, source.session_id) if takes_all else None
-        first = None
-        if copy is None:
+        copy = thread_id = first = None
+        if takes_all and source.agent == CLAUDE:
+            copy = await asyncio.to_thread(self._copy, source.session_id)
+        elif takes_all:
+            thread_id = source.thread_id
+        takes_all = copy is not None or thread_id is not None
+        if not takes_all:
             first = await self.seed_message(source, stop)
         same = source.agent == target.agent
         try:
@@ -312,10 +316,13 @@ class Handovers:
                 model=source.model if same else None,
                 permission_mode=source.permission_mode if same else None,
                 sandbox=source.sandbox if same else None,
-                handed_over=HandedOver(source.session_id, copy),
+                handed_over=HandedOver(source.session_id, copy, thread_id),
             )
         except (AccountUnusable, SessionStartError):
             raise
+        except CodexThreadGone:
+            # Codex itself could not take the conversation along, for no reason of the account's.
+            return await self._start(ws, source, target, stop, False)
         except Exception:
             logger.exception("handing over session %r started nothing", source.session_id)
             raise HandoverRefused(f"Could not start a new {AGENT_NAMES[target.agent]} session.") from None
@@ -337,7 +344,7 @@ class Handovers:
             agent=source.agent,
             account_id=source.account.id if source.account is not None else None,
             account_name=source.account.name if source.account is not None else None,
-            takes="conversation" if copy is not None else "summary",
+            takes="conversation" if takes_all else "summary",
             # The model the old session was set to, when this account does not have it.
             missing_model=missing,
         )
@@ -436,7 +443,7 @@ class Handovers:
 
     async def is_of_same_company(self, session_id: str, target: AgentAccount) -> bool:
         owner = await self._owner(session_id)
-        login = await asyncio.to_thread(self._ctx.accounts.login, target) if target.kind != SECRET else None
+        login = await self._ctx.accounts.login_now(target) if target.kind != SECRET else None
         return owner is not None and login is not None and login.organization_id == owner.organization_id
 
     async def _note_refusal(self, source: _Source, said: str) -> None:
@@ -486,8 +493,10 @@ class HandedOver:
     """What a new session is started from."""
 
     origin: str
-    # The conversation to begin with, None when only a summary goes along.
-    copy: Optional[Path]
+    # The conversation to begin with: a copy of Claude's transcript, or what Codex calls its own. Neither when only a
+    # summary goes along.
+    copy: Optional[Path] = None
+    thread_id: Optional[str] = None
 
 
 async def compose_diff(cwd: str) -> str:

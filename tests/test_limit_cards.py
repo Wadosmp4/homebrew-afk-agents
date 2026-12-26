@@ -135,7 +135,9 @@ async def stopped(phone, computer, account_id="claude", say="first LIMIT"):  # n
 async def cards(computer):
     limits = computer.daemon.agent_limits
     while limits._tasks:
-        await asyncio.gather(*limits._tasks)
+        await asyncio.wait(limits._tasks)
+        # A finished one leaves the set a moment later.
+        await asyncio.sleep(0)
     return await limits.cards()
 
 

@@ -867,7 +867,7 @@ async def test_the_count_is_of_the_sessions_a_restart_would_cut_off(tmp_path):
     # These lose nothing: the next message takes them up again.
     fake_sdk.add_session("sdk-idle", active=True)
     fake_sdk.add_session("sdk-new", active=True)
-    # A Codex session cannot be taken up again, so it counts even when it is idle.
+    fake_codex.add_session("codex-idle", active=True)
     fake_codex.add_session("codex-1", active=True)
     fake_observe.add_session("observe-1", active=False)
     # Runs in its own terminal: an upgrade of this daemon does not touch it, and the person cannot end it from here.
@@ -878,6 +878,7 @@ async def test_the_count_is_of_the_sessions_a_restart_would_cut_off(tmp_path):
     daemon.open_turns.note("sdk-asking", "claude_code", "waiting_for_input", {})
     daemon.open_turns.note("sdk-idle", "claude_code", "user_message", {})
     daemon.open_turns.note("sdk-idle", "claude_code", "waiting_for_input", {})
+    daemon.open_turns.note("codex-1", "codex", "user_message", {})
 
     assert await daemon._count_active_sessions() == 3
 
@@ -2046,9 +2047,11 @@ async def test_set_session_model_dispatched_against_a_codex_owned_session_reache
         assert confirm["data"]["model"] == "gpt-5.1-codex-mini"
 
         assert daemon.codex_adapter._sessions[session_id].model == "gpt-5.1-codex-mini"
-        # Codex sessions have no registry row, so there is nothing to save.
         assert not fake_sdk_clients
-        assert session_registry.get_session(session_id, daemon.session_registry_path) is None
+        # Saved, for the session's next start after a restart.
+        await _wait_until(
+            lambda: session_registry.get_session(session_id, daemon.session_registry_path).model == "gpt-5.1-codex-mini"
+        )
     finally:
         await phone.close()
 
@@ -3281,11 +3284,8 @@ async def test_list_active_sessions_labels_an_observed_codex_session_correctly(
 
 
 @pytest.mark.asyncio
-async def test_starting_a_codex_session_never_creates_a_session_registry_row(
-    running_daemon_with_codex, phone_token
-):
-    """A row is there so that a Claude session can be resumed from its transcript after a restart. A Codex session
-    cannot be, and nothing would ever mark its row ended, so it would stay in the phone's list for good."""
+async def test_a_codex_session_has_a_row_until_it_ends(running_daemon_with_codex, phone_token):
+    """The row is there so that it can be taken up after a restart. One that is over must not be."""
     daemon, port, _fake_sdk_clients, _fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -3293,7 +3293,13 @@ async def test_starting_a_codex_session_never_creates_a_session_registry_row(
         started = await phone.next_event()
         codex_session_id = started["session_id"]
 
-        assert session_registry.get_session(codex_session_id, daemon.session_registry_path) is None
+        def row():
+            return session_registry.get_session(codex_session_id, daemon.session_registry_path)
+
+        await _wait_until(lambda: row() is not None)
+        assert (row().agent, row().status, row().has_messages) == ("codex", "active", False)
+        await phone.send_action({"kind": "end_session", "session_id": codex_session_id})
+        await _wait_until(lambda: row().status == "ended")
     finally:
         await phone.close()
 

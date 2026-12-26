@@ -14,7 +14,7 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -82,11 +82,12 @@ class LoginGate:
     async def holds(self, ws: Any, session_id: str, action: dict[str, Any]) -> bool:
         """Whether this message waits for an answer now, or was one that cannot be sent at all. False lets it go on its
         usual way, after which `went_out` is to be called."""
-        if session_id in self._ctx.codex_adapter.discover_sessions():
-            return False
         async with self._lock(session_id):
             saved = await self._saved(session_id)
             now = await self._standing(session_id, saved)
+            if self._ctx.codex_adapter.is_active(session_id):
+                # An open Codex keeps the login it was started with.
+                now = replace(now, login=now.owner or now.login)
             # Before every message, because Claude Code goes on in an open session with whoever the account's folder is
             # signed in as at that moment.
             refusal = await self._ctx.accounts.refusal(now.account)
@@ -185,15 +186,15 @@ class LoginGate:
         owner = await self._owner(session_id, saved)
         if account is None:
             return _Standing(None, owner, None)
-        now = _Standing(account, owner, await asyncio.to_thread(accounts.login, account))
+        now = _Standing(account, owner, await accounts.login_now(account))
         if account.kind != OWN or not now.moves_unasked or owner is None:
             return now
         # When the account the chat belongs to was added, it goes on there and there is nothing to ask, whoever the
         # computer is signed in to.
-        added = await asyncio.to_thread(accounts.with_login, owner)
+        added = await asyncio.to_thread(accounts.with_login, owner, account.agent)
         if added is None or not (await accounts.state(added)).usable:
             return now
-        return _Standing(added, owner, await asyncio.to_thread(accounts.login, added))
+        return _Standing(added, owner, await accounts.login_now(added))
 
     async def _owner(self, session_id: str, saved: Optional[SessionRecord]) -> Optional[Login]:
         if session_id in self._ran_on:
@@ -201,7 +202,7 @@ class LoginGate:
         if saved is not None and (saved.status == "ended" or saved.has_messages is False):
             return None
         owner = Login.from_json(saved.login) if saved is not None else None
-        if owner is None:
+        if owner is None and (saved is None or saved.agent == CLAUDE):
             owner = await asyncio.to_thread(self._owner_by_transcript, session_id)
         if owner is not None:
             self._ran_on[session_id] = owner
@@ -214,8 +215,8 @@ class LoginGate:
             return now
         await self._ctx.sdk_adapter.let_go_if_idle(session_id)
         if self._ctx.sdk_adapter.is_active(session_id):
-            own = self._ctx.accounts.own(CLAUDE)
-            return _Standing(own, now.owner, await asyncio.to_thread(self._ctx.accounts.login, own))
+            own = self._ctx.accounts.own(now.account.agent)
+            return _Standing(own, now.owner, await self._ctx.accounts.login_now(own))
         async with self._ctx._session_registry_lock:
             await asyncio.to_thread(
                 session_registry.set_account, session_id, now.account.id, self._ctx.session_registry_path

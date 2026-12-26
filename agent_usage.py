@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from .agent_accounts import CLAUDE, AgentAccount
+from .codex_questions import ask_codex
 from .limit_book import ALLOWED, REJECTED, LimitBook, Window
 
 logger = logging.getLogger(__name__)
@@ -83,16 +84,16 @@ class UsageQuestions:
             return True
 
     async def _windows(self, account: AgentAccount) -> Optional[list[Window]]:
-        if account.agent != CLAUDE:
-            return None
+        ask = ask_claude if account.agent == CLAUDE else ask_codex
+        adapter = self._ctx.sdk_adapter if account.agent == CLAUDE else self._ctx.codex_adapter
         # A session that is open answers at once.
         for session_id in await self._ctx.accounts.open_sessions(account):
-            client = self._ctx.sdk_adapter.client_of(session_id)
-            if client is not None and (windows := await ask_claude(client)) is not None:
+            client = adapter.client_of(session_id)
+            if client is not None and (windows := await ask(client)) is not None:
                 return windows
         try:
             async with self._ctx.accounts.quiet_client(account) as client:
-                return await ask_claude(client)
+                return await ask(client)
         except Exception as exc:
-            logger.info("could not start claude to ask how much is used (%s)", type(exc).__name__)
+            logger.info("could not start %s to ask how much is used (%s)", account.agent, type(exc).__name__)
             return None

@@ -151,7 +151,7 @@ async def on_end_session(ctx, adapter: Any, session_id: str, action: dict[str, A
     # between the adapter popping the session and the registry write landing, would find no adapter, see the
     # registry still 'active', and resurrect the session the user just ended. `_forward_events` keeps its own
     # mark for a session that ends on its own.
-    if adapter is ctx.sdk_adapter:
+    if adapter in (ctx.sdk_adapter, ctx.codex_adapter):
         async with ctx._session_registry_lock:
             await asyncio.to_thread(session_registry.mark_session_ended, session_id, ctx.session_registry_path)
     await adapter.disconnect(session_id)
@@ -175,20 +175,22 @@ async def on_set_session_permission_mode(ctx, adapter: Any, session_id: str, act
 
 
 async def on_set_session_model(ctx, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
-    # Same shape as the permission mode above. A Codex session takes the same action: its setter is local
-    # state only (synchronous), and Codex sessions have no registry row to persist to.
+    # Same shape as the permission mode above. A Codex session takes the same action: its setter is local state only
+    # (synchronous), and None is its default model.
     if adapter is ctx.sdk_adapter:
         model = action.get("model")
         if await adapter.set_session_model(session_id, model):
             await ctx._persist_sdk_session_registry(session_id, model=model)
     elif adapter is ctx.codex_adapter:
-        ctx.codex_adapter.set_session_model(session_id, action.get("model"))
+        if ctx.codex_adapter.set_session_model(session_id, action.get("model")):
+            await ctx.save_codex_settings(session_id, model=action.get("model"))
 
 
 async def on_set_session_sandbox(ctx, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
     # Codex only (Claude has no sandbox concept); a no-op for any other adapter.
     if adapter is ctx.codex_adapter:
-        ctx.codex_adapter.set_session_sandbox(session_id, action.get("sandbox"))
+        if ctx.codex_adapter.set_session_sandbox(session_id, action.get("sandbox")):
+            await ctx.save_codex_settings(session_id, sandbox=action.get("sandbox"))
 
 
 async def on_stop_task(ctx, adapter: Any, session_id: str, action: dict[str, Any]) -> None:

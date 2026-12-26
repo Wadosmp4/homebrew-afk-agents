@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 
 import pytest
 
@@ -175,10 +176,8 @@ async def test_a_session_that_was_waiting_for_the_user_is_left_alone(relay, comp
         await _wait_until(lambda: len(OpenTurns(mac.daemon.open_turns.path).left_by_last_run()) == 2)
         await mac.stop()
         await mac.start()
-        ended = (await _until(phone, "session_ended"))[-1]
-        assert ended["session_id"] == codex, "a Codex session cannot be taken up again"
         await _wait_until(lambda: mac.daemon._left_open == [])
-        assert [e for e in await _drain(phone) if e["session_id"] == idle] == []
+        assert [e for e in await _drain(phone) if e["session_id"] in (idle, codex)] == []
     finally:
         await phone.close()
         await mac.stop()
@@ -191,6 +190,26 @@ async def _drain(phone):
             events.append(await asyncio.wait_for(phone.next_event(), 0.5))
         except (asyncio.TimeoutError, TimeoutError, AssertionError):
             return events
+
+
+@pytest.mark.asyncio
+async def test_a_codex_session_from_before_sessions_were_written_down_is_over(relay, companion_token, phone_token, tmp_path):  # noqa: F811
+    """A companion that did not note Codex's own name for the conversation started it, so nothing can take it up."""
+    _app, port, _db = relay
+    mac = _Mac(port, companion_token, tmp_path)
+    await mac.start()
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        codex = await _started(phone, agent="codex")
+        await _wait_until(lambda: len(OpenTurns(mac.daemon.open_turns.path).left_by_last_run()) == 1)
+        await mac.stop()
+        with sqlite3.connect(mac.daemon.session_registry_path) as conn:
+            conn.execute("DELETE FROM sessions")
+        await mac.start()
+        assert (await _until(phone, "session_ended"))[-1]["session_id"] == codex
+    finally:
+        await phone.close()
+        await mac.stop()
 
 
 @pytest.mark.asyncio

@@ -61,11 +61,11 @@ from .actions.common import _redact_secrets
 from .agent_limit_coordinator import AgentLimitCoordinator
 from .adapters.base import AdapterProtocol, cancel_and_wait
 from .adapters.cli_support import SessionStartError
-from .adapters.codex_adapter import CodexAdapter
+from .adapters.codex_adapter import CodexAdapter, CodexThreadGone
 from .adapters.events import TRANSIENT_EVENT_TYPES, Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
-from .agent_accounts import CLAUDE, SECRET, AgentAccount
+from .agent_accounts import CLAUDE, CODEX, SECRET, AgentAccount
 from .login_gate import SENDING_KINDS, LoginGate
 from .accounts_view import AccountsView
 from .session_accounts import AccountUnusable, ClaudeRun, SessionAccounts
@@ -312,7 +312,7 @@ class CompanionDaemon:
         # (projects.DEFAULT_RECENTS_PATH) just by exercising start_session.
         self.recents_path = recents_path
         # Same injectability reason, for session_registry.py's own default
-        # path - see _try_resume_sdk_session for why this exists at all.
+        # path - see _try_resume_session for why this exists at all.
         # One database for everything, so a daemon run with a config of its own has sessions of its own.
         self.session_registry_path = session_registry_path or self.config_path
         # Injectable for the same reason as the paths above: tests must never
@@ -364,6 +364,8 @@ class CompanionDaemon:
         # What the phone was last told about each session, and what an earlier run of the companion left open.
         self.open_turns = OpenTurns(self.session_registry_path)
         self._left_open: list[OpenTurn] = []
+        # The sessions of the last run whose next message takes them up again.
+        self._can_go_on: set[str] = set()
         # What is still to be sent about the first of them, once begun.
         self._closing: Optional[list[tuple[str, dict[str, Any]]]] = None
         # Actions from the phone in progress. The loop itself keeps only weak references to tasks, so one that nothing
@@ -886,16 +888,30 @@ class CompanionDaemon:
     ) -> AdapterProtocol:
         # No permission_mode: Codex has no interactive per-tool-call approval (it runs under its own auto-review
         # mode).
-        await self._path_is_known()
-        await self.codex_adapter.connect(
+        begins_from = handed_over.thread_id if handed_over is not None else None
+        await self._start_codex(
             session_id,
+            account,
             cwd=cwd,
             model=model,
             sandbox=sandbox,
-            api_key=self.config.codex_personal_api_key if account.kind == SECRET else None,
             client_request_id=client_request_id,
+            thread_id=begins_from,
+            fork=begins_from is not None,
         )
         return self.codex_adapter
+
+    async def _start_codex(self, session_id: str, account: AgentAccount, **how: Any) -> None:
+        """Every start of a Codex session, new or resumed. Raises AccountUnusable when its account cannot be used."""
+        await self._path_is_known()
+        await self.accounts.prepare(account)
+        await self.codex_adapter.connect(
+            session_id,
+            api_key=self.config.codex_personal_api_key if account.kind == SECRET else None,
+            env=account.env() or None,
+            account=_account_fields(account),
+            **how,
+        )
 
     async def _start_session_for_agent(
         self,
@@ -942,6 +958,7 @@ class CompanionDaemon:
                         model,
                         permission_mode,
                         account,
+                        sandbox,
                         handed_over.origin if handed_over is not None else None,
                     )
                 except (OSError, ValueError, sqlite3.Error):
@@ -964,30 +981,30 @@ class CompanionDaemon:
         model: Optional[str],
         permission_mode: Optional[str],
         account: AgentAccount,
+        sandbox: Optional[str] = None,
         origin: Optional[str] = None,
     ) -> None:
-        # Only Claude sessions get a registry row. The row exists to resume a session after a restart, which
-        # resolves the cwd through ~/.claude/projects: a Codex session id can never match there, so its row
-        # could never be resumed and would stay 'active' forever. First, because it matters more than the list of
-        # recent projects.
-        if adapter is self.sdk_adapter:
-            login = await asyncio.to_thread(self.accounts.login, account)
-            await self.accounts.note_used(account)
-            async with self._session_registry_lock:
-                # Not one that has ended already: a row written now would say that it still runs.
-                if session_id in adapter.discover_sessions():
-                    await asyncio.to_thread(
-                        session_registry.upsert_session,
-                        session_id,
-                        cwd=cwd,
-                        model=model,
-                        permission_mode=permission_mode,
-                        has_messages=False,
-                        login=login.to_json() if login is not None else None,
-                        account=account.id,
-                        origin=origin,
-                        path=self.session_registry_path,
-                    )
+        # First, because it matters more than the list of recent projects.
+        login = await self.accounts.login_now(account, self.codex_adapter.client_of(session_id))
+        await self.accounts.note_used(account)
+        async with self._session_registry_lock:
+            # Not one that has ended already: a row written now would say that it still runs.
+            if session_id in adapter.discover_sessions():
+                await asyncio.to_thread(
+                    session_registry.upsert_session,
+                    session_id,
+                    cwd=cwd,
+                    model=model,
+                    permission_mode=permission_mode,
+                    has_messages=False,
+                    login=login.to_json() if login is not None else None,
+                    account=account.id,
+                    agent=account.agent,
+                    sandbox=sandbox,
+                    thread_id=self.codex_adapter.thread_of(session_id) if adapter is self.codex_adapter else None,
+                    origin=origin,
+                    path=self.session_registry_path,
+                )
         async with self._recents_lock:
             await asyncio.to_thread(projects.record_recent, cwd, self.recents_path)
 
@@ -1006,12 +1023,12 @@ class CompanionDaemon:
         # message would take the later one first.
         async with self._resume_locks.setdefault(session_id, asyncio.Lock()):
             if kind not in _RESUME_WORTHY_ACTION_KINDS:
-                return self._adapter_for(session_id) or await self._try_resume_sdk_session(session_id)
+                return self._adapter_for(session_id) or await self._try_resume_session(session_id)
             adapter = self._adapter_for(session_id, include_observed=False)
             if adapter is not None and adapter.is_active(session_id) is not False:
                 return adapter
             # None has it, or the one that does lost its process, where a message would wait for ever.
-            resumed = await self._try_resume_sdk_session(session_id)
+            resumed = await self._try_resume_session(session_id)
             if resumed is not None or adapter is not None:
                 return resumed
             return self._adapter_for(session_id)
@@ -1185,7 +1202,8 @@ class CompanionDaemon:
             }
             for sid in self.observe_adapter.discover_sessions()
         ]
-        # A restart empties sdk_adapter's memory, so these are listed from the registry, without starting them.
+        live = live_sdk_session_ids | set(self.codex_adapter.discover_sessions())
+        # A restart empties the adapters' memory, so these are listed from the registry, without starting them.
         try:
             async with self._session_registry_lock:
                 known = await asyncio.to_thread(
@@ -1196,9 +1214,15 @@ class CompanionDaemon:
             logger.exception("session_registry read failed while listing active sessions")
             known = []
         sessions.extend(
-            {"session_id": record.session_id, "cwd": record.cwd, "mode": "sdk_owned", "active": False}
+            {
+                "session_id": record.session_id,
+                "cwd": record.cwd,
+                "mode": "sdk_owned",
+                "active": False,
+                "agent": record.agent,
+            }
             for record in known
-            if record.session_id not in live_sdk_session_ids
+            if record.session_id not in live
         )
         try:
             accounts = await self.accounts.of_past_sessions([session["session_id"] for session in sessions])
@@ -1211,8 +1235,8 @@ class CompanionDaemon:
         return sessions
 
     async def _count_active_sessions(self) -> int:
-        """How many sessions a restart would cut off, which `precheck` and `update` ask. An idle Claude session is none
-        of them: its next message takes it up again, which a Codex session cannot do."""
+        """How many sessions a restart would cut off, which `precheck` and `update` ask. An idle one is none of them: its
+        next message takes it up again."""
         sessions = await self._gather_active_sessions()
         # An observed session runs in its own terminal or app, and goes on there whatever happens to this daemon.
         return sum(
@@ -1220,7 +1244,7 @@ class CompanionDaemon:
             for session in sessions
             if session["active"]
             and session["mode"] == "sdk_owned"
-            and (session["agent"] == "codex" or self.open_turns.is_open(session["session_id"]))
+            and self.open_turns.is_open(session["session_id"])
         )
 
     async def _persist_sdk_session_registry(
@@ -1250,6 +1274,12 @@ class CompanionDaemon:
                 path=self.session_registry_path,
             )
 
+    async def save_codex_settings(self, session_id: str, **changed: Optional[str]) -> None:
+        """The same for a Codex session's model or sandbox. A resume without the sandbox the person chose would give a
+        read-only session more access."""
+        async with self._session_registry_lock:
+            await asyncio.to_thread(session_registry.set_codex_settings, session_id, changed, self.session_registry_path)
+
     def _adapter_for(self, session_id: str, *, include_observed: bool = True) -> Optional[AdapterProtocol]:
         # In the order of self.adapters, so a Claude session this companion runs is found before the same one observed
         # from its transcript. `include_observed=False` is for a caller that has to try a resume first (see
@@ -1260,8 +1290,8 @@ class CompanionDaemon:
                 return adapter
         return None
 
-    async def _try_resume_sdk_session(self, session_id: str) -> Optional[SDKAdapter]:
-        """Reconnects a Claude session the daemon no longer holds, so an action for it after a companion restart is
+    async def _try_resume_session(self, session_id: str) -> Optional[AdapterProtocol]:
+        """Reconnects a session the daemon no longer holds, so an action for it after a companion restart is
         delivered rather than lost: a restart empties sdk_adapter's in-memory sessions, but the phone still knows
         the id.
 
@@ -1284,6 +1314,8 @@ class CompanionDaemon:
             return None
         if saved is not None and saved.status == "ended":
             return None
+        if saved is not None and saved.agent == CODEX:
+            return await self._resume_codex_session(saved)
         account = await self.login_gate.account_of(session_id, saved)
         refusal = await self.accounts.refusal(account)
         if account is None or refusal is not None:
@@ -1343,6 +1375,55 @@ class CompanionDaemon:
         self.agent_limits.note_session(session_id, account)
         return self.sdk_adapter
 
+    async def _resume_codex_session(self, saved: session_registry.SessionRecord) -> Optional[CodexAdapter]:
+        """The same for a Codex session: from its own conversation, or anew under its id when it never had one."""
+        session_id = saved.session_id
+        account = await self.login_gate.account_of(session_id, saved)
+        refusal = await self.accounts.refusal(account)
+        if account is None or refusal is not None:
+            if refusal is not None:
+                self._cannot_go_on[session_id] = refusal
+            return None
+        begin = {"thread_id": saved.thread_id}
+        if saved.has_messages is False:
+            begin = {"thread_id": await self._thread_begun_from(saved), "fork": True} if saved.origin else {"thread_id": None}
+        elif saved.thread_id is None:
+            return None
+        try:
+            await self._start_codex(
+                session_id, account, cwd=saved.cwd, model=saved.model, sandbox=saved.sandbox, **begin
+            )
+        except AccountUnusable as exc:
+            self._cannot_go_on[session_id] = exc
+            return None
+        except CodexThreadGone:
+            self._cannot_go_on[session_id] = AccountUnusable(
+                "Codex no longer has this conversation on your computer, so it cannot go on. Start a new session."
+            )
+            return None
+        except Exception:
+            logger.exception("failed to resume Codex session %r", session_id)
+            return None
+        async with self._session_registry_lock:
+            await asyncio.to_thread(
+                session_registry.upsert_session,
+                session_id,
+                cwd=saved.cwd,
+                model=saved.model,
+                permission_mode=saved.permission_mode,
+                account=account.id,
+                thread_id=self.codex_adapter.thread_of(session_id),
+                path=self.session_registry_path,
+            )
+        await self.accounts.note_used(account)
+        self.agent_limits.note_session(session_id, account)
+        return self.codex_adapter
+
+    async def _thread_begun_from(self, saved: session_registry.SessionRecord) -> Optional[str]:
+        async with self._session_registry_lock:
+            origin = await asyncio.to_thread(session_registry.get_session, saved.origin, self.session_registry_path)
+        return origin.thread_id if origin is not None else saved.thread_id
+
     async def _watch_active_sessions(self, ws: "websockets.WebSocketClientProtocol") -> None:
         """Begins forwarding, on this connection, for every session that has none: an observed one just discovered
         (there is no callback for that, only the list) and one whose forwarder ended with the connection before.
@@ -1376,6 +1457,10 @@ class CompanionDaemon:
 
     async def _read_left_open(self) -> list[OpenTurn]:
         try:
+            rows = await asyncio.to_thread(
+                session_registry.list_known_sessions, status="active", path=self.session_registry_path
+            )
+            self._can_go_on = {row.session_id for row in rows}
             return await asyncio.to_thread(self.open_turns.left_by_last_run)
         except (sqlite3.Error, OSError, ValueError):
             logger.exception("could not read what the last run left open")
@@ -1411,8 +1496,8 @@ class CompanionDaemon:
         ]
         # One that a message from the phone has already brought back is at work again.
         if self._adapter_for(turn.session_id, include_observed=False) is None:
-            if turn.agent == "codex":
-                # Only a Claude session can be taken up again from its transcript.
+            if turn.agent == "codex" and turn.session_id not in self._can_go_on:
+                # Started by a companion that did not write down which conversation of Codex's it was.
                 events.append(("session_ended", {"reason": "companion restarted"}))
             elif turn.turn_open:
                 events.append(("error", {"message": f"{RESTARTED} {SEND_TO_GO_ON}"}))
@@ -1469,12 +1554,13 @@ class CompanionDaemon:
         await self._note_open_turn(
             self.agent_limits.agent_for_adapter(adapter), session_id, event.type, event.data
         )
-        # Every way a Claude session stops (end, interrupt, disconnect, a crash, the stream ending) emits
+        own = adapter in (self.sdk_adapter, self.codex_adapter)
+        # Every way a session stops (end, interrupt, disconnect, a crash, the stream ending) emits
         # session_ended, so this is where the registry learns it, whichever path got there. Observed
         # sessions have no registry row.
         # A crash is not an end: the conversation is on disk, and the next message for it resumes it.
         if (
-            adapter is self.sdk_adapter
+            own
             and event.type == "session_ended"
             and event.data.get("reason") != "crashed"
         ):
@@ -1482,10 +1568,10 @@ class CompanionDaemon:
                 await asyncio.to_thread(
                     session_registry.mark_session_ended, session_id, self.session_registry_path
                 )
-        # Every message reaches Claude echoed as user_message, whether the phone sent it or a handoff
-        # seeded it, so this is where the registry learns the session has a transcript to resume.
+        # Every message reaches the agent echoed as user_message, whether the phone sent it or a handoff
+        # seeded it, so this is where the registry learns the session has a conversation to resume.
         if (
-            adapter is self.sdk_adapter
+            own
             and event.type == "user_message"
             and session_id not in self._recorded_first_message
         ):

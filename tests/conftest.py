@@ -23,7 +23,7 @@ from companion import (
     secret_store,
     session_accounts,
 )
-from companion.adapters import observe_adapter
+from companion.adapters import codex_adapter, observe_adapter
 from relay.settings import RelaySettings
 
 
@@ -61,7 +61,7 @@ def _no_real_login(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_real_accounts(tmp_path, monkeypatch):
+def _no_real_accounts(request, tmp_path, monkeypatch):
     """No test links into the user's own set-up, makes an account's folder in their home, or asks the real programs who
     is signed in."""
     monkeypatch.setattr(agent_accounts, "DEFAULT_ACCOUNTS_DIR", str(tmp_path / "agent-accounts"))
@@ -74,6 +74,13 @@ def _no_real_accounts(tmp_path, monkeypatch):
         raise RuntimeError("a test started the real claude")
 
     monkeypatch.setattr(session_accounts.SessionAccounts, "_new_client", staticmethod(_no_claude))
+
+    def _no_codex(env=None, *, key_in_memory=False):
+        raise RuntimeError("a test started the real codex")
+
+    if "test_codex_login" not in request.node.nodeid:
+        # That one runs the real engine on purpose, in a folder of its own.
+        monkeypatch.setattr(codex_adapter, "new_client", _no_codex)
 
     def _no_summary(*, prompt, options):
         raise RuntimeError("a test had the real claude write a summary")

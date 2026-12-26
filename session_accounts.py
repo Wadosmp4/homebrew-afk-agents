@@ -20,6 +20,7 @@ from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, project_key_fo
 
 from . import account_folders, account_state, history, login_identity, session_registry
 from .account_state import AccountChecks, AccountState
+from .codex_questions import quiet_codex, who_is_signed_in
 from .agent_accounts import (
     CLAUDE,
     CODEX,
@@ -114,6 +115,9 @@ class SessionAccounts:
         )
         self._states: dict[str, tuple[float, AccountState]] = {}
         self._first_looks: dict[str, asyncio.Lock] = {}
+        # Who each Codex account was last seen signed in as, with the state of its login file at that moment. Codex has to
+        # be started to say it.
+        self._codex_logins: dict[str, tuple[Any, Optional[Login], Optional[str]]] = {}
 
     # -- the accounts there are --------------------------------------------------------------------------------------
 
@@ -148,7 +152,7 @@ class SessionAccounts:
         """The account of a session, None when it was removed. A row from before there were accounts, like a chat that
         has none, goes with the usual one."""
         if saved is None or saved.account is None:
-            return self.usual(agent)
+            return self.usual(saved.agent if saved is not None else agent)
         return self.get(saved.account)
 
     async def of_session(self, session_id: str) -> Optional[AgentAccount]:
@@ -193,7 +197,7 @@ class SessionAccounts:
     def who(self, account: AgentAccount) -> str:
         """What tells one person's accounts apart, whichever entry they are reached by: the computer's login and an
         added account can be one and the same, and then share their limits."""
-        login = self.login(account) if account.agent == CLAUDE else None
+        login = self.login(account) if account.agent == CLAUDE else self._codex_logins.get(account.id, (None, None))[1]
         if login is None and account.kind == FOLDER:
             login = account.login
         return f"{login.account_id}/{login.organization_id}" if login is not None else account.id
@@ -226,6 +230,36 @@ class SessionAccounts:
         """Who this account is signed in as now. None for a saved secret, and when nobody is."""
         return login_identity.current_login(self.env(account))
 
+    async def login_now(self, account: AgentAccount, client: Any = None) -> Optional[Login]:
+        """The same for either agent. `client` is a Codex of this account that is running already and can be asked."""
+        if account.agent == CLAUDE:
+            return await asyncio.to_thread(self.login, account)
+        return (await self._codex_login(account, client))[0]
+
+    async def _codex_login(self, account: AgentAccount, client: Any = None) -> tuple[Optional[Login], Optional[str]]:
+        """(who, plan). The login file is only looked at from outside: what is in it is Codex's business."""
+        if account.kind == SECRET:
+            return None, None
+        folder = account.folder or account_folders.usual_dir(CODEX)
+        state = await asyncio.to_thread(_state_of_file, os.path.join(folder, "auth.json"))
+        if state is None:
+            # Kept somewhere else, as in the Keychain: a new sign-in is noticed within the minute.
+            state = ("no file", int(monotonic() / STATE_SECONDS))
+        known = self._codex_logins.get(account.id)
+        if known is not None and known[0] == state:
+            return known[1], known[2]
+        try:
+            if client is not None:
+                login, plan = await who_is_signed_in(client)
+            else:
+                async with quiet_codex(self._ctx.codex_adapter, account.env() or None) as quiet:
+                    login, plan = await who_is_signed_in(quiet)
+        except Exception as exc:
+            logger.info("could not start codex to ask who is signed in (%s)", type(exc).__name__)
+            login, plan = None, None
+        self._codex_logins[account.id] = (state, login, plan)
+        return login, plan
+
     async def state(self, account: AgentAccount, *, fresh: bool = False) -> AccountState:
         """What its program says about an added account. A good answer is used again for a minute. Any other is asked for
         anew, because the person may have seen to it meanwhile."""
@@ -233,6 +267,10 @@ class SessionAccounts:
         if not fresh and known is not None and monotonic() - known[0] < STATE_SECONDS:
             return known[1]
         state = await self.checks.look(account)
+        if account.agent == CODEX and state.usable and state.plan is None:
+            login, plan = await self._codex_login(account)
+            other = account.used and account.login is not None and login is not None and not account.login.same_as(login)
+            state = replace(state, status=account_state.OTHER_LOGIN if other else state.status, login=login, plan=plan)
         self._states.pop(account.id, None)
         twin = await asyncio.to_thread(self._twin, account, state) if state.usable and not account.used else None
         if twin is not None:
@@ -272,7 +310,7 @@ class SessionAccounts:
             return None
         if not await asyncio.to_thread(self.included):
             return AccountUnusable(PRO_ONLY, NEEDS_PRO)
-        login = await asyncio.to_thread(self.login, account)
+        login = await self.login_now(account)
         if login is None or (account.login is not None and not account.login.same_as(login)):
             self.forget_state(account.id)
         state = await self.state(account)
@@ -359,7 +397,7 @@ class SessionAccounts:
             rows = await asyncio.to_thread(
                 session_registry.list_known_sessions, status="active", path=self._ctx.session_registry_path
             )
-        open_now = set(self._ctx.sdk_adapter.discover_sessions())
+        open_now = {*self._ctx.sdk_adapter.discover_sessions(), *self._ctx.codex_adapter.discover_sessions()}
         return [row.session_id for row in rows if row.account == account.id and row.session_id in open_now]
 
     async def note_used(self, account: AgentAccount) -> None:
@@ -411,8 +449,12 @@ class SessionAccounts:
 
     @contextlib.asynccontextmanager
     async def quiet_client(self, account: AgentAccount) -> AsyncIterator[Any]:
-        """Claude Code started on this account to be asked something: without the person's hooks and tools, which belong
-        to sessions, and without leaving a conversation behind."""
+        """The agent's program started on this account to be asked something: without the person's hooks and tools, which
+        belong to sessions, and without leaving a conversation behind."""
+        if account.agent == CODEX:
+            async with quiet_codex(self._ctx.codex_adapter, account.env() or None) as codex:
+                yield codex
+            return
         run = await self.run(account)
         options = ClaudeAgentOptions(
             cwd=account.folder if account.folder is not None else os.path.expanduser("~"),
@@ -436,6 +478,14 @@ class SessionAccounts:
 
     # Replaced in tests.
     _new_client = staticmethod(lambda options: ClaudeSDKClient(options))
+
+
+def _state_of_file(path: str) -> Optional[tuple[int, int]]:
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
 
 
 async def _wait_for(path: Path, seconds: float) -> None:

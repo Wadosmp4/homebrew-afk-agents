@@ -236,6 +236,18 @@ def move_to_account(old_accounts: list[str], account: str, path: Optional[str] =
         conn.executemany("UPDATE sessions SET account = ? WHERE account = ?", [(account, old) for old in old_accounts])
 
 
+def set_codex_settings(session_id: str, changed: dict[str, Optional[str]], path: Optional[str] = None) -> None:
+    """`model` (None is Codex's default) or `sandbox`. No-op for an unknown or ended session."""
+    path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
+    with contextlib.closing(_connect(path)) as conn, conn:
+        for column in ("model", "sandbox"):
+            if column in changed:
+                conn.execute(
+                    f"UPDATE sessions SET {column} = ? WHERE session_id = ? AND status = 'active'",
+                    (changed[column], session_id),
+                )
+
+
 def clear_model(session_id: str, path: Optional[str] = None) -> None:
     """The session goes on with the CLI's own default. No-op for an unknown session_id."""
     path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH

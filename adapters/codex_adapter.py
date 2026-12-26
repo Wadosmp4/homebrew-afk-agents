@@ -19,13 +19,13 @@ import json
 import logging
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from ..attachments import format_attachment_note, message_echo
-from .base import OwnSessions, UnsupportedOperation, cancel_and_wait
+from .base import OwnSessions, UnsupportedOperation, cancel_and_wait, release_subscribers
 from .events import Event, EventSequencer, shorten_tool_input, truncate_tool_result_content
 
 logger = logging.getLogger(__name__)
@@ -55,8 +55,8 @@ HARD_LIMIT = "usage_limit"
 # Shown when Codex gives no reason.
 _TURN_FAILED = "Codex turn failed"
 
-# Shown when the Codex process of a session is gone. The conversation lived in it.
-ENGINE_STOPPED = "Codex stopped unexpectedly on your computer. Start a new session to go on."
+# Shown when the Codex process of a session is gone. Its conversation is on disk, and the next message takes it up again.
+ENGINE_STOPPED = "Codex stopped unexpectedly on your computer. Send a message to go on."
 
 # How many calls into one session's Codex may wait at once. Threads are only made as they are needed, usually two or three.
 _THREADS_PER_SESSION = 32
@@ -96,10 +96,17 @@ def _engine_is_gone(exc: BaseException) -> bool:
     return isinstance(exc, BrokenPipeError) or (isinstance(exc, CodexError) and not isinstance(exc, JsonRpcError))
 
 
-def _new_client(*, key_in_memory: bool) -> Any:
+class CodexThreadGone(Exception):
+    """Codex does not find the conversation a session is to go on with, or does not take it."""
+
+
+def new_client(env: Optional[Mapping[str, str]] = None, *, key_in_memory: bool = False) -> Any:
+    """`env` is laid over this process's own for the engine alone. It names the folder of an added account."""
     from openai_codex import AsyncCodex, CodexConfig
 
-    return AsyncCodex(CodexConfig(config_overrides=(_KEY_IN_MEMORY_ONLY,)) if key_in_memory else None)
+    return AsyncCodex(
+        CodexConfig(config_overrides=(_KEY_IN_MEMORY_ONLY,) if key_in_memory else (), env=dict(env) if env else None)
+    )
 
 
 def _login_file() -> str:
@@ -184,6 +191,14 @@ def _sandbox_from_wire(sandbox: Optional[str]) -> Optional[Any]:
     return Sandbox[sandbox] if sandbox is not None else None
 
 
+# Codex names its two windows only "primary" and "secondary". By their length they are the same two as Claude's.
+_WINDOWS_BY_MINUTES = {300: "five_hour", 10080: "seven_day"}
+
+
+def window_name(name: str, window: Any) -> str:
+    return _WINDOWS_BY_MINUTES.get(getattr(window, "window_duration_mins", None) or 0, name)
+
+
 def _status_from_used_percent(used_percent: int, rate_limit_reached_type: Optional[Any]) -> str:
     """The Claude CLI's status word ("allowed", "allowed_warning", "rejected") for one Codex usage window.
     `rate_limit_reached_type` can report a stop at less than 100%, when a workspace's credits are used up for
@@ -239,21 +254,29 @@ class CodexAdapter(OwnSessions):
         sandbox: Optional[str] = None,
         api_key: Optional[str] = None,
         client_request_id: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        thread_id: Optional[str] = None,
+        fork: bool = False,
+        account: Optional[Mapping[str, str]] = None,
     ) -> None:
-        """`api_key` is resolved by the caller, never read from this process's own environment: the daemon is the one
+        """`thread_id` is the conversation to go on with, or with `fork` the one to begin from in a new one. Raises
+        CodexThreadGone when Codex does not have it: starting an empty one in its place would look like a memory loss.
+        `account` goes out with session_started: what the phone calls the account the session runs on.
+
+        `api_key` is resolved by the caller, never read from this process's own environment: the daemon is the one
         place that knows whether the user chose their separate key ("personal") or the computer's own login
         ("vscode", no key passed). Without a key Codex uses whatever login it finds on this computer; with one, only
         this session does (see `_login_with_key`).
 
         An unknown `sandbox` raises: a session must not start with other access than the user chose."""
-        if session_id in self._sessions:
+        # One whose engine stopped may be started again under its id; only a live one stands in the way.
+        existing = self._sessions.get(session_id)
+        if existing is not None and not existing._ended:
             raise ValueError(f"session already connected: {session_id}")
 
         from openai_codex import ApprovalMode
 
-        client = (
-            self._client_factory() if self._client_factory is not None else _new_client(key_in_memory=bool(api_key))
-        )
+        client = self.client_for(env, key_in_memory=bool(api_key))
         _give_own_threads(client)
         # Until the session below exists nothing else holds the client, so whatever fails here has to close it.
         try:
@@ -261,9 +284,17 @@ class CodexAdapter(OwnSessions):
             if api_key:
                 await _login_with_key(client, api_key)
             resolved_cwd = cwd or self._cwd
-            thread = await client.thread_start(
-                approval_mode=ApprovalMode.auto_review, cwd=resolved_cwd, model=model, sandbox=sandbox_enum
-            )
+            how = {"approval_mode": ApprovalMode.auto_review, "cwd": resolved_cwd, "model": model, "sandbox": sandbox_enum}
+            if thread_id is None:
+                thread = await client.thread_start(**how)
+            else:
+                try:
+                    thread = await (client.thread_fork if fork else client.thread_resume)(thread_id, **how)
+                except Exception as exc:
+                    if _engine_is_gone(exc):
+                        raise
+                    logger.warning("Codex did not take up thread of session %s: %s", session_id, type(exc).__name__)
+                    raise CodexThreadGone(session_id) from exc
         except Exception:
             await client.close()
             raise
@@ -273,6 +304,8 @@ class CodexAdapter(OwnSessions):
         session.model = model
         session.sandbox = sandbox_enum
         self._sessions[session_id] = session
+        if existing is not None:
+            release_subscribers(existing)
         # `model` and `sandbox` as they came from the phone, the same words `session_model`/`session_sandbox` use later:
         # the dashboard shows the latest of either.
         session.emit(
@@ -283,19 +316,45 @@ class CodexAdapter(OwnSessions):
             model=model,
             sandbox=sandbox,
             client_request_id=client_request_id,
+            **(account or {}),
         )
         # For the whole session, not per turn: usage readings come on the client's global stream, whether or not a turn
         # is running.
         session.notification_task = asyncio.create_task(self._drain_account_notifications(session))
 
+    def client_for(self, env: Optional[Mapping[str, str]], *, key_in_memory: bool = False) -> Any:
+        """A client that is not connected yet, on the account this environment names."""
+        if self._client_factory is None:
+            return new_client(env, key_in_memory=key_in_memory)
+        return self._client_factory(env=env) if env else self._client_factory()
+
+    def client_of(self, session_id: str) -> Any:
+        """The connected client of a session, for a question that is not part of its conversation."""
+        session = self._sessions.get(session_id)
+        return session.client if session is not None and not session._ended else None
+
+    def thread_of(self, session_id: str) -> Optional[str]:
+        """What Codex calls this session's conversation."""
+        session = self._sessions.get(session_id)
+        thread_id = getattr(session.thread, "id", None) if session is not None else None
+        return thread_id if isinstance(thread_id, str) and thread_id else None
+
     async def send_message(
-        self, session_id: str, text: str, attachments: Sequence[Any] = (), *, client_action_id: Optional[str] = None
+        self,
+        session_id: str,
+        text: str,
+        attachments: Sequence[Any] = (),
+        *,
+        client_action_id: Optional[str] = None,
+        echo: bool = True,
     ) -> None:
+        """`echo=False` is for a message the phone has been told of already."""
         from openai_codex import TextInput
 
         session = self._get(session_id)
         turn_input: Any = _turn_input(text, attachments) if attachments else TextInput(text=text)
-        session.emit("user_message", **message_echo(text, attachments, client_action_id))
+        if echo:
+            session.emit("user_message", **message_echo(text, attachments, client_action_id))
         # One at a time and in the order they arrived: the daemon runs every action from the phone as its own task.
         async with session.send_lock:
             added = await self._add_to_running_turn(session, turn_input)
@@ -577,11 +636,12 @@ class CodexAdapter(OwnSessions):
 
     @staticmethod
     def _emit_rate_limit_from_snapshot(session: "_CodexSession", snapshot: Any) -> None:
-        """One `rate_limit` event per usage window. Codex names its two windows only "primary" and "secondary". Its
-        percent becomes the fraction Claude's readings use; the fields it has no counterpart for are None."""
-        for rate_limit_type, window in (("primary", snapshot.primary), ("secondary", snapshot.secondary)):
+        """One `rate_limit` event per usage window. Its percent becomes the fraction Claude's readings use; the fields it
+        has no counterpart for are None."""
+        for name, window in (("primary", snapshot.primary), ("secondary", snapshot.secondary)):
             if window is None:
                 continue
+            rate_limit_type = window_name(name, window)
             status = _status_from_used_percent(window.used_percent, snapshot.rate_limit_reached_type)
             # Codex sends these with every answer. Each one stored pushes something of the conversation out of what the
             # relay keeps, so only a change is sent. The reset time can be off by a second between two of them.
@@ -679,13 +739,17 @@ class CodexAdapter(OwnSessions):
             # Claude is made from. A full context window is not one. `root` can also be a richer model, which equals
             # neither.
             codex_error_info = notification.error.codex_error_info
+            code: dict[str, str] = {}
             if codex_error_info is not None:
                 from openai_codex.generated.v2_all import CodexErrorInfoValue
 
+                if codex_error_info.root == CodexErrorInfoValue.unauthorized:
+                    code = {"code": "signed_out"}
                 if codex_error_info.root in (
                     CodexErrorInfoValue.usage_limit_exceeded,
                     CodexErrorInfoValue.session_budget_exceeded,
                 ):
+                    code = {"code": "limit"}
                     session.emit(
                         "rate_limit",
                         rate_limit_type=HARD_LIMIT,
@@ -697,7 +761,7 @@ class CodexAdapter(OwnSessions):
                         raw=None,
                     )
             progress.failed = True
-            session.emit("error", message=getattr(notification.error, "message", _TURN_FAILED))
+            session.emit("error", message=getattr(notification.error, "message", _TURN_FAILED), **code)
             return
 
 

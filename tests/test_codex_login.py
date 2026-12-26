@@ -103,8 +103,10 @@ def test_only_a_session_on_the_key_gets_the_setting(monkeypatch):
 
     configs = []
     monkeypatch.setattr(openai_codex, "AsyncCodex", lambda config=None: configs.append(config))
-    codex_adapter_module._new_client(key_in_memory=False)
-    codex_adapter_module._new_client(key_in_memory=True)
+    codex_adapter_module.new_client()
+    codex_adapter_module.new_client(key_in_memory=True)
+    codex_adapter_module.new_client({"CODEX_HOME": "/an/account"})
 
-    assert configs[0] is None
+    assert configs[0].config_overrides == () and configs[0].env is None
     assert configs[1].config_overrides == ('cli_auth_credentials_store="ephemeral"',)
+    assert configs[2].env == {"CODEX_HOME": "/an/account"} and configs[2].config_overrides == ()

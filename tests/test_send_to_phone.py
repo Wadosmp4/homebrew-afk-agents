@@ -431,7 +431,7 @@ async def test_fetch_file_from_a_session_that_is_not_running_streams_without_res
     await _send(adapter, project / "notes.txt")
     (offer,) = [e.data for e in _events(adapter) if e.type == "file_offer"]
     await adapter.disconnect(SESSION)  # ended, or the computer restarted since
-    monkeypatch.setattr(daemon, "_try_resume_sdk_session", _no_resume)
+    monkeypatch.setattr(daemon, "_try_resume_session", _no_resume)
     phone = _Phone(ws, tmp_path / "phone")
 
     await _fetch(daemon, ws, offer["offer_id"])
@@ -447,7 +447,7 @@ async def test_fetch_file_refusal_for_a_session_that_is_not_running_still_reache
 ):
     daemon, ws = wired
     await adapter.disconnect(SESSION)
-    monkeypatch.setattr(daemon, "_try_resume_sdk_session", _no_resume)
+    monkeypatch.setattr(daemon, "_try_resume_session", _no_resume)
 
     await _fetch(daemon, ws, "never-offered")
 
