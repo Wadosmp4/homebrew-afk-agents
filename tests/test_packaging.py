@@ -30,3 +30,9 @@ def test_both_pyprojects_carry_the_same_version():
     root = tomllib.loads((COMPANION.parent / "pyproject.toml").read_text())["project"]["version"]
     standalone = tomllib.loads((COMPANION / "pyproject.toml").read_text())["project"]["version"]
     assert root == standalone
+
+
+def test_the_homebrew_service_is_given_homebrews_folders():
+    """launchd's own PATH has none of them, and Claude Code may be installed there."""
+    formula = (COMPANION.parent / "Formula" / "afk-agents.rb").read_text()
+    assert "environment_variables PATH: std_service_path_env" in formula.partition("service do")[2]

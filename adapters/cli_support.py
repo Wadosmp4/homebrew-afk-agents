@@ -54,7 +54,7 @@ def _fallback_locations() -> list[Path]:
 
 def _find_installed_cli() -> Optional[str]:
     """The `claude` the SDK starts when it bundles none and none is configured, in its own order (`_find_cli` in its
-    subprocess transport). The fixed folders matter: a companion started by launchd has a PATH without them."""
+    subprocess transport). The fixed folders are for a `claude` that is not on PATH."""
     return shutil.which("claude") or next((str(p) for p in _fallback_locations() if p.is_file()), None)
 
 

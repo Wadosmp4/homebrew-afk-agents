@@ -47,9 +47,11 @@ class _Daemon:
     """Stands in for CompanionDaemon, so that `main` runs without a relay or a session."""
 
     started: list[bool] = []
+    asks_the_shell: list[bool] = []
 
-    def __init__(self, config, *, config_path, status_socket_path):
+    def __init__(self, config, *, config_path, status_socket_path, login_path):
         self.config_path = config_path
+        _Daemon.asks_the_shell.append(login_path is not None)
 
     async def run(self):
         _Daemon.started.append(single_instance.is_running(self.config_path))
@@ -57,7 +59,7 @@ class _Daemon:
 
 @pytest.fixture
 def run_main(monkeypatch, config_path):
-    _Daemon.started = []
+    _Daemon.started, _Daemon.asks_the_shell = [], []
     monkeypatch.setattr(daemon_module, "CompanionDaemon", _Daemon)
 
     def run(*, terminal: bool):
@@ -72,6 +74,14 @@ def test_the_only_copy_starts_and_holds_the_lock_while_it_runs(run_main, termina
     run_main(terminal=terminal)
 
     assert _Daemon.started == [True]
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_only_the_service_asks_the_shell_where_programs_are(run_main, terminal):
+    """At a terminal PATH is the user's already, with whatever they changed in that window."""
+    run_main(terminal=terminal)
+
+    assert _Daemon.asks_the_shell == [not terminal]
 
 
 def test_a_second_copy_at_a_terminal_says_so_and_fails(run_main, other_copy, capsys):

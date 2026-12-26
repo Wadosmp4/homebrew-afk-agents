@@ -47,6 +47,7 @@ import websockets
 from . import attachments, history, projects, session_registry, single_instance
 from .invite import check_ws_url
 from .keyring import Keyring
+from .login_path import LoginPath
 from .open_turns import OpenTurn, OpenTurns
 from .sealed_link import SealedLink
 from .actions import attachments as attachment_actions
@@ -203,8 +204,11 @@ class CompanionDaemon:
         session_registry_path: Optional[str] = None,
         status_socket_path: Optional[str] = None,
         attachments_root: Optional[str] = None,
+        login_path: Optional[LoginPath] = None,
     ):
         self.config = config
+        # None leaves PATH as it is: at a terminal it is the user's own already.
+        self.login_path = login_path
         # Made at the first connection: it creates this computer's keys.
         self.keyring: Optional[Keyring] = None
         self.config_path = config_path or DEFAULT_SESSION_REGISTRY_PATH
@@ -345,6 +349,8 @@ class CompanionDaemon:
         self._stop_event.set()
 
     async def run(self) -> None:
+        if self.login_path is not None:
+            self.login_path.begin()
         await self.observe_adapter.start()
         try:
             # Inside the try, so a failure here still stops the observe adapter. Before the connect loop, because
@@ -396,6 +402,8 @@ class CompanionDaemon:
                 self._backoff = min(self._backoff * 2, self.config.reconnect_max_delay)
         finally:
             await cancel_and_wait(self._sweep_task)
+            if self.login_path is not None:
+                await self.login_path.stop()
             await self.observe_adapter.stop()
             await self.status_server.stop()
             # A session's background task would otherwise outlive the daemon and be destroyed while pending.
@@ -729,9 +737,14 @@ class CompanionDaemon:
 
     # -- starting a session ----------------------------------------------------------------------------------
 
+    async def _path_is_known(self) -> None:
+        if self.login_path is not None:
+            await self.login_path.ready()
+
     async def _connect_claude_session(
         self, session_id: str, *, cwd, model, permission_mode, sandbox, client_request_id
     ) -> AdapterProtocol:
+        await self._path_is_known()
         await self.sdk_adapter.connect(
             session_id,
             cwd=cwd,
@@ -752,6 +765,7 @@ class CompanionDaemon:
         # No permission_mode: Codex has no interactive per-tool-call approval (it runs under its own auto-review
         # mode). The key is the configured personal one only while Codex's own account choice is "personal";
         # this never reads Claude's account fields, nor the reverse.
+        await self._path_is_known()
         await self.codex_adapter.connect(
             session_id,
             cwd=cwd,
@@ -1072,6 +1086,7 @@ class CompanionDaemon:
                 return None
             cwd = saved.cwd
             resume = None
+        await self._path_is_known()
         try:
             await self.sdk_adapter.connect(
                 session_id,
@@ -1358,7 +1373,12 @@ def main(config_path: Optional[str] = None, status_socket_path: Optional[str] = 
     except ValueError as exc:
         logger.error("Not connecting: %s", exc)
         raise SystemExit(1) from None
-    daemon = CompanionDaemon(config, config_path=resolved_config_path, status_socket_path=status_socket_path)
+    daemon = CompanionDaemon(
+        config,
+        config_path=resolved_config_path,
+        status_socket_path=status_socket_path,
+        login_path=None if at_a_terminal else LoginPath(),
+    )
     try:
         asyncio.run(daemon.run())
     except KeyboardInterrupt:
