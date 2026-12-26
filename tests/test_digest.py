@@ -96,6 +96,22 @@ async def test_an_empty_response_fails_closed_to_none():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("write", [
+    lambda query_fn: digest.generate_digest(_SAMPLE_EVENTS, query_fn=query_fn),
+    lambda query_fn: digest.compose_cross_session_digest([{"cwd": "/repo", "text": "notes"}], query_fn=query_fn),
+], ids=["one session", "several"])
+async def test_a_refusal_is_no_summary(write):
+    """At the usage limit Claude Code answers in words of its own. A handoff made then would give the other agent
+    "You've hit your limit" as all there is to know about the session."""
+
+    async def query_fn(*, prompt, options):
+        refusal = [TextBlock(text="You've hit your session limit · resets 3pm")]
+        yield AssistantMessage(content=refusal, model="<synthetic>", error="rate_limit")
+
+    assert await write(query_fn) is None
+
+
+@pytest.mark.asyncio
 async def test_no_tools_are_offered_to_the_digest_session():
     """A summary only reads what it is given."""
     captured = {}

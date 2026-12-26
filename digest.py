@@ -252,12 +252,16 @@ def get_api_client() -> Optional[Any]:
 
 
 async def _first_text(messages: Any, seen: Optional[list[str]] = None) -> Optional[str]:
-    """The first text a one-shot query answers with, "" for an empty one and None when it ends without any. `seen`
-    collects the kinds of messages that came."""
+    """The first text a one-shot query answers with, "" for an empty one and None when it ends without any or is refused.
+    `seen` collects the kinds of messages that came."""
     async for message in messages:
         if seen is not None:
             seen.append(type(message).__name__)
         if isinstance(message, AssistantMessage):
+            if message.error is not None:
+                # Claude Code says "You've hit your limit" and the like in the place of an answer.
+                logger.warning("no summary was written: %s", message.error)
+                return None
             for block in message.content:
                 if isinstance(block, TextBlock):
                     return block.text.strip()
