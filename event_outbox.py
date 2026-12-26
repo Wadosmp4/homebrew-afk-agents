@@ -91,7 +91,8 @@ class EventOutbox:
         if ref not in self._waiting:
             return None
         if busy:
-            self._waiting.move_to_end(ref)
+            if not self._relay_names_refs:
+                self._waiting.move_to_end(ref)  # the next answer is about the one after it
             return ref
         del self._waiting[ref]
         return None

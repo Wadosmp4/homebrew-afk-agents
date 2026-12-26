@@ -4,9 +4,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 
+import psycopg
 import pytest
 
+from companion import daemon as daemon_module
 from companion import e2ee, event_outbox, sealed_link
 from companion.config import CompanionConfig, save_config
 from companion.daemon import CompanionDaemon
@@ -169,6 +172,143 @@ async def test_an_event_the_relay_was_too_busy_for_is_sent_again(keyring, monkey
     assert link.ws.sent[0] == link.ws.sent[1]
 
 
+def _busy(wire: dict) -> dict:
+    return {"type": "error", "detail": "event_rate_limited", "ref": wire["ref"]}
+
+
+def _texts(keyring, socket) -> list[str]:
+    return [_text(keyring, wire["event"]) for wire in socket.sent]
+
+
+async def test_only_so_much_is_on_its_way_without_an_answer(keyring, monkeypatch):
+    monkeypatch.setattr(sealed_link, "MAX_UNANSWERED_EVENTS", 3)
+    link = SealedLink(Socket(), keyring)
+    sending = [asyncio.create_task(link.send(_message(f"m{n}"))) for n in range(5)]
+    await asyncio.sleep(0.01)
+    assert _texts(keyring, link.ws) == ["m0", "m1", "m2"]
+
+    await link.receive(_stored(link.ws.sent[1]))
+    await asyncio.sleep(0.01)
+    assert _texts(keyring, link.ws) == ["m0", "m1", "m2", "m3"]
+
+    await link.receive(_stored(link.ws.sent[0]))
+    await asyncio.gather(*sending)
+    assert _texts(keyring, link.ws)[-1] == "m4"
+
+
+async def test_large_events_count_by_their_size_and_one_may_always_go(keyring, monkeypatch):
+    monkeypatch.setattr(sealed_link, "MAX_UNANSWERED_CHARS", 5000)
+    link = SealedLink(Socket(), keyring)
+    sending = [asyncio.create_task(link.send(_message(size * "x"))) for size in (9000, 1)]
+    await asyncio.sleep(0.01)
+    assert len(link.ws.sent) == 1
+
+    await link.receive(_stored(link.ws.sent[0]))
+    await asyncio.gather(*sending)
+    assert len(link.ws.sent) == 2
+
+
+async def test_what_was_left_unconfirmed_goes_in_the_same_portions(keyring, monkeypatch):
+    monkeypatch.setattr(sealed_link, "MAX_UNANSWERED_EVENTS", 2)
+    outbox = EventOutbox()
+    for n in range(3):
+        outbox.add({"session_id": "s1", "n": n})
+    link = SealedLink(Socket(), keyring, outbox)
+    resending = asyncio.create_task(link.resend_unconfirmed())
+    await asyncio.sleep(0.01)
+    assert [wire["event"]["n"] for wire in link.ws.sent] == [0, 1]
+    await link.receive(_stored(link.ws.sent[0]))
+    await resending
+    assert [wire["event"]["n"] for wire in link.ws.sent] == [0, 1, 2]
+
+
+async def test_a_question_does_not_wait_behind_another_sessions_backlog(keyring, monkeypatch):
+    monkeypatch.setattr(sealed_link, "MAX_UNANSWERED_EVENTS", 5)
+    link = SealedLink(Socket(), keyring)
+
+    async def long_session():
+        for n in range(500):
+            await link.send(_message(f"old {n}", "busy"))
+
+    backlog = asyncio.create_task(long_session())
+    await asyncio.sleep(0.01)
+    question = asyncio.create_task(link.send(_message("question", "other")))
+    answered = 0
+    while not question.done():
+        await asyncio.sleep(0)
+        if answered < len(link.ws.sent):
+            await link.receive(_stored(link.ws.sent[answered]))
+            answered += 1
+
+    assert len(link.ws.sent) <= 7
+    # In its own session the order holds.
+    old = [text for text in _texts(keyring, link.ws) if text != "question"]
+    assert old == [f"old {n}" for n in range(len(old))]
+    backlog.cancel()
+
+
+async def test_an_answer_a_phone_waits_for_goes_out_whatever_else_waits(keyring, monkeypatch):
+    monkeypatch.setattr(sealed_link, "MAX_UNANSWERED_EVENTS", 1)
+    link = SealedLink(Socket(), keyring)
+    await link.send(_message("one"))
+    waiting = asyncio.create_task(link.send(_message("two")))
+    await asyncio.wait_for(link.send(_message("listing", transient=True)), timeout=1)
+    assert _texts(keyring, link.ws) == ["one", "listing"]
+    waiting.cancel()
+
+
+async def test_after_a_refusal_everything_behind_it_goes_again_in_order_before_anything_new(keyring, monkeypatch):
+    monkeypatch.setattr(sealed_link, "BUSY_RETRY_SECONDS", 0.02)
+    link = SealedLink(Socket(), keyring)
+    for text in ("one", "two", "three"):
+        await link.send(_message(text))
+    one, two, three = link.ws.sent
+    await link.receive(_stored(one))
+    await link.receive(_busy(two))
+    # Offered once although it cannot be stored either: the relay tells phones of a request it could not store.
+    await link.send(_message("four"))
+    four = link.ws.sent[-1]
+    for wire in (three, four):
+        await link.receive(_busy(wire))
+    link.ws.sent.clear()
+
+    await _wait_until(lambda: len(link.ws.sent) == 1)
+    later = asyncio.create_task(link.send(_message("five")))
+    await asyncio.sleep(0.05)
+    assert link.ws.sent == [two]  # whether the relay takes events again is found out with one
+    await link.receive(_stored(two))
+    await later
+    assert _texts(keyring, link.ws) == ["two", "three", "four", "five"]
+
+
+async def test_a_relay_that_stores_nothing_is_asked_less_and_less_often(keyring, monkeypatch):
+    monkeypatch.setattr(sealed_link, "BUSY_RETRY_SECONDS", 0.02)
+    link = SealedLink(Socket(), keyring)
+    await link.send(_message("one"))
+    answered = 0
+    for _ in range(40):
+        if answered < len(link.ws.sent):
+            await link.receive(_busy(link.ws.sent[answered]))
+            answered += 1
+        await asyncio.sleep(0.01)
+    # At 20, 60, 140 and 300 ms; every 20 ms would be up to twenty times.
+    assert 3 <= len(link.ws.sent) <= 6
+
+
+async def test_a_refused_event_keeps_its_place_for_the_next_connection(keyring):
+    outbox = EventOutbox()
+    first = SealedLink(Socket(), keyring, outbox)
+    await first.send(_message("one"))
+    await first.send(_message("two"))
+    await first.receive(_busy(first.ws.sent[0]))
+    first.ended()
+
+    second = SealedLink(Socket(), keyring, outbox)
+    await second.resend_unconfirmed()
+
+    assert _texts(keyring, second.ws) == ["one", "two"]
+
+
 async def test_a_relay_that_does_not_know_refs_confirms_events_in_order(keyring):
     outbox = EventOutbox()
     link = SealedLink(Socket(), keyring, outbox)
@@ -296,6 +436,55 @@ async def test_events_whose_confirmation_was_lost_are_stored_once(tmp_path, pg_u
 
         await _wait_until(lambda: len(daemon.event_outbox) == 0, timeout=5)
         assert _messages_in_relay(app, daemon, session.session_id) == ["before", *(f"m{n}" for n in range(5))]
+
+
+async def test_a_long_backlog_does_not_end_the_connection(tmp_path, pg_url, monkeypatch):
+    """The relay reads on only once it has stored what it read, and the answer to a keepalive ping waits as long."""
+    monkeypatch.setattr(sealed_link, "MAX_UNANSWERED_EVENTS", 20)
+    connect = daemon_module.websockets.connect
+    monkeypatch.setattr(
+        daemon_module.websockets,
+        "connect",
+        lambda *args, **options: connect(*args, **{**options, "ping_interval": 0.5, "ping_timeout": 0.5}),
+    )
+    async with _running(tmp_path, pg_url) as (app, daemon, _tunnel, session):
+        cache, append = app.state.event_cache, app.state.event_cache.append
+
+        def slowly(*args):
+            time.sleep(0.005)
+            return append(*args)
+
+        monkeypatch.setattr(cache, "append", slowly)
+        connections = daemon.connect_attempts
+        for n in range(400):
+            session.emit("assistant_message", text=f"m{n}")
+
+        await _wait_until(
+            lambda: app.state.db.query_one("SELECT COUNT(*) AS n FROM replay_events")["n"] >= 401, timeout=20
+        )
+        assert daemon.connect_attempts == connections
+
+
+async def test_events_a_full_database_refused_are_stored_in_order_on_the_same_connection(tmp_path, pg_url, monkeypatch):
+    monkeypatch.setattr(sealed_link, "BUSY_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr(event_outbox, "MAX_CONNECTIONS_PER_EVENT", 1)
+    async with _running(tmp_path, pg_url) as (app, daemon, _tunnel, session):
+        cache, append, connections = app.state.event_cache, app.state.event_cache.append, daemon.connect_attempts
+
+        def full(*_args):
+            raise psycopg.errors.DiskFull("no space left")
+
+        monkeypatch.setattr(cache, "append", full)
+        for n in range(10):
+            session.emit("assistant_message", text=f"full {n}")
+        await asyncio.sleep(0.3)
+        monkeypatch.setattr(cache, "append", append)
+        session.emit("assistant_message", text="after")
+
+        expected = ["before", *(f"full {n}" for n in range(10)), "after"]
+        await _wait_until(lambda: len(_messages_in_relay(app, daemon, session.session_id)) == len(expected), timeout=5)
+        assert _messages_in_relay(app, daemon, session.session_id) == expected
+        assert daemon.connect_attempts == connections
 
 
 async def test_events_a_failing_database_refused_are_stored_once_it_is_back(tmp_path, pg_url, monkeypatch):

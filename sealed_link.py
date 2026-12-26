@@ -8,7 +8,7 @@ import binascii
 import contextlib
 import json
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import websockets.exceptions
 
@@ -24,8 +24,16 @@ _CLEAR_TRANSFER_FIELDS = ("kind", "transfer_id", "size", "offset")
 # Phone commands about trust, answered here and never shown to a session.
 _FORGET_PHONE = "forget_phone"
 _TRUST_PHONE = "trust_phone"
-# How long to wait before sending again an event the relay was too busy for.
+# What may be on its way to the relay without an answer. The relay reads on only once it has stored what it read, so a
+# keepalive ping waits behind every event sent before it, and one not answered in ten seconds ends the connection.
+MAX_UNANSWERED_EVENTS = 100
+MAX_UNANSWERED_CHARS = 256 * 1024
+# How long to wait before sending again what the relay could not store, and the most that grows to while it still cannot.
 BUSY_RETRY_SECONDS = 1.0
+MAX_BUSY_RETRY_SECONDS = 30.0
+# Meanwhile new events go on being offered once each, because the relay tells phones of a request it could not store. Past
+# this many waiting ones they stay with their sessions.
+MAX_WAITING_WHILE_REFUSED = 1000
 
 
 def _trim(value: Any, limit: int) -> Any:
@@ -50,7 +58,16 @@ class SealedLink:
         if not self._unconfirmed:
             self._caught_up.set()
         self.is_over = False
-        self._retries: set[asyncio.Task] = set()
+        # Every write of an event that the relay stores. First come, first served: each session waits here with one event
+        # at a time, so one with thousands behind it does not hold up another session's question.
+        self._turn = asyncio.Lock()
+        # The events sent and not answered yet, with the length of each.
+        self._unanswered: dict[str, int] = {}
+        self._refused = False
+        self._again: Optional[asyncio.Task] = None
+        # Set by every answer, for whoever waits for one.
+        self._news = asyncio.Event()
+        # Not confirmed yet, and written to this connection.
         self._written: set[str] = set()
 
     def __aiter__(self):
@@ -64,8 +81,9 @@ class SealedLink:
         self.is_over = True
         # Whoever still waits to write to it finds that out now, instead of waiting for good.
         self._caught_up.set()
-        for task in self._retries:
-            task.cancel()
+        self._news.set()
+        if self._again is not None:
+            self._again.cancel()
         self.outbox.connection_ended(self._written)
 
     # --- sending ---
@@ -77,12 +95,14 @@ class SealedLink:
             if event is None:
                 return
             if not needs_confirmation(event):
-                await self._write_event(event)
+                await self.ws.send(self._event_frame(event))
                 return
             # Kept before anything here can wait: a caller cancelled from now on has not lost it.
             ref = self.outbox.add(event)
             await self._caught_up.wait()
-            await self._write_event(event, ref)
+            await self._until(lambda: not self._refused or len(self.outbox) <= MAX_WAITING_WHILE_REFUSED)
+            async with self._turn:
+                await self._write_event(ref, event)
             return
         if message.get("type") == "transfer":
             sealed = self._seal_transfer(message.get("device_id"), message.get("transfer"))
@@ -94,25 +114,68 @@ class SealedLink:
 
     async def resend_unconfirmed(self) -> None:
         """Runs once at the start of a connection, beside the loop that reads the answers."""
-        for ref, event in self._unconfirmed:
-            await self._write_event(event, ref)
+        async with self._turn:
+            for ref, event in self._unconfirmed:
+                await self._write_event(ref, event)
         if self._unconfirmed:
             logger.info("sent %d events again that the relay had not confirmed", len(self._unconfirmed))
             self._unconfirmed = []
         self._caught_up.set()
 
-    async def _send_when_less_busy(self, ref: str) -> None:
-        await asyncio.sleep(BUSY_RETRY_SECONDS)
-        event = self.outbox.get(ref)
-        if event is not None:
-            with contextlib.suppress(OSError, websockets.exceptions.WebSocketException):
-                await self._write_event(event, ref)
+    async def _until(self, ready: Callable[[], bool]) -> None:
+        while not ready() and not self.is_over:
+            self._news.clear()
+            await self._news.wait()
 
-    async def _write_event(self, event: dict[str, Any], ref: Optional[str] = None) -> None:
-        if ref is not None:
-            self._written.add(ref)
+    async def _write_event(self, ref: str, event: dict[str, Any]) -> None:
+        """Only while holding `_turn`."""
+        await self._until(
+            lambda: len(self._unanswered) < MAX_UNANSWERED_EVENTS
+            and sum(self._unanswered.values()) < MAX_UNANSWERED_CHARS
+        )
         # The token is added as it is written, because it may have been replaced since the event was sealed.
-        await self.ws.send(self._event_frame(event, ref))
+        frame = self._event_frame(event, ref)
+        self._unanswered[ref] = len(frame)
+        self._written.add(ref)
+        await self.ws.send(frame)
+
+    def _answered(self, message: dict[str, Any]) -> bool:
+        """Takes one answer from the relay. True when it could not store the event and wants it again."""
+        busy = self.outbox.settle(message)
+        for ref in [ref for ref in self._unanswered if ref == busy or self.outbox.get(ref) is None]:
+            del self._unanswered[ref]
+            if ref != busy:
+                self._written.discard(ref)
+        if busy is not None:
+            self._refused = True
+            if self._again is None:
+                logger.warning("the relay cannot store events right now: they are kept here and sent again")
+                self._again = asyncio.create_task(self._send_refused_again())
+        self._news.set()
+        return busy is not None
+
+    async def _send_refused_again(self) -> None:
+        """Until the relay takes them. It refuses everything that follows a refused event until it has that one, so all
+        of them go again in their order, before anything new: a session's events arrive as they happened."""
+        pause = BUSY_RETRY_SECONDS
+        with contextlib.suppress(OSError, websockets.exceptions.WebSocketException):
+            while self._refused:
+                await asyncio.sleep(pause)
+                pause = min(pause * 2, MAX_BUSY_RETRY_SECONDS)
+                async with self._turn:
+                    await self._until(lambda: not self._unanswered)
+                    self._refused = False
+                    waiting = [(ref, event) for ref, event in self.outbox.waiting() if ref in self._written]
+                    # The first alone: the others go only once it is known that the relay takes events again.
+                    for ref, event in waiting[:1]:
+                        await self._write_event(ref, event)
+                        await self._until(lambda: not self._unanswered)
+                    for ref, event in waiting[1:]:
+                        if self._refused:
+                            break
+                        pause = BUSY_RETRY_SECONDS
+                        await self._write_event(ref, event)
+            self._again = None
 
     def _event_frame(self, event: dict[str, Any], ref: Optional[str] = None) -> str:
         message = {"token": self.keyring.config.device_token, "type": "event", "event": event}
@@ -158,12 +221,7 @@ class SealedLink:
         """The message as the daemon should handle it, or None when it was dealt with here or cannot be trusted."""
         kind = message.get("type")
         if kind in ("ack", "error"):
-            busy = self.outbox.settle(message)
-            if busy is not None:
-                task = asyncio.create_task(self._send_when_less_busy(busy))
-                self._retries.add(task)
-                task.add_done_callback(self._retries.discard)
-            return message
+            return None if self._answered(message) else message
         if kind == "action":
             return await self._receive_action(message.get("action"))
         if kind == "transfer":
