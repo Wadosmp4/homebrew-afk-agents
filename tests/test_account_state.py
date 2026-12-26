@@ -85,6 +85,13 @@ async def test_a_signed_in_account(checks, programs, store):
 
 
 @pytest.mark.asyncio
+async def test_claude_is_told_whose_keychain_to_look_in(checks, programs, store, monkeypatch):
+    monkeypatch.delenv("USER", raising=False)
+    programs.says(json.dumps(GOOD), before='[ -n "$USER" ] || { echo \'{"loggedIn": false}\'; exit 1; }')
+    assert (await checks.look(_add(store))).usable
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("known, status", [(None, account_state.NEW), (WORK, account_state.SIGNED_OUT)])
 async def test_an_account_that_is_not_signed_in(checks, programs, store, known, status):
     programs.says('{"loggedIn": false, "authMethod": "none"}', code=1)

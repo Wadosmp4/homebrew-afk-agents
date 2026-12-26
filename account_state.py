@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import getpass
 import json
 import logging
 import os
@@ -188,6 +189,8 @@ class AccountChecks:
         """(exit code, all it wrote), or None when it did not answer in time or could not be started. The folder is
         always set, so that none of this can reach the computer's own login."""
         env: dict[str, Any] = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        # Claude Code looks a login up in the Keychain under this name. Without it, it says that nobody is signed in.
+        env.setdefault("USER", getpass.getuser())
         env.update(self._base_env())
         own = account.env()
         if not own:
