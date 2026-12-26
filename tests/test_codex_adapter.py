@@ -6,6 +6,10 @@ here."""
 from __future__ import annotations
 
 import asyncio
+import gc
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from openai_codex.generated.v2_all import (
@@ -40,7 +44,7 @@ from openai_codex.models import (
 from openai_codex import Sandbox
 
 from companion.adapters.base import AdapterProtocol
-from companion.adapters.codex_adapter import CodexAdapter, UnsupportedOperation
+from companion.adapters.codex_adapter import ENGINE_STOPPED, CodexAdapter, UnsupportedOperation
 
 _STOP = object()
 
@@ -1439,6 +1443,151 @@ async def test_the_drain_gives_up_after_exhausting_consecutive_failure_retries(a
     await asyncio.wait_for(_wait_until_done(session.notification_task), timeout=1)
     assert session.notification_task.done()
     assert not session.notification_task.cancelled()  # it ended by itself
+
+
+# Speaks enough of the engine's protocol for the real client to open a thread and start a turn that never ends. Its first
+# command is announced and stays open.
+_STAND_IN_ENGINE = """
+import json, sys
+def say(message):
+    print(json.dumps(message), flush=True)
+thread = {
+    "id": "t1", "cliVersion": "0", "createdAt": 0, "updatedAt": 0, "cwd": "/", "ephemeral": False, "preview": "",
+    "modelProvider": "openai", "sessionId": "x", "source": "appServer", "status": {"type": "idle"}, "turns": [],
+}
+command = {
+    "type": "commandExecution", "id": "item-1", "command": "make", "commandActions": [], "cwd": "/", "status": "inProgress",
+}
+answers = {
+    "initialize": {"userAgent": "codex/0.147.0 (test)"},
+    "thread/start": {
+        "approvalPolicy": "on-request", "approvalsReviewer": "auto_review", "cwd": "/", "model": "m",
+        "modelProvider": "openai", "sandbox": {"type": "readOnly"}, "thread": thread,
+    },
+    "turn/start": {"turn": {"id": "turn-1", "items": [], "status": "inProgress"}},
+}
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" in request:
+        say({"id": request["id"], "result": answers.get(request["method"], {})})
+    if request["method"] == "turn/start":
+        started = {"threadId": "t1", "turnId": "turn-1", "startedAtMs": 0, "item": command}
+        say({"method": "item/started", "params": started})
+"""
+
+
+@pytest.fixture
+async def adapter_with_engines(tmp_path):
+    """The real client, each time with a process of its own that stands in for the Codex engine."""
+    from openai_codex import AsyncCodex, CodexConfig
+
+    engine = tmp_path / "engine.py"
+    engine.write_text(_STAND_IN_ENGINE)
+    a = CodexAdapter(
+        client_factory=lambda: AsyncCodex(CodexConfig(launch_args_override=(sys.executable, str(engine))))
+    )
+    yield a
+    await a.disconnect_all()
+
+
+def _engine_process(adapter, session_id: str):
+    return adapter._sessions[session_id].client._client._sync._proc
+
+
+@pytest.mark.asyncio
+async def test_open_sessions_leave_the_shared_threads_to_the_rest_of_the_companion(adapter_with_engines):
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=2))
+    for session_id in ("s1", "s2", "s3"):
+        await asyncio.wait_for(adapter_with_engines.connect(session_id, cwd="/"), timeout=10)
+    await adapter_with_engines.send_message("s1", "build it")
+
+    assert await asyncio.wait_for(asyncio.to_thread(lambda: "answered"), timeout=5) == "answered"
+
+
+
+def _codex_threads() -> list[str]:
+    gc.collect()
+    return [t.name for t in threading.enumerate() if t.name.startswith("codex")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["ended", "engine gone"])
+async def test_a_session_that_is_over_leaves_no_thread_waiting(adapter_with_engines, how):
+    """Also not the one that waits for the next word of a turn: such a thread would keep the companion from exiting."""
+    await adapter_with_engines.connect("s1", cwd="/")
+    await adapter_with_engines.send_message("s1", "build it")
+    if how == "engine gone":
+        _engine_process(adapter_with_engines, "s1").kill()
+        await _events_to_the_end(adapter_with_engines, "s1")
+    await adapter_with_engines.disconnect("s1")
+    if how == "ended":
+        events = await _events_to_the_end(adapter_with_engines, "s1")
+        assert events[-1] == ("session_ended", "disconnected")
+        assert not [event for event in events if event[0] in ("error", "waiting_for_input")]
+
+    for _ in range(100):
+        if not _codex_threads():
+            break
+        await asyncio.sleep(0.05)
+    assert _codex_threads() == []
+
+
+async def _events_to_the_end(adapter, session_id: str) -> list[tuple]:
+    async def read():
+        return [
+            (e.type, e.data.get("message") or e.data.get("reason") or e.data.get("content"))
+            async for e in adapter.subscribe(session_id)
+        ]
+
+    return await asyncio.wait_for(read(), timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_engine_is_gone_ends_and_says_so_once(adapter_with_engines):
+    await adapter_with_engines.connect("s1", cwd="/")
+    _engine_process(adapter_with_engines, "s1").kill()
+
+    assert await _events_to_the_end(adapter_with_engines, "s1") == [
+        ("session_started", None),
+        ("error", ENGINE_STOPPED),
+        ("session_ended", "crashed"),
+    ]
+    assert adapter_with_engines.is_active("s1") is False
+    await asyncio.wait_for(adapter_with_engines.disconnect("s1"), timeout=5)
+    assert adapter_with_engines.discover_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_an_engine_that_goes_in_the_middle_of_a_turn_leaves_nothing_open(adapter_with_engines):
+    await adapter_with_engines.connect("s1", cwd="/")
+    await adapter_with_engines.send_message("s1", "build it")
+    session = adapter_with_engines._sessions["s1"]
+    for _ in range(500):
+        if session.progress.open_item_ids:
+            break
+        await asyncio.sleep(0.01)
+    _engine_process(adapter_with_engines, "s1").kill()
+
+    events = await _events_to_the_end(adapter_with_engines, "s1")
+    assert events[3:] == [
+        ("tool_result", "Turn ended before this finished"),
+        ("error", ENGINE_STOPPED),
+        ("session_ended", "crashed"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_finds_the_engine_gone_ends_the_session(adapter):
+    """The message can be the first to notice."""
+    await adapter.connect("s1", cwd="/repo")
+    adapter._test_clients["latest"].threads[0].raise_on_turn = BrokenPipeError(32, "Broken pipe")
+    await adapter.send_message("s1", "go on")
+
+    assert (await _events_to_the_end(adapter, "s1"))[1:] == [
+        ("user_message", None),
+        ("error", ENGINE_STOPPED),
+        ("session_ended", "crashed"),
+    ]
 
 
 async def _wait_until_done(task) -> None:

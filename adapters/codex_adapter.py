@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -51,6 +53,12 @@ HARD_LIMIT = "usage_limit"
 # Shown when Codex gives no reason.
 _TURN_FAILED = "Codex turn failed"
 
+# Shown when the Codex process of a session is gone. The conversation lived in it.
+ENGINE_STOPPED = "Codex stopped unexpectedly on your computer. Start a new session to go on."
+
+# How many calls into one session's Codex may wait at once. Threads are only made as they are needed, usually two or three.
+_THREADS_PER_SESSION = 32
+
 
 # Logging in with a key replaces the login stored in the user's own Codex folder, which their terminal uses too. With
 # this setting the engine holds the key in memory for this one process, and everything else about their Codex setup
@@ -60,6 +68,30 @@ _KEY_IN_MEMORY_ONLY = 'cli_auth_credentials_store="ephemeral"'
 
 class CodexLoginError(Exception):
     """The separate OpenAI key could not be used without touching the user's own Codex login."""
+
+
+def _give_own_threads(client: Any) -> None:
+    """Has every call of this client wait on threads of its own. The SDK waits on asyncio's shared ones, and holds one of
+    them for as long as the session is open, to read the usage notifications. There are only a few of those (cores + 4),
+    and everything else the companion does off the event loop needs one: about a dozen open sessions would stop it all.
+
+    The threads end with the client: closing it wakes those that wait, and an executor nobody holds lets go of the rest."""
+    calls = getattr(client, "_client", None)
+    if not hasattr(calls, "_call_sync"):
+        return  # a stand-in, which has no process to wait for
+    threads = ThreadPoolExecutor(max_workers=_THREADS_PER_SESSION, thread_name_prefix="codex")
+
+    async def call(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.get_running_loop().run_in_executor(threads, functools.partial(fn, *args, **kwargs))
+
+    calls._call_sync = call
+
+
+def _engine_is_gone(exc: BaseException) -> bool:
+    """Whether a failed call means that the Codex process ended or can no longer be read, not that it refused."""
+    from openai_codex.errors import CodexError, JsonRpcError
+
+    return isinstance(exc, BrokenPipeError) or (isinstance(exc, CodexError) and not isinstance(exc, JsonRpcError))
 
 
 def _new_client(*, key_in_memory: bool) -> Any:
@@ -188,6 +220,8 @@ class CodexAdapter(OwnSessions):
         super().__init__()
         self._client_factory = client_factory
         self._cwd = cwd
+        # Held so that a client being closed is not garbage-collected before it is.
+        self._closing: set[asyncio.Task] = set()
 
     async def connect(
         self,
@@ -213,6 +247,7 @@ class CodexAdapter(OwnSessions):
         client = (
             self._client_factory() if self._client_factory is not None else _new_client(key_in_memory=bool(api_key))
         )
+        _give_own_threads(client)
         # Until the session below exists nothing else holds the client, so whatever fails here has to close it.
         try:
             sandbox_enum = _sandbox_from_wire(sandbox)
@@ -289,6 +324,9 @@ class CodexAdapter(OwnSessions):
             )
         except Exception as exc:
             session.turn_starting = False
+            if _engine_is_gone(exc):
+                self._engine_stopped(session, exc)
+                return
             logger.warning("Codex turn failed to start for session %s: %s", session.session_id, exc)
             session.emit("error", message=str(exc))
             return
@@ -320,6 +358,9 @@ class CodexAdapter(OwnSessions):
         try:
             await session.thread.compact()
         except Exception as exc:
+            if _engine_is_gone(exc):
+                self._engine_stopped(session, exc)
+                return
             logger.warning("Codex compact failed for session %s: %s", session_id, exc)
             session.emit("error", message=str(exc))
 
@@ -327,6 +368,7 @@ class CodexAdapter(OwnSessions):
         session = self._let_go(session_id)
         if session is None:
             return
+        session.closing = True
         if session.turn_is_running():
             try:
                 await asyncio.wait_for(self._interrupt_turn(session), timeout=_DISCONNECT_CALL_TIMEOUT_SECONDS)
@@ -335,19 +377,41 @@ class CodexAdapter(OwnSessions):
                     "interrupting Codex turn on disconnect timed out for session_id=%r - giving up and proceeding with cleanup",
                     session_id,
                 )
+        # Before the readers are cancelled: the closing is what wakes the threads they wait on, and the SDK does not wake
+        # that of a turn whose reader is gone already.
+        await self._close_client(session)
         await cancel_and_wait(session.stream_task)
         await cancel_and_wait(session.notification_task)
-        # Whatever closing does, `session.end` below must run: nobody else can tell the phone that the session is over.
+        session.end("disconnected")
+
+    @staticmethod
+    async def _close_client(session: "_CodexSession") -> None:
+        """Never raises: what comes after it must run, as nobody else can tell the phone that the session is over."""
         try:
             await asyncio.wait_for(session.client.close(), timeout=_DISCONNECT_CALL_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             logger.warning(
                 "closing Codex client on disconnect timed out for session_id=%r - giving up and proceeding with cleanup",
-                session_id,
+                session.session_id,
             )
+        except BrokenPipeError:
+            pass  # its process has ended already
         except Exception:
-            logger.exception("failed to close Codex client on disconnect for session_id=%r", session_id)
-        session.end("disconnected")
+            logger.exception("failed to close Codex client on disconnect for session_id=%r", session.session_id)
+
+    def _engine_stopped(self, session: "_CodexSession", exc: BaseException) -> None:
+        """Ends a session whose Codex process is gone, once: every call that waits on it fails at the same time. One that
+        is being closed has it gone on purpose."""
+        if session._ended or session.closing:
+            return
+        # As text: a log record that is kept would keep the exception, and with it the client and its threads.
+        logger.warning("the Codex process of session %s is gone: %s", session.session_id, str(exc))
+        self._close_open_items(session, session.progress)
+        session.emit("error", message=ENGINE_STOPPED)
+        session.end("crashed")
+        task = asyncio.create_task(self._close_client(session))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
 
     async def disconnect_all(self) -> None:
         """For the daemon's shutdown."""
@@ -410,9 +474,11 @@ class CodexAdapter(OwnSessions):
     async def _drive_turn(self, session: "_CodexSession", turn_handle: Any) -> None:
         """Turns the notifications of one turn into events until it is over. A task of its own, so that `send_message`
         returns when the turn has started."""
-        progress = _TurnProgress()
+        progress = session.progress = _TurnProgress()
         try:
             async for raw_notification in turn_handle.stream():
+                if session.closing:
+                    continue  # the user has ended the session; how its turn stops is no news
                 # The SDK wraps each one as Notification(method, payload).
                 notification = (
                     raw_notification.payload if hasattr(raw_notification, "payload") else raw_notification
@@ -426,6 +492,9 @@ class CodexAdapter(OwnSessions):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if _engine_is_gone(exc):
+                self._engine_stopped(session, exc)
+                return
             logger.warning("Codex turn stream crashed for session %s: %s", session.session_id, exc)
             self._close_open_items(session, progress)
             session.emit("error", message=str(exc))
@@ -447,6 +516,10 @@ class CodexAdapter(OwnSessions):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if _engine_is_gone(exc):
+                    # Said once. Another read would wait for ever, and hold its thread.
+                    self._engine_stopped(session, exc)
+                    return
                 consecutive_failures += 1
                 if consecutive_failures > _DRAIN_MAX_CONSECUTIVE_FAILURES:
                     logger.error(
@@ -635,6 +708,7 @@ class _CodexSession:
         # The last reading sent for each usage window.
         self.sent_rate_limits: dict[str, tuple] = {}
         self.current_turn: Optional[Any] = None
+        self.progress = _TurnProgress()
         self.stream_task: Optional[asyncio.Task] = None
         self.notification_task: Optional[asyncio.Task] = None
         # From asking for a turn until its first notification. A Cancel that comes then is kept in
@@ -643,6 +717,8 @@ class _CodexSession:
         self.interrupt_requested = False
         # Held while a message is handed over, so that a second one cannot start a turn beside the first.
         self.send_lock = asyncio.Lock()
+        # The session is being ended, and its Codex process with it.
+        self.closing = False
         self._ended = False
         self.end_taken = False  # see OwnSessions
 
