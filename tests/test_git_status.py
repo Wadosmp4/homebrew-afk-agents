@@ -1240,6 +1240,16 @@ async def test_git_taking_too_long_says_so(repo, monkeypatch, kind, fields, answ
     assert not (repo / "a.txt").exists()
 
 
+async def test_git_unable_to_tell_the_changes_is_not_no_changes(repo):
+    (repo / "committed.txt").write_text("changed\n")
+    (repo / ".git" / "index").write_bytes(b"damaged")
+
+    [(type_, data)] = await _answers(repo, "git_status", {})
+
+    assert (type_, data["ok"], data["is_git_repo"], data["reason"]) == ("git_status", False, None, "failed")
+    assert "modified" not in data
+
+
 @pytest.mark.parametrize("kind, fields, answer", _REQUESTS[-2:])
 @pytest.mark.parametrize("path", ["committed.txt", "no-such-file.txt", None])
 async def test_an_answer_about_a_file_names_the_request_it_is_for(repo, kind, fields, answer, path):

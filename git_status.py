@@ -46,6 +46,10 @@ _NON_GIT_SKIPPED_NAMES = frozenset(
 )
 
 
+class GitFailed(OSError):
+    """Git could not do what it was asked, so what it printed says nothing about the repository."""
+
+
 def _run_git(cwd: str, *args: str, timeout: float = 10) -> subprocess.CompletedProcess:
     """Runs git in `cwd`. Raises `subprocess.TimeoutExpired`, or `OSError` when the folder is gone.
 
@@ -228,7 +232,9 @@ def get_status(cwd: str) -> GitStatus:
     to `cwd`.
 
     Returns `is_git_repo=False` (with everything else empty) rather than raising when `cwd` isn't inside a git
-    repository - a session started outside version control is a normal case, not an error."""
+    repository - a session started outside version control is a normal case, not an error. Raises GitFailed when git
+    cannot tell what has changed (a damaged index, a filter program it does not find): an empty list would read as
+    "nothing has changed"."""
     if not _is_git_repo(cwd):
         return GitStatus(is_git_repo=False)
 
@@ -246,6 +252,8 @@ def get_status(cwd: str) -> GitStatus:
         porcelain = porcelain_future.result()
         prefix = prefix_future.result()
         numstat = numstat_future.result()
+    if porcelain.returncode != 0:
+        raise GitFailed(f"git status: {porcelain.stderr.strip()[:300]}")
 
     branch = branch_result.stdout.strip() if branch_result.returncode == 0 else None
     if branch is None:

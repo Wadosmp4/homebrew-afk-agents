@@ -1,6 +1,7 @@
 """When an offer to go on with the other agent is made, taken back and made again (agent_limit_coordinator.py)."""
 from __future__ import annotations
 
+import subprocess
 import time
 
 import pytest
@@ -107,3 +108,12 @@ async def test_a_folder_without_git_is_not_called_clean(limits, tmp_path):
     said = await limits._compose_handoff_diff(str(tmp_path))
 
     assert "not under git" in said and "clean" not in said
+
+
+async def test_changes_git_cannot_tell_do_not_stop_a_handoff_or_read_as_none(limits, tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".git" / "index").write_bytes(b"damaged")
+
+    said = await limits._compose_handoff_diff(str(tmp_path))
+
+    assert said.startswith("Unknown") and "clean" not in said

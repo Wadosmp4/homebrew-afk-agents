@@ -203,7 +203,10 @@ class AgentLimitCoordinator:
     async def _compose_handoff_diff(self, cwd: str) -> str:
         """The diffs of all changed files, or only their names when together they are over _MAX_HANDOFF_DIFF_CHARS:
         half a diff would leave the other agent guessing."""
-        status = await asyncio.to_thread(git_status.get_status, cwd)
+        try:
+            status = await asyncio.to_thread(git_status.get_status, cwd)
+        except git_status.GitFailed:
+            return "Unknown: git could not tell what has changed."
         if not status.is_git_repo:
             return "Unknown: this folder is not under git."
         changed_paths = [*status.modified, *status.added, *status.deleted]
