@@ -59,10 +59,13 @@ from .actions import settings as settings_actions
 from .actions.common import _redact_secrets
 from .agent_limit_coordinator import AgentLimitCoordinator
 from .adapters.base import AdapterProtocol, cancel_and_wait
+from .adapters.cli_support import SessionStartError
 from .adapters.codex_adapter import CodexAdapter
 from .adapters.events import TRANSIENT_EVENT_TYPES, Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
+from .login_gate import SENDING_KINDS, LoginGate
+from .login_identity import current_login
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
 from .event_outbox import EventOutbox
 from .secret_store import SecretStoreError
@@ -357,6 +360,9 @@ class CompanionDaemon:
         # side: a second one would try to bring it back as well and fail, or get its message in before the first. Never
         # removed: one small lock per session.
         self._resume_locks: dict[str, asyncio.Lock] = {}
+        self.login_gate = LoginGate(self)
+        # session_id -> why Claude would not go on with it, from the attempt to the answer to the phone.
+        self._refused_to_resume: dict[str, str] = {}
         # The connection being served, or None between connections. AgentLimitCoordinator starts a session from a place
         # that has no `ws` at hand.
         self._active_ws: Optional["websockets.WebSocketClientProtocol"] = None
@@ -368,6 +374,7 @@ class CompanionDaemon:
             get_active_ws=lambda: self._active_ws,
             start_session_for_agent=self._start_session_for_agent,
             effective_cli_env=self._effective_cli_env,
+            may_read=self.login_gate.may_read,
         )
 
     def stop(self) -> None:
@@ -864,6 +871,7 @@ class CompanionDaemon:
         # could never be resumed and would stay 'active' forever. First, because it matters more than the list of
         # recent projects.
         if adapter is self.sdk_adapter:
+            login = await asyncio.to_thread(current_login, self._effective_cli_env())
             async with self._session_registry_lock:
                 # Not one that has ended already: a row written now would say that it still runs.
                 if session_id in adapter.discover_sessions():
@@ -874,6 +882,7 @@ class CompanionDaemon:
                         model=model,
                         permission_mode=permission_mode,
                         has_messages=False,
+                        login=login.to_json() if login is not None else None,
                         path=self.session_registry_path,
                     )
         async with self._recents_lock:
@@ -909,6 +918,20 @@ class CompanionDaemon:
         "End session" or "Catch me up" does not silently do nothing. Only for a phone that is looking now: kept by the
         relay, it would tell one that catches up later that a session is lost which has been brought back since."""
         await self._send_direct_event(ws, session_id, "session_unavailable", transient=True)
+
+    async def _report_refusal(
+        self, ws: "websockets.WebSocketClientProtocol", session_id: str, action: dict[str, Any], said: str
+    ) -> None:
+        """Claude Code would not go on with this session and said why. Its conversation is still there, so it is not
+        reported as lost. A message is confirmed first, or the phone would send it again and again."""
+        told = f"Claude Code would not go on with this chat: {said}"
+        if action.get("kind") == "send_message":
+            message, _ = await session_actions.accept_message(self, session_id, action)
+            if message is not None:
+                message.note_delivered(self)
+                await self.tell_of_session(ws, session_id, "user_message", **message.echo())
+            told = f"Your message was not sent. {told}"
+        await self.tell_of_session(ws, session_id, "error", message=told)
 
     def _connection_for(self, ws: Any) -> Any:
         """The connection to use now for something that began on `ws`: the one that replaced it, or None between two."""
@@ -950,6 +973,17 @@ class CompanionDaemon:
         else:
             await self._send_direct_event(ws, session_id, type_, **data)
 
+    async def tell_of_session(
+        self, ws: "websockets.WebSocketClientProtocol", session_id: str, type_: str, **data: Any
+    ) -> None:
+        """An event of a Claude session that did not come from Claude, whether the session runs now or rests. It counts
+        for what a restart leaves open."""
+        if self.sdk_adapter.is_active(session_id):
+            self.sdk_adapter.emit_custom(session_id, type_, **data)
+            return
+        await self._send_direct_event(ws, session_id, type_, **data)
+        await self._note_open_turn("claude_code", session_id, type_, data)
+
     async def _dispatch_session_scoped_action(
         self, ws: "websockets.WebSocketClientProtocol", kind: Optional[str], action: dict[str, Any]
     ) -> None:
@@ -957,9 +991,20 @@ class CompanionDaemon:
         if not session_id:
             logger.warning("action missing session_id: %s", _describe_action(action))
             return
+        if kind == "respond_to_permission" and self.login_gate.asks(session_id, action.get("request_id")):
+            await self.login_gate.answer(ws, session_id, action)
+            return
+        if kind in SENDING_KINDS and await self.login_gate.holds(ws, session_id, action):
+            return
+        if kind == "end_session":
+            await self.login_gate.forget(ws, session_id)
         folder = await self._folder_of_a_resting_session(kind, session_id)
         adapter = folder if folder is not None else await self._resolve_session_adapter(kind, session_id)
         if adapter is None:
+            said = self._refused_to_resume.pop(session_id, None)
+            if said is not None:
+                await self._report_refusal(ws, session_id, action, said)
+                return
             logger.warning("action for unknown session_id: %s", _describe_action(action))
             await self._report_session_unavailable(ws, session_id)
             return
@@ -969,6 +1014,8 @@ class CompanionDaemon:
                 logger.warning("unknown action kind: %r", kind)
             else:
                 await handler(adapter, session_id, action)
+                if kind in SENDING_KINDS:
+                    await self.login_gate.went_out(session_id)
         except Exception:
             logger.exception("action %r failed for session %r", kind, session_id)
         if folder is not None:
@@ -1136,7 +1183,12 @@ class CompanionDaemon:
                 # Settings of this computer, not of the session: the registry has neither.
                 cli_path=self.config.cli_path,
                 cli_env=self._effective_cli_env(),
+                read_context=await self.login_gate.may_read(session_id),
             )
+        except SessionStartError as exc:
+            logger.error("claude would not go on with session %r", session_id)
+            self._refused_to_resume[session_id] = exc.said
+            return None
         except Exception:
             logger.exception("failed to resume SDK-owned session %r", session_id)
             return None
@@ -1229,15 +1281,14 @@ class CompanionDaemon:
                 events.append(("error", {"message": f"{RESTARTED} {SEND_TO_GO_ON}"}))
         return events
 
-    async def _note_open_turn(self, adapter: AdapterProtocol, event: Event) -> None:
-        agent = self.agent_limits.agent_for_adapter(adapter)
+    async def _note_open_turn(self, agent: Optional[str], session_id: str, type_: str, data: dict[str, Any]) -> None:
         # An observed session runs in its own terminal or app and outlives this companion.
-        if agent is None or not self.open_turns.note(event.session_id, agent, event.type, event.data):
+        if agent is None or not self.open_turns.note(session_id, agent, type_, data):
             return
         try:
-            await asyncio.to_thread(self.open_turns.save, event.session_id)
+            await asyncio.to_thread(self.open_turns.save, session_id)
         except (sqlite3.Error, OSError):
-            logger.exception("could not record where session %r stands", event.session_id)
+            logger.exception("could not record where session %r stands", session_id)
 
     async def _reclaim_forwarder(self, session_id: str) -> None:
         """Ends an ObserveAdapter forwarder for a session that one of our own adapters has, so that `_spawn_forwarder`
@@ -1278,7 +1329,9 @@ class CompanionDaemon:
             self._forwarding_adapter.pop(session_id, None)
 
     async def _note_forwarded(self, adapter, session_id: str, event: Event) -> None:
-        await self._note_open_turn(adapter, event)
+        await self._note_open_turn(
+            self.agent_limits.agent_for_adapter(adapter), session_id, event.type, event.data
+        )
         # Every way a Claude session stops (end, interrupt, disconnect, a crash, the stream ending) emits
         # session_ended, so this is where the registry learns it, whichever path got there. Observed
         # sessions have no registry row.

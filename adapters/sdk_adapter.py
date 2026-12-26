@@ -16,6 +16,7 @@ import os
 import re
 import stat
 import warnings
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -48,7 +49,7 @@ from claude_agent_sdk import (
     tool,
 )
 
-from .. import permission_rules, secrets_guard
+from .. import login_identity, permission_rules, secrets_guard
 from ..attachments import (
     MAX_FILE_BYTES,
     AttachmentStore,
@@ -63,7 +64,13 @@ from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
 from ..session_registry import DEFAULT_SESSION_REGISTRY_PATH
 from .base import OwnSessions, cancel_and_wait, release_subscribers
-from .cli_support import THOUGHT_SUMMARY_ARGS, ThoughtSummarySupport, exited_before_answering
+from .cli_support import (
+    THOUGHT_SUMMARY_ARGS,
+    SessionStartError,
+    ThoughtSummarySupport,
+    exited_before_answering,
+    reason_of,
+)
 from .events import Event, EventSequencer, shorten_tool_input, truncate_tool_result_content
 
 logger = logging.getLogger(__name__)
@@ -150,23 +157,16 @@ STALE_TASK_SECONDS = 600.0
 # for them while it is already at work again.
 CARRY_ON_SECONDS = 1.0
 
-# Settings that point the CLI at a provider other than Anthropic's own API. Such a provider may have no
-# token-counting endpoint, and then the CLI answers a context reading by sending real requests carrying every
-# tool definition (about 26k input tokens each time), so the reading is not asked for.
-_OTHER_PROVIDER_ENV_KEYS = (
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_USE_MANTLE",
-)
 _ANTHROPIC_API_HOST = "api.anthropic.com"
 
 
 def context_reading_is_free(session_env: dict[str, str]) -> bool:
-    """Whether `get_context_usage` is answered by Anthropic's free token-counting endpoint. The session's own
-    environment wins over the companion's, as it does for the CLI it starts."""
+    """Whether `get_context_usage` is answered by Anthropic's free token-counting endpoint. Another provider may have
+    none, and then the CLI answers a context reading by sending real requests carrying every tool definition (about 26k
+    input tokens each time). The session's own environment wins over the companion's, as it does for the CLI it
+    starts."""
     env = {**os.environ, **session_env}
-    if any(env.get(key, "").strip().lower() not in ("", "0", "false") for key in _OTHER_PROVIDER_ENV_KEYS):
+    if login_identity.uses_other_provider(env):
         return False
     base_url = env.get("ANTHROPIC_BASE_URL", "").strip()
     return not base_url or _ANTHROPIC_API_HOST in base_url
@@ -235,6 +235,7 @@ class SDKAdapter(OwnSessions):
         cli_path: Optional[str] = None,
         cli_env: Optional[dict[str, str]] = None,
         client_request_id: Optional[str] = None,
+        read_context: bool = True,
     ) -> None:
         # One that crashed or ended may be started again under its id; only a live one stands in the way.
         existing = self._sessions.get(session_id)
@@ -247,7 +248,9 @@ class SDKAdapter(OwnSessions):
             rate_limit_estimator=self._rate_limit_estimator,
             permission_rules_path=self.permission_rules_path,
             attachments=self.attachments,
-            reads_context=context_reading_is_free(cli_env),
+            # A reading sends the whole conversation to the service to be counted, which `read_context=False` rules out
+            # for a chat that this login has not been given.
+            reads_context=read_context and context_reading_is_free(cli_env),
         )
         # Symlinks resolved, because the CLI writes the resolved path into its transcript (macOS /tmp becomes
         # /private/tmp), and history.py finds a session's transcript by comparing the two.
@@ -299,6 +302,7 @@ class SDKAdapter(OwnSessions):
             env=cli_env,
             extra_args=extra_args,
             max_buffer_size=_MAX_CLI_MESSAGE_CHARS,
+            stderr=session.said.append,
         )
         session.on_cli_too_old = lambda: self._release_old_cli(session)
         session.on_stream_over = lambda: self._in_background(self._stop_client(session))
@@ -307,14 +311,17 @@ class SDKAdapter(OwnSessions):
         try:
             await self._start_client(session, options)
         except BaseException as exc:
+            said = reason_of(session.said) if isinstance(exc, Exception) and exited_before_answering(exc) else ""
             # Left registered, a session that never started would refuse every later attempt under its id as already
             # connected.
             if self._sessions.get(session_id) is session:
                 if isinstance(exc, Exception):
-                    session.emit("error", message=str(exc))
+                    session.emit("error", message=said or str(exc))
                 del self._sessions[session_id]
                 session.retire()
                 release_subscribers(session)
+            if said:
+                raise SessionStartError(said) from exc
             raise
         # The phone can end the session while the client is still connecting (every action is a task of its own). It is
         # then gone from `_sessions`, and going on would leave a reader and a CLI nobody can stop.
@@ -382,6 +389,7 @@ class SDKAdapter(OwnSessions):
             await session.client.disconnect()
         if self._sessions.get(session.session_id) is not session:
             return  # ended while the first process was being let go; connect() backs out
+        session.said.clear()
         session.client = self._client_factory(replace(options, extra_args={}))
         await session.client.connect(session.prompt_stream())
 
@@ -392,7 +400,9 @@ class SDKAdapter(OwnSessions):
         attachments: Sequence[IncomingFile] = (),
         *,
         client_action_id: Optional[str] = None,
+        echo: bool = True,
     ) -> None:
+        """`echo=False` is for a message the phone has been told of already."""
         session = self._get(session_id)
         content: Any = text
         if attachments:
@@ -403,7 +413,8 @@ class SDKAdapter(OwnSessions):
         session.deferred_waiting = None
         session.message_left = not session.turn_over
         session.turn_over = False
-        session.emit("user_message", **message_echo(text, attachments, client_action_id))
+        if echo:
+            session.emit("user_message", **message_echo(text, attachments, client_action_id))
         await session.outbound.put(content)
 
     async def interrupt(self, session_id: str) -> None:
@@ -523,13 +534,20 @@ class SDKAdapter(OwnSessions):
         if session.client is not None:
             await session.client.disconnect()
 
+    async def let_go_if_idle(self, session_id: str) -> None:
+        """Ends the process of a session that has nothing to do, without ending the session: its next message resumes it
+        in a new one, which reads the login and settings of that moment."""
+        session = self._sessions.get(session_id)
+        if session is not None and session.turn_over and not session.active_tasks:
+            await self._let_go_of_process(session, "No longer needed")
+
     def _release_old_cli(self, session: "_Session") -> None:
         """Lets go of a session whose `claude` process is too old for its model, without ending the session. That
         process keeps running the version it started with, so updating Claude Code does not reach it, and every
         further message would fail the same way. With it gone the next message resumes the session from its
         transcript (daemon._try_resume_sdk_session) in a new process, which runs whatever `claude` is installed
         by then."""
-        self._in_background(self._drop_old_cli(session))
+        self._in_background(self._let_go_of_process(session, "Claude Code was too old to go on with this"))
 
     def _in_background(self, work: Any) -> None:
         task = asyncio.create_task(work)
@@ -541,12 +559,12 @@ class SDKAdapter(OwnSessions):
         with contextlib.suppress(Exception):
             await session.client.disconnect()
 
-    async def _drop_old_cli(self, session: "_Session") -> None:
+    async def _let_go_of_process(self, session: "_Session", why: str) -> None:
         if self._sessions.get(session.session_id) is not session:
             return
         del self._sessions[session.session_id]
         for request_id in list(session.pending):
-            session.resolve_permission(request_id, "deny", "Claude Code was too old to go on with this")
+            session.resolve_permission(request_id, "deny", why)
         session.retire()
         release_subscribers(session)
         await cancel_and_wait(session.reader_task)
@@ -671,6 +689,8 @@ class _Session:
         # reports the dispatching turn as finished (ResultMessage) while such a subagent is still
         # running; "waiting for input" must not be announced until both are done.
         self.active_tasks: set[str] = set()
+        # The last lines the CLI wrote beside its messages: why it ended, when it did not start.
+        self.said: deque[str] = deque(maxlen=20)
         # The subtype of a finished turn whose "waiting_for_input" is being held back, until nothing is left running and
         # Claude has not gone on by itself.
         self.deferred_waiting: Optional[str] = None

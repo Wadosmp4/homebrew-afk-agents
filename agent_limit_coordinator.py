@@ -47,6 +47,7 @@ class AgentLimitCoordinator:
         get_active_ws: Callable[[], Optional[Any]],
         start_session_for_agent: Callable[..., Awaitable[str]],
         effective_cli_env: Callable[[], dict[str, str]],
+        may_read: Callable[[str], Awaitable[bool]],
     ) -> None:
         self.sdk_adapter = sdk_adapter
         self.codex_adapter = codex_adapter
@@ -56,6 +57,8 @@ class AgentLimitCoordinator:
         self._get_active_ws = get_active_ws
         self._start_session_for_agent = start_session_for_agent
         self._effective_cli_env = effective_cli_env
+        # Whether the computer's login may be given a session's conversation (login_gate.py).
+        self._may_read = may_read
         # (agent, rate_limit_type) -> the rate_limit `status`
         # ("allowed_warning"/"rejected") that raised/last-escalated the
         # currently-active, still-unresolved offer for that key; absent
@@ -241,7 +244,9 @@ class AgentLimitCoordinator:
             )
             if events:
                 api_client = digest.get_api_client() if self.config.digest_use_api else None
-                summary = await digest.generate_digest(events, api_client=api_client, env=self._effective_cli_env())
+                summary = None
+                if api_client is not None or await self._may_read(session_id):
+                    summary = await digest.generate_digest(events, api_client=api_client, env=self._effective_cli_env())
                 about = f"## Summary\n{summary}" if summary else self._session_in_its_own_words(events)
         diff_text = await self._compose_handoff_diff(cwd)
         origin_label = _AGENT_DISPLAY_NAMES.get(agent, agent)

@@ -13,7 +13,7 @@ import pytest
 
 import companion.config as config_module
 import companion.daemon as daemon_module
-from companion import projects, secret_store
+from companion import login_identity, projects, secret_store
 from companion.adapters import observe_adapter
 from relay.settings import RelaySettings
 
@@ -42,6 +42,13 @@ def _nothing_in_the_real_folder(monkeypatch):
         monkeypatch.setattr(module, name, os.path.join(folder, os.path.basename(getattr(module, name))))
     yield
     shutil.rmtree(folder, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_login(tmp_path, monkeypatch):
+    """No test reads which account this machine is signed in to, nor asks because it changed."""
+    monkeypatch.setattr(login_identity, "DEFAULT_LOGIN_FILE", str(tmp_path / "no-login.json"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
 
 @pytest.fixture(autouse=True)

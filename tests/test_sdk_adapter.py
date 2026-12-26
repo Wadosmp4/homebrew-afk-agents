@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shlex
 import sys
 import threading
 
@@ -32,6 +33,7 @@ from claude_agent_sdk import (
 )
 
 from companion.adapters import sdk_adapter as sdk_adapter_module
+from companion.adapters.cli_support import SessionStartError
 from companion.adapters.sdk_adapter import (
     MAX_THOUGHT_TEXT_CHARS,
     SDKAdapter,
@@ -3207,3 +3209,41 @@ async def test_a_session_runs_on_claude_codes_own_system_prompt(real_client_adap
 
     (args,) = cli.starts
     assert not [arg for arg in args if arg.startswith("--system-prompt")]
+
+
+def _a_claude_that_refuses(tmp_path, *lines) -> str:
+    """A program in place of `claude` that ends at once and says why, as the real one does when it will not go on with
+    a chat. Run by the real SDK, which itself reports only that the process ended."""
+    script = tmp_path / "claude"
+    said = "\n".join(f"echo {shlex.quote(line)} >&2" for line in lines)
+    script.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "9.9.9 (Claude Code)" && exit 0\n{said}\nexit 1\n')
+    script.chmod(0o755)
+    return str(script)
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_claude_refuses_says_why(tmp_path, caplog):
+    cli = _a_claude_that_refuses(tmp_path, "Failed to resume session: it belongs to me@work.example.")
+    adapter = SDKAdapter(supports_thought_summaries=lambda *a: False)
+    with pytest.raises(SessionStartError) as refused:
+        await adapter.connect("s1", cwd=str(tmp_path), resume="s1", cli_path=cli)
+    assert refused.value.said == "Failed to resume session: it belongs to me@work.example."
+    assert "me@work.example" not in str(refused.value), "the text of an exception ends up in the log"
+    assert "me@work.example" not in caplog.text
+    assert adapter.discover_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_fails_without_a_word_is_passed_on_as_it_is(tmp_path):
+    adapter = SDKAdapter(supports_thought_summaries=lambda *a: False)
+    with pytest.raises(ProcessError):
+        await adapter.connect("s1", cwd=str(tmp_path), cli_path=_a_claude_that_refuses(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_only_the_end_of_a_long_complaint_is_shown(tmp_path):
+    cli = _a_claude_that_refuses(tmp_path, *(f"line {i} " + "x" * 80 for i in range(60)), "the reason")
+    adapter = SDKAdapter(supports_thought_summaries=lambda *a: False)
+    with pytest.raises(SessionStartError) as refused:
+        await adapter.connect("s1", cwd=str(tmp_path), cli_path=cli)
+    assert refused.value.said.endswith("the reason") and len(refused.value.said) <= 600

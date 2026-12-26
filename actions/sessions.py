@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
+from dataclasses import dataclass
 from typing import Any, Awaitable, Optional
 
 import websockets
@@ -14,6 +15,7 @@ from claude_agent_sdk import CLINotFoundError
 from .. import digest, history, permission_rules, session_registry
 from ..adapters.codex_adapter import CodexLoginError
 from ..adapters.events import Event
+from ..attachments import IncomingFile, message_echo
 
 logger = logging.getLogger(__name__)
 
@@ -172,11 +174,12 @@ async def handle_session_digest(ctx, adapter, session_id: str) -> None:
         adapter.emit_custom(session_id, "session_digest", available=False, text=None)
         return
     events = await asyncio.to_thread(history.read_session_history, session_id, str(ctx.observe_adapter.projects_dir))
-    if not events:
-        adapter.emit_custom(session_id, "session_digest", available=False, text=None)
-        return
     # The direct-API path only when the user turned it on (CompanionConfig.digest_use_api).
     api_client = digest.get_api_client() if ctx.config.digest_use_api else None
+    # Without a key the summary is written by the computer's login, which may be another account's by now.
+    if not events or (api_client is None and not await ctx.login_gate.may_read(session_id)):
+        adapter.emit_custom(session_id, "session_digest", available=False, text=None)
+        return
     # The one-shot CLI subprocess needs the same personal-account override a real session gets from
     # _effective_cli_env().
     text = await digest.generate_digest(events, api_client=api_client, env=ctx._effective_cli_env())
@@ -298,58 +301,79 @@ async def on_respond_to_permission(ctx, adapter, session_id: str, action: dict[s
     )
 
 
-async def on_send_message(ctx, adapter, session_id: str, action: dict[str, Any]) -> None:
-    """Sends the user's text, with the files the phone uploaded for it beforehand. The message reaches the agent
-    only once every listed file has arrived complete for this session; otherwise the phone gets an
-    `action_rejected` naming the ids it must upload again, and the agent sees nothing. A message already
-    delivered under the same `client_action_id` is answered `already_sent` instead of delivered again."""
-    text = action.get("text", "")
-    ids = action.get("attachments")
+@dataclass
+class OutgoingMessage:
+    text: str
+    files: tuple[IncomingFile, ...]
+    client_action_id: Optional[str]
+    # What a repeat of it is known by. None from a phone that does not name its messages.
+    key: Optional[tuple[str, str]]
+
+    def echo(self) -> dict[str, Any]:
+        return message_echo(self.text, self.files, self.client_action_id)
+
+    def note_delivered(self, ctx) -> None:
+        if self.key is None:
+            return
+        ctx.delivered_sends[self.key] = None
+        while len(ctx.delivered_sends) > DELIVERED_SENDS_KEPT:
+            ctx.delivered_sends.popitem(last=False)
+
+
+async def accept_message(
+    ctx, session_id: str, action: dict[str, Any]
+) -> tuple[Optional[OutgoingMessage], dict[str, Any]]:
+    """The user's text with the files the phone uploaded for it beforehand, or None and the data of the
+    `action_rejected` to answer with. A message counts only once every listed file has arrived complete for this
+    session; otherwise the answer names the ids the phone must upload again. One already delivered under the same
+    `client_action_id` is answered `already_sent`."""
     client_action_id = action.get("client_action_id")
     key = (session_id, client_action_id) if isinstance(client_action_id, str) and client_action_id else None
     if key is not None and key in ctx.delivered_sends:
         # The phone missed the echo and sent it again; it takes this answer as the echo.
-        adapter.emit_custom(session_id, "action_rejected", reason="already_sent", client_action_id=client_action_id)
-        return
-    named = {} if key is None else {"client_action_id": client_action_id}
-    if not ids:
-        await _deliver(ctx, key, adapter.send_message(session_id, text, **named))
-        return
+        return None, {"reason": "already_sent", "client_action_id": client_action_id}
+    ids = action.get("attachments")
     resolved = []
-    missing: list[Any] = []
-    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
-        missing = list(ids) if isinstance(ids, list) else []
-    else:
-        for transfer_id in dict.fromkeys(ids):
-            found = await asyncio.to_thread(ctx.attachments.lookup_incoming, session_id, transfer_id)
-            if found is None:
-                missing.append(transfer_id)
-            else:
-                resolved.append(found)
-    if missing or not resolved:
-        adapter.emit_custom(
-            session_id,
-            "action_rejected",
-            reason="attachments_missing",
-            attachment_ids=missing,
-            client_action_id=client_action_id,
-        )
+    if ids:
+        missing: list[Any] = []
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+            missing = list(ids) if isinstance(ids, list) else []
+        else:
+            for transfer_id in dict.fromkeys(ids):
+                found = await asyncio.to_thread(ctx.attachments.lookup_incoming, session_id, transfer_id)
+                if found is None:
+                    missing.append(transfer_id)
+                else:
+                    resolved.append(found)
+        if missing or not resolved:
+            return None, {
+                "reason": "attachments_missing",
+                "attachment_ids": missing,
+                "client_action_id": client_action_id,
+            }
+    return OutgoingMessage(action.get("text", ""), tuple(resolved), client_action_id if key else None, key), {}
+
+
+async def on_send_message(ctx, adapter, session_id: str, action: dict[str, Any]) -> None:
+    message, rejected = await accept_message(ctx, session_id, action)
+    if message is None:
+        adapter.emit_custom(session_id, "action_rejected", **rejected)
         return
-    await _deliver(ctx, key, adapter.send_message(session_id, text, attachments=tuple(resolved), **named))
+    more: dict[str, Any] = {"attachments": message.files} if message.files else {}
+    if message.client_action_id is not None:
+        more["client_action_id"] = message.client_action_id
+    await _deliver(ctx, message, adapter.send_message(session_id, message.text, **more))
 
 
-async def _deliver(ctx, key: Optional[tuple[str, str]], send: Awaitable[None]) -> None:
-    """Runs the send, remembering `key` as delivered. Recorded before the send, so a repeat arriving while it is
+async def _deliver(ctx, message: OutgoingMessage, send: Awaitable[None]) -> None:
+    """Runs the send, remembering the message as delivered. Recorded before the send, so a repeat arriving while it is
     under way is not delivered as well; forgotten again if the send fails."""
-    if key is not None:
-        ctx.delivered_sends[key] = None
-        while len(ctx.delivered_sends) > DELIVERED_SENDS_KEPT:
-            ctx.delivered_sends.popitem(last=False)
+    message.note_delivered(ctx)
     try:
         await send
     except BaseException:
-        if key is not None:
-            ctx.delivered_sends.pop(key, None)
+        if message.key is not None:
+            ctx.delivered_sends.pop(message.key, None)
         raise
 
 

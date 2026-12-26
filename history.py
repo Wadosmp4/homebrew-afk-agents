@@ -59,15 +59,14 @@ def list_project_sessions(project_path: str, projects_dir: Optional[str] = None)
     return summaries
 
 
-def _find_transcript(session_id: str, root: Path) -> Optional[Path]:
-    """Session ids are unique UUIDs, so which project subdirectory holds
-    this one doesn't need to be known ahead of time - shared by
-    read_session_history and find_transcript_cwd.
+def find_transcript(session_id: str, projects_dir: Optional[str] = None) -> Optional[Path]:
+    """The file with this session's conversation, or None when there is none. Session ids are unique UUIDs, so which
+    project subdirectory holds this one doesn't need to be known ahead of time.
 
-    The id comes from the phone and becomes a path, so it is held to a plain
-    id and the file it names must really be under `root`: a symlink can
-    point anywhere whatever the id looks like."""
-    if not is_valid_id(session_id):
+    The id comes from the phone and becomes a path, so it is held to a plain id and the file it names must really be
+    under the folder: a symlink can point anywhere whatever the id looks like."""
+    root = Path(projects_dir if projects_dir is not None else DEFAULT_PROJECTS_DIR)
+    if not is_valid_id(session_id) or not root.is_dir():
         return None
     resolved_root = root.resolve()
     return next(
@@ -85,10 +84,7 @@ def _find_transcript(session_id: str, root: Path) -> Optional[Path]:
 def find_transcript_cwd(session_id: str, projects_dir: Optional[str] = None) -> Optional[str]:
     """The folder to resume a session in after a restart of the companion. None when there is no transcript with this
     id, or it names no folder."""
-    root = Path(projects_dir if projects_dir is not None else DEFAULT_PROJECTS_DIR)
-    if not root.is_dir():
-        return None
-    transcript = _find_transcript(session_id, root)
+    transcript = find_transcript(session_id, projects_dir)
     if transcript is None:
         return None
     return _read_cwd(transcript)
@@ -97,10 +93,7 @@ def find_transcript_cwd(session_id: str, projects_dir: Optional[str] = None) -> 
 def last_activity_at(session_id: str, projects_dir: Optional[str] = None) -> Optional[datetime]:
     """When this past session was last active, as `list_project_sessions` reports it - None if no transcript with
     this session_id exists anywhere under projects_dir."""
-    root = Path(projects_dir if projects_dir is not None else DEFAULT_PROJECTS_DIR)
-    if not root.is_dir():
-        return None
-    transcript = _find_transcript(session_id, root)
+    transcript = find_transcript(session_id, projects_dir)
     if transcript is None:
         return None
     return datetime.fromtimestamp(_last_activity(transcript), tz=timezone.utc)
@@ -109,11 +102,7 @@ def last_activity_at(session_id: str, projects_dir: Optional[str] = None) -> Opt
 def read_session_history(session_id: str, projects_dir: Optional[str] = None) -> Optional[list[dict]]:
     """Every normalized event for one past session, in order - None if no
     transcript with this session_id exists anywhere under projects_dir."""
-    root = Path(projects_dir if projects_dir is not None else DEFAULT_PROJECTS_DIR)
-    if not root.is_dir():
-        return None
-
-    transcript = _find_transcript(session_id, root)
+    transcript = find_transcript(session_id, projects_dir)
     if transcript is None:
         return None
 
@@ -381,8 +370,7 @@ def read_recent_events(session_id: str, projects_dir: Optional[str] = None, *, a
     megabytes, and the catch-up asks about dozens at once while the phone waits: read whole, that takes longer than
     the phone does. The span widens until it holds `at_least` events, as single lines can be very large (pasted
     images). None if there is no such transcript."""
-    root = Path(projects_dir if projects_dir is not None else DEFAULT_PROJECTS_DIR)
-    transcript = _find_transcript(session_id, root) if root.is_dir() else None
+    transcript = find_transcript(session_id, projects_dir)
     if transcript is None:
         return None
     span = _RECENT_BYTES

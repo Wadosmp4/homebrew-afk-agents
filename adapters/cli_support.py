@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Optional
 
@@ -123,6 +123,27 @@ class ThoughtSummarySupport:
                 return version
             self._versions[key] = version
         return self._versions[key]
+
+
+# Enough for the sentence that matters, which comes last. A CLI can write pages of warnings before it.
+MAX_SAID_CHARS = 600
+
+
+class SessionStartError(Exception):
+    """The CLI ended instead of starting a session, and wrote why. The SDK reports only that it ended.
+
+    `said` is for the person's phone and not part of the exception's text: that ends up in the log, and the reason can
+    name an address."""
+
+    def __init__(self, said: str) -> None:
+        super().__init__("claude ended instead of starting the session, and said why")
+        self.said = said
+
+
+def reason_of(lines: Iterable[str]) -> str:
+    """What the CLI wrote before it ended, as one text."""
+    text = " ".join(" ".join(lines).split())
+    return text if len(text) <= MAX_SAID_CHARS else "…" + text[-(MAX_SAID_CHARS - 1):]
 
 
 def exited_before_answering(exc: BaseException) -> bool:

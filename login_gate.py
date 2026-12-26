@@ -1,0 +1,254 @@
+"""Asks before a chat goes on with another account.
+
+The computer's login changes whenever someone signs in in VS Code or a terminal, and Claude Code then sends a chat that
+another account started to the new one without a word (login_identity.py). A message for such a chat is held here, the
+phone gets a question that names both accounts, and the answer decides. The question is an ordinary one of the kind
+Claude asks itself, so every version of the phone app can show it, and it notifies like one.
+
+What is held is only in memory. A restart closes the question like any other request that was open (open_turns.py) and
+tells the person to send the message again.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sqlite3
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, Optional
+from uuid import uuid4
+
+from . import history, login_identity, session_registry
+from .actions.sessions import accept_message
+from .login_identity import Login
+
+logger = logging.getLogger(__name__)
+
+# The actions that make Claude read the conversation.
+SENDING_KINDS = frozenset({"send_message", "compact"})
+
+GO_ON = "Go on"
+NOT_NOW = "Not now"
+_TOOL = "AskUserQuestion"
+
+
+@dataclass
+class _Held:
+    kind: str
+    send: Callable[[Any], Awaitable[None]]
+
+
+@dataclass
+class _Question:
+    request_id: str
+    # The account it named. A yes counts for this one only.
+    login: Login
+    held: list[_Held] = field(default_factory=list)
+
+
+class LoginGate:
+    def __init__(self, ctx: Any) -> None:
+        self._ctx = ctx
+        self._open: dict[str, _Question] = {}
+        # What each session last went out on, once known to this run. The registry has it for the next one.
+        self._ran_on: dict[str, Login] = {}
+        # The login a message was let through on, until it has gone out.
+        self._let_through: dict[str, Login] = {}
+        # Never removed: one small lock per session, as for its resume.
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _lock(self, session_id: str) -> asyncio.Lock:
+        return self._locks.setdefault(session_id, asyncio.Lock())
+
+    async def holds(self, ws: Any, session_id: str, action: dict[str, Any]) -> bool:
+        """Whether this message waits for an answer now, or was one that cannot be sent at all. False lets it go on its
+        usual way, after which `went_out` is to be called."""
+        if session_id in self._ctx.codex_adapter.discover_sessions():
+            return False
+        async with self._lock(session_id):
+            owner, login = await self._logins(session_id)
+            question = self._open.get(session_id)
+            if owner is None or login is None or owner.same_as(login):
+                if question is not None:
+                    # Somebody signed in to the first account again.
+                    del self._open[session_id]
+                    await self._resolve(ws, session_id, question, "allow", "No longer needed")
+                    await self._send(ws, session_id, question.held)
+                if login is not None:
+                    self._let_through[session_id] = login
+                return False
+            held = await self._take(ws, session_id, action)
+            if held is None:
+                return True
+            if question is None:
+                question = await self._ask(ws, session_id, owner, login)
+            question.held.append(held)
+            return True
+
+    async def went_out(self, session_id: str) -> None:
+        login = self._let_through.pop(session_id, None)
+        if login is not None:
+            await self._remember(session_id, login)
+
+    async def may_read(self, session_id: str) -> bool:
+        """Whether the computer's login may be given this chat without asking: for a summary, or to count its size."""
+        owner, login = await self._logins(session_id)
+        return owner is None or login is None or owner.same_as(login)
+
+    def asks(self, session_id: str, request_id: Any) -> bool:
+        question = self._open.get(session_id)
+        return question is not None and question.request_id == request_id
+
+    async def answer(self, ws: Any, session_id: str, action: dict[str, Any]) -> None:
+        async with self._lock(session_id):
+            question = self._open.get(session_id)
+            if question is None or question.request_id != action.get("request_id"):
+                return  # answered from another phone a moment ago
+            del self._open[session_id]
+            said = action.get("message")
+            yes = action.get("decision") == "allow" and isinstance(said, str) and said.strip() == GO_ON
+            await self._resolve(ws, session_id, question, "allow" if yes else "deny", said if yes else NOT_NOW)
+            owner, login = await self._logins(session_id)
+            if not yes:
+                await self._ctx.tell_of_session(ws, session_id, "error", message=_not_sent(owner))
+                return
+            other_again = login is not None and not login.same_as(question.login)
+            if other_again and owner is not None and not owner.same_as(login):
+                again = await self._ask(ws, session_id, owner, login)
+                again.held = question.held
+                return
+            # A new process reads the login anew. One that is at work goes on: Claude Code has moved it by itself.
+            await self._ctx.sdk_adapter.let_go_if_idle(session_id)
+            if login is not None:
+                self._ran_on[session_id] = login
+            await self._send(ws, session_id, question.held)
+            if login is not None:
+                await self._remember(session_id, login)
+
+    async def forget(self, ws: Any, session_id: str) -> None:
+        """The person ends the session: nothing is sent any more."""
+        async with self._lock(session_id):
+            question = self._open.pop(session_id, None)
+            if question is not None:
+                await self._resolve(ws, session_id, question, "deny", "Session ended before this was answered")
+
+    # ------------------------------------------------------------------------------------------------------------
+
+    async def _logins(self, session_id: str) -> tuple[Optional[Login], Optional[Login]]:
+        """(the account this chat belongs to, the one the computer would use now), each None when not known. A session
+        that nobody has written to belongs to no account yet."""
+        login = await asyncio.to_thread(login_identity.current_login, self._ctx._effective_cli_env())
+        if login is None:
+            return None, None
+        if session_id in self._ran_on:
+            return self._ran_on[session_id], login
+        try:
+            async with self._ctx._session_registry_lock:
+                saved = await asyncio.to_thread(
+                    session_registry.get_session, session_id, self._ctx.session_registry_path
+                )
+        except (sqlite3.Error, OSError):
+            logger.exception("could not read which account session %r ran on", session_id)
+            return None, login
+        if saved is not None and (saved.status == "ended" or saved.has_messages is False):
+            return None, login
+        owner = Login.from_json(saved.login) if saved is not None else None
+        if owner is None:
+            owner = await asyncio.to_thread(self._owner_by_transcript, session_id)
+        if owner is not None:
+            self._ran_on[session_id] = owner
+        return owner, login
+
+    def _owner_by_transcript(self, session_id: str) -> Optional[Login]:
+        transcript = history.find_transcript(session_id, str(self._ctx.observe_adapter.projects_dir))
+        return login_identity.owner_of_chat(transcript) if transcript is not None else None
+
+    async def _remember(self, session_id: str, login: Login) -> None:
+        self._ran_on[session_id] = login
+        try:
+            async with self._ctx._session_registry_lock:
+                await asyncio.to_thread(
+                    session_registry.set_login, session_id, login.to_json(), self._ctx.session_registry_path
+                )
+        except (sqlite3.Error, OSError):
+            logger.exception("could not record which account session %r runs on", session_id)
+
+    async def _take(self, ws: Any, session_id: str, action: dict[str, Any]) -> Optional[_Held]:
+        """The message as it will be sent. The phone is told now that it has arrived, or it would send it again and
+        then call it failed. None when there is nothing to hold: files are missing, or it is here already."""
+        if action.get("kind") == "compact":
+            return _Held("compact", lambda adapter: adapter.compact(session_id))
+        message, rejected = await accept_message(self._ctx, session_id, action)
+        if message is None:
+            await self._ctx.tell_of_session(ws, session_id, "action_rejected", **rejected)
+            return None
+        message.note_delivered(self._ctx)
+        await self._ctx.tell_of_session(ws, session_id, "user_message", **message.echo())
+        return _Held(
+            "send_message",
+            lambda adapter: adapter.send_message(session_id, message.text, attachments=message.files, echo=False),
+        )
+
+    async def _ask(self, ws: Any, session_id: str, owner: Login, login: Login) -> _Question:
+        question = self._open[session_id] = _Question(str(uuid4()), login)
+        asked = {"questions": [_question(owner, login)]}
+        # The call the request belongs to comes first, as from Claude: the phone draws the options from it.
+        await self._ctx.tell_of_session(
+            ws, session_id, "tool_call", tool=_TOOL, input=asked, tool_use_id=question.request_id
+        )
+        await self._ctx.tell_of_session(
+            ws,
+            session_id,
+            "permission_request",
+            request_id=question.request_id,
+            tool=_TOOL,
+            input=asked,
+            rule_eligible=False,
+        )
+        return question
+
+    async def _resolve(self, ws: Any, session_id: str, question: _Question, decision: str, message: str) -> None:
+        await self._ctx.tell_of_session(
+            ws, session_id, "permission_resolved", request_id=question.request_id, decision=decision, message=message
+        )
+
+    async def _send(self, ws: Any, session_id: str, held: list[_Held]) -> None:
+        for one in held:
+            adapter = await self._ctx._resolve_session_adapter(one.kind, session_id)
+            try:
+                if adapter is None:
+                    raise RuntimeError("the session could not be brought back")
+                await one.send(adapter)
+            except Exception:
+                logger.exception("a message that waited for an answer could not be sent to session %r", session_id)
+                await self._ctx.tell_of_session(
+                    ws, session_id, "error", message="Your message could not be sent. Please send it again."
+                )
+                return
+
+
+def _names(owner: Login, login: Login) -> tuple[Optional[str], str]:
+    """What to call the two. A transcript has no address, and the same name twice would say nothing."""
+    now = login.name or "another account"
+    before = owner.name if owner.name != now else None
+    return before, now
+
+
+def _question(owner: Login, login: Login) -> dict[str, Any]:
+    before, now = _names(owner, login)
+    ran_on = f"This chat runs on {before}." if before else "This chat was started with another account."
+    back = f"sign in to {before} again" if before else "sign in to that account again"
+    return {
+        "question": f"{ran_on} Your computer is now signed in to {now}. Go on with {now}?",
+        "header": "Account",
+        "multiSelect": False,
+        "options": [
+            {"label": GO_ON, "description": f"The whole conversation goes to {now}."},
+            {"label": NOT_NOW, "description": f"Nothing is sent. To go on as before, {back} on your computer."},
+        ],
+    }
+
+
+def _not_sent(owner: Optional[Login]) -> str:
+    account = owner.name if owner is not None and owner.name else "the account this chat was started with"
+    return f"Your message was not sent. To go on with {account}, sign in to it again on your computer."
