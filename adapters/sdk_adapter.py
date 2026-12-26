@@ -280,6 +280,9 @@ class SDKAdapter(OwnSessions):
             logger.info("session %s was ended before its CLI was started", session_id)
             return
         options = ClaudeAgentOptions(
+            # Claude Code's own prompt, as in a terminal. With none given the SDK passes an empty one in its place, and
+            # Claude then works without its coding and safety instructions.
+            system_prompt={"type": "preset", "preset": "claude_code"},
             cwd=session.cwd,
             add_dirs=add_dirs,
             mcp_servers=mcp_servers,

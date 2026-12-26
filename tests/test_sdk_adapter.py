@@ -3196,3 +3196,14 @@ async def test_a_session_goes_on_after_claude_opened_a_picture(real_client_adapt
         assert event.type not in ("error", "session_ended"), event.data
         seen.append(event.type)
     assert real_client_adapter.is_active("s1") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [None, "s1"])
+async def test_a_session_runs_on_claude_codes_own_system_prompt(real_client_adapter, tmp_path, resume):
+    """Whatever follows `--system-prompt`, an empty text included, replaces it."""
+    cli = _StubCli(tmp_path)
+    await real_client_adapter.connect("s1", cli_path=cli.path, resume=resume)
+
+    (args,) = cli.starts
+    assert not [arg for arg in args if arg.startswith("--system-prompt")]
