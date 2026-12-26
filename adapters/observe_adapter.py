@@ -427,8 +427,7 @@ class ObserveAdapter:
                         self._other_clients.add(path)
                     if skip_reason is not None:
                         continue
-                    # What is read from its start names the folder by itself.
-                    cwd = await asyncio.to_thread(_folder_in, path, agent) if existed or resume_at is not None else None
+                    cwd = await asyncio.to_thread(_folder_in, path, agent)
                     self._start_watching_transcript(
                         path, agent, skip_existing_content=existed, resume_at=resume_at, cwd=cwd
                     )
@@ -1002,8 +1001,8 @@ class _ObserveSession:
         self.opened = True
 
     def note_cwd_known(self) -> None:
-        """Announces the session with its folder, so that the list can show the project's name. For a new one that is a
-        second time: its folder is not known yet when the file is found."""
+        """Announces the session with its folder, so that the list can show the project's name. A second time when the
+        file did not name one yet as it was found."""
         if self._cwd_announced or self.cwd is None:
             return
         self._cwd_announced = True
