@@ -327,6 +327,38 @@ async def test_a_failed_mcp_tool_call_reports_an_error_tool_result(adapter):
     assert tool_result_event.data["is_error"] is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "content"),
+    [
+        ({"result": {"content": [{"type": "text", "text": "3 pages found"}]}}, [{"type": "text", "text": "3 pages found"}]),
+        (
+            {"result": {"content": [{"type": "image", "data": "iVBOR" * 40_000, "mimeType": "image/png"}]}},
+            [{"type": "image", "omitted": True, "chars": 200_054, "media_type": "image/png"}],
+        ),
+        ({"result": {"content": [], "structuredContent": {"found": 3}}}, '{"found": 3}'),
+        ({"result": {"content": []}}, ""),
+        ({"error": {"message": "the server is not running"}}, "the server is not running"),
+    ],
+    ids=["text", "picture", "structured", "empty", "error"],
+)
+async def test_an_mcp_answer_reaches_the_phone_as_the_server_gave_it(adapter, answer, content):
+    await adapter.connect("s1", cwd="/repo")
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+    await adapter.send_message("s1", "search the docs")
+    await events.__anext__()  # user_message
+
+    item = McpToolCallThreadItem(
+        id="item-2", arguments={}, server="docs", tool="search", status=McpToolCallStatus.completed, type="mcpToolCall", **answer
+    )
+    turn_handle = adapter._test_clients["latest"].threads[0].turns[0]
+    turn_handle.push(ItemCompletedNotification(item=ThreadItem(item), completedAtMs=1, threadId="t1", turnId="turn-1"))
+
+    result = await asyncio.wait_for(events.__anext__(), timeout=1)
+    assert (result.type, result.data["content"]) == ("tool_result", content)
+
+
 def _collab_spawn_item(status: CollabAgentToolCallStatus, **overrides) -> CollabAgentToolCallThreadItem:
     fields = dict(
         id="item-4",

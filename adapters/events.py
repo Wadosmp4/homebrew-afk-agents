@@ -230,7 +230,8 @@ def _truncate_block(block: Any) -> Any:
         return block
     placeholder: dict[str, Any] = {"type": block.get("type"), "omitted": True, "chars": size}
     source = block.get("source")
-    media_type = source.get("media_type") if isinstance(source, dict) else block.get("media_type")
+    # An MCP server's own block, as Codex passes it on, spells it `mimeType`.
+    media_type = source.get("media_type") if isinstance(source, dict) else block.get("media_type", block.get("mimeType"))
     if isinstance(media_type, str):
         placeholder["media_type"] = media_type
     return placeholder

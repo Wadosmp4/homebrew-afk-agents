@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import json
 import logging
 import os
 from collections.abc import Sequence
@@ -193,8 +194,8 @@ def _status_from_used_percent(used_percent: int, rate_limit_reached_type: Option
     return "allowed"
 
 
-def _tool_result_for_item(item: Any) -> tuple[str, bool]:
-    """(content, is_error)."""
+def _tool_result_for_item(item: Any) -> tuple[Any, bool]:
+    """(content, is_error), with the content as a Claude tool result has it: a text or a list of blocks."""
     item_type = getattr(item, "type", None)
     status = getattr(item, "status", None)
     status_value = getattr(status, "value", status)
@@ -204,8 +205,13 @@ def _tool_result_for_item(item: Any) -> tuple[str, bool]:
     if item_type == "mcpToolCall":
         error = getattr(item, "error", None)
         if error is not None:
-            return str(error), True
-        return str(getattr(item, "result", "")), is_error
+            return error.message, True
+        result = getattr(item, "result", None)
+        if result is None:
+            return "", is_error
+        # A server may answer with structured data only.
+        structured = result.structured_content
+        return result.content or ("" if structured is None else json.dumps(structured, ensure_ascii=False)), is_error
     if item_type == "fileChange":
         return f"{len(getattr(item, 'changes', []))} file(s) changed", is_error
     if _is_spawn_subagent_call(item):
