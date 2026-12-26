@@ -66,7 +66,7 @@ class CompanionConfig:
     digest_use_api: bool = False
     # Which Claude login new sessions use. "vscode" is the CLI's own default login. "personal" needs
     # personal_oauth_token (made by `claude setup-token`), which goes into the environment of those sessions only
-    # (daemon.py `_effective_cli_env`) and is never sent to the phone.
+    # (session_accounts.py) and is never sent to the phone.
     active_account: str = "vscode"
     personal_oauth_token: Optional[str] = None
     # The same pair for Codex. No Claude account code reads or writes these, nor the reverse, so switching one agent's

@@ -249,6 +249,7 @@ def _start_ctx(error, replacement=None):
 
     return SimpleNamespace(
         config=SimpleNamespace(device_token="token"),
+        accounts=SimpleNamespace(usual=lambda agent: None),
         _session_starters={"claude_code": None, "codex": None},
         _started_requests=OrderedDict(),
         _start_session_for_agent=start,

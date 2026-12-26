@@ -16,7 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from . import login_identity, private_files
+from claude_agent_sdk import project_key_for_directory
+
+from . import git_status, login_identity, private_files
 from .agent_accounts import CODEX, AgentAccount
 
 logger = logging.getLogger(__name__)
@@ -47,6 +49,17 @@ def usual_dir(agent: str) -> str:
     if agent == CODEX:
         return os.environ.get("CODEX_HOME") or USUAL_CODEX_DIR
     return os.environ.get("CLAUDE_CONFIG_DIR") or USUAL_CLAUDE_DIR
+
+
+def usual_memory_dir(cwd: str) -> Optional[str]:
+    """Where a session in `cwd` keeps its memory on the computer's own login: with the main repository, whichever
+    worktree or subfolder it runs in. None when that is not certain, or when the person's settings name another place."""
+    if "autoMemoryDirectory" in _read_json(os.path.join(usual_dir("claude_code"), "settings.json")):
+        return None
+    project = git_status.main_checkout(cwd)
+    if project is None:
+        return None
+    return os.path.join(os.path.realpath(usual_dir("claude_code")), "projects", project_key_for_directory(project), "memory")
 
 
 def plugins_dir() -> str:

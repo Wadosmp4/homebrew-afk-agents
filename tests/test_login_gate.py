@@ -364,11 +364,13 @@ async def test_a_login_that_cannot_be_read_asks_nothing(phone, computer):
 
 
 @pytest.mark.asyncio
-async def test_a_saved_token_is_not_the_login(phone, computer):
-    session_id = await _a_chat(phone, computer)
-    computer.sign_in(HOME)
+async def test_a_session_on_a_saved_token_has_no_login_to_change(phone, computer):
     computer.daemon.config.active_account = "personal"
     computer.daemon.config.personal_oauth_token = "sk-ant-oat01-test"
+    session_id = await _a_chat(phone, computer)
+    computer.sign_in(HOME)
+    # Nor does it leave the token when the switch is turned back.
+    computer.daemon.config.active_account = "vscode"
     await phone.say(session_id, "second")
     await _wait_until(lambda: computer.heard() == ["first", "second"])
 

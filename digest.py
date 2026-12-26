@@ -316,13 +316,17 @@ async def generate_digest(
     query_fn: Optional[QueryFn] = None,
     api_client: Optional[Any] = None,
     env: Optional[dict[str, str]] = None,
+    cli_path: Optional[str] = None,
+    kept_days: Optional[int] = None,
+    use_cli: bool = True,
 ) -> Optional[str]:
     """Returns a short natural-language summary of transcript_events, or
     None on any failure/timeout/empty response (fail closed - the caller
     shows the raw feed with no digest, never an error). `query_fn` is
     injectable for tests, resolved as `query_fn or query` (not a bound
     default) so a caller that never passes query_fn still picks up a
-    monkeypatched `digest.query` in tests."""
+    monkeypatched `digest.query` in tests. `use_cli=False` leaves only the API
+    client, for a session whose account no `claude` here is signed in to."""
     prompt = f"Recent session events, oldest first:\n{_format_events(transcript_events)}"
 
     if api_client is not None:
@@ -332,6 +336,8 @@ async def generate_digest(
         # Falls through to the CLI-subprocess path below: an API-layer
         # failure isn't evidence there's nothing to summarize.
 
+    if not use_cli:
+        return None
     query_fn = query_fn or query
     # A query that completes normally but never yields an
     # AssistantMessage/TextBlock would otherwise return None silently,
@@ -339,9 +345,9 @@ async def generate_digest(
     # what came back makes that case diagnosable from the log.
     message_types_seen: list[str] = []
     try:
-        # The session's env carries _effective_cli_env()'s account token override; without it the CLI
-        # subprocess falls back to its own keychain login, which may be another account.
-        messages = query_fn(prompt=prompt, options=_cli_options(_SYSTEM_PROMPT, env))
+        # `env` names the session's account; without it the CLI subprocess falls back to its own keychain login, which
+        # may be another one.
+        messages = query_fn(prompt=prompt, options=_cli_options(_SYSTEM_PROMPT, env, cli_path, kept_days))
         text = await asyncio.wait_for(_first_text(messages, message_types_seen), timeout_seconds)
     except Exception:
         logger.exception("digest generation failed")
@@ -372,7 +378,12 @@ def _format_session_summaries(session_summaries: list[dict[str, Any]]) -> str:
 _CLI_MAX_OUTPUT_TOKENS = 600
 
 
-def _cli_options(system_prompt: str, env: Optional[dict[str, str]]) -> ClaudeAgentOptions:
+def _cli_options(
+    system_prompt: str,
+    env: Optional[dict[str, str]],
+    cli_path: Optional[str] = None,
+    kept_days: Optional[int] = None,
+) -> ClaudeAgentOptions:
     """A summary is one short answer: a fast model, no thinking, no tools, and no transcript left behind in the
     user's ~/.claude for every "Catch me up".
 
@@ -389,7 +400,11 @@ def _cli_options(system_prompt: str, env: Optional[dict[str, str]]) -> ClaudeAge
         max_turns=1,
         thinking={"type": "disabled"},
         strict_mcp_config=True,
-        settings=json.dumps({"disableAllHooks": True}),
+        cli_path=cli_path,
+        # `kept_days`: every start of Claude Code deletes what it finds too old (session_accounts.ClaudeRun).
+        settings=json.dumps(
+            {"disableAllHooks": True, **({} if kept_days is None else {"cleanupPeriodDays": kept_days})}
+        ),
         extra_args={"no-session-persistence": None},
         # A plain dict, never None: ClaudeAgentOptions.env is merged into the subprocess env.
         env={
@@ -409,6 +424,8 @@ async def compose_cross_session_digest(
     query_fn: Optional[QueryFn] = None,
     api_client: Optional[Any] = None,
     env: Optional[dict[str, str]] = None,
+    cli_path: Optional[str] = None,
+    kept_days: Optional[int] = None,
 ) -> Optional[str]:
     """Writes one short overview from every active session's notes. Same fail-closed-to-None contract and
     api_client-then-query_fn fallback as generate_digest."""
@@ -426,7 +443,7 @@ async def compose_cross_session_digest(
 
     query_fn = query_fn or query
     try:
-        messages = query_fn(prompt=prompt, options=_cli_options(_COMPOSE_SYSTEM_PROMPT, env))
+        messages = query_fn(prompt=prompt, options=_cli_options(_COMPOSE_SYSTEM_PROMPT, env, cli_path, kept_days))
         return await asyncio.wait_for(_first_text(messages), timeout_seconds) or None
     except Exception:
         logger.exception("cross-session digest composition failed")

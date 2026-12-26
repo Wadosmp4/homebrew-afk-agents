@@ -19,8 +19,11 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from . import history, login_identity, session_registry
+from .account_state import why_not
 from .actions.sessions import accept_message
+from .agent_accounts import CLAUDE, FOLDER, OWN, AgentAccount
 from .login_identity import Login
+from .session_registry import SessionRecord
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,25 @@ SENDING_KINDS = frozenset({"send_message", "compact"})
 GO_ON = "Go on"
 NOT_NOW = "Not now"
 _TOOL = "AskUserQuestion"
+
+ACCOUNT_REMOVED = "The account of this chat was removed from this computer. Add it again to go on."
+
+
+@dataclass(frozen=True)
+class _Standing:
+    """How a session's account and login stand at one moment."""
+
+    # None when its account was removed.
+    account: Optional[AgentAccount]
+    # Whose the chat is: what it last went out on, else who started it. None when neither is known, and for a session
+    # that nobody has written to.
+    owner: Optional[Login]
+    # Who that account is signed in as now. None when nobody is, or when no login is used.
+    login: Optional[Login]
+
+    @property
+    def moves_unasked(self) -> bool:
+        return self.owner is not None and self.login is not None and not self.owner.same_as(self.login)
 
 
 @dataclass
@@ -66,24 +88,30 @@ class LoginGate:
         if session_id in self._ctx.codex_adapter.discover_sessions():
             return False
         async with self._lock(session_id):
-            owner, login = await self._logins(session_id)
-            question = self._open.get(session_id)
-            if owner is None or login is None or owner.same_as(login):
-                if question is not None:
-                    # Somebody signed in to the first account again.
-                    del self._open[session_id]
-                    await self._resolve(ws, session_id, question, "allow", "No longer needed")
-                    await self._send(ws, session_id, question.held)
-                if login is not None:
-                    self._let_through[session_id] = login
-                return False
-            held = await self._take(ws, session_id, action)
-            if held is None:
+            saved = await self._saved(session_id)
+            now = await self._standing(session_id, saved)
+            why = await self._why_not(now.account)
+            if why is not None:
+                await self._ctx.report_cannot_go_on(ws, session_id, action, why)
                 return True
-            if question is None:
-                question = await self._ask(ws, session_id, owner, login)
-            question.held.append(held)
-            return True
+            now = await self._move_to(session_id, saved, now)
+            question = self._open.get(session_id)
+            if now.moves_unasked:
+                held = await self._take(ws, session_id, action)
+                if held is None:
+                    return True
+                if question is None:
+                    question = await self._ask(ws, session_id, now)
+                question.held.append(held)
+                return True
+            if question is not None:
+                # Somebody signed in to the first account again, or added it.
+                del self._open[session_id]
+                await self._resolve(ws, session_id, question, "allow", "No longer needed")
+                await self._send(ws, session_id, question.held)
+            if now.login is not None:
+                self._let_through[session_id] = now.login
+            return False
 
     async def went_out(self, session_id: str) -> None:
         login = self._let_through.pop(session_id, None)
@@ -91,9 +119,13 @@ class LoginGate:
             await self._remember(session_id, login)
 
     async def may_read(self, session_id: str) -> bool:
-        """Whether the computer's login may be given this chat without asking: for a summary, or to count its size."""
-        owner, login = await self._logins(session_id)
-        return owner is None or login is None or owner.same_as(login)
+        """Whether the session's account may be given this chat without asking: for a summary, or to count its size."""
+        now = await self._standing(session_id, await self._saved(session_id))
+        return now.account is not None and not now.moves_unasked
+
+    async def account_of(self, session_id: str, saved: Optional[SessionRecord]) -> Optional[AgentAccount]:
+        """The account a session goes on with, None when it was removed."""
+        return (await self._standing(session_id, saved)).account
 
     def asks(self, session_id: str, request_id: Any) -> bool:
         question = self._open.get(session_id)
@@ -107,23 +139,22 @@ class LoginGate:
             del self._open[session_id]
             said = action.get("message")
             yes = action.get("decision") == "allow" and isinstance(said, str) and said.strip() == GO_ON
-            await self._resolve(ws, session_id, question, "allow" if yes else "deny", said if yes else NOT_NOW)
-            owner, login = await self._logins(session_id)
+            await self._resolve(ws, session_id, question, "allow" if yes else "deny", GO_ON if yes else NOT_NOW)
+            saved = await self._saved(session_id)
+            now = await self._move_to(session_id, saved, await self._standing(session_id, saved))
             if not yes:
-                await self._ctx.tell_of_session(ws, session_id, "error", message=_not_sent(owner))
+                await self._ctx.tell_of_session(ws, session_id, "error", message=_not_sent(now.owner))
                 return
-            other_again = login is not None and not login.same_as(question.login)
-            if other_again and owner is not None and not owner.same_as(login):
-                again = await self._ask(ws, session_id, owner, login)
-                again.held = question.held
+            if now.moves_unasked and now.login is not None and not now.login.same_as(question.login):
+                (await self._ask(ws, session_id, now)).held = question.held
                 return
             # A new process reads the login anew. One that is at work goes on: Claude Code has moved it by itself.
             await self._ctx.sdk_adapter.let_go_if_idle(session_id)
-            if login is not None:
-                self._ran_on[session_id] = login
+            if now.login is not None:
+                self._ran_on[session_id] = now.login
             await self._send(ws, session_id, question.held)
-            if login is not None:
-                await self._remember(session_id, login)
+            if now.login is not None:
+                await self._remember(session_id, now.login)
 
     async def forget(self, ws: Any, session_id: str) -> None:
         """The person ends the session: nothing is sent any more."""
@@ -134,30 +165,72 @@ class LoginGate:
 
     # ------------------------------------------------------------------------------------------------------------
 
-    async def _logins(self, session_id: str) -> tuple[Optional[Login], Optional[Login]]:
-        """(the account this chat belongs to, the one the computer would use now), each None when not known. A session
-        that nobody has written to belongs to no account yet."""
-        login = await asyncio.to_thread(login_identity.current_login, self._ctx._effective_cli_env())
-        if login is None:
-            return None, None
-        if session_id in self._ran_on:
-            return self._ran_on[session_id], login
+    async def _saved(self, session_id: str) -> Optional[SessionRecord]:
         try:
             async with self._ctx._session_registry_lock:
-                saved = await asyncio.to_thread(
+                return await asyncio.to_thread(
                     session_registry.get_session, session_id, self._ctx.session_registry_path
                 )
         except (sqlite3.Error, OSError):
-            logger.exception("could not read which account session %r ran on", session_id)
-            return None, login
+            # A resume, which needs the same row, is then refused by itself.
+            logger.exception("could not read which account session %r runs on", session_id)
+            return None
+
+    async def _standing(self, session_id: str, saved: Optional[SessionRecord]) -> _Standing:
+        accounts = self._ctx.accounts
+        account = await asyncio.to_thread(accounts.of_row, saved)
+        owner = await self._owner(session_id, saved)
+        if account is None:
+            return _Standing(None, owner, None)
+        now = _Standing(account, owner, await asyncio.to_thread(accounts.login, account))
+        if account.kind != OWN or not now.moves_unasked or owner is None:
+            return now
+        # When the account the chat belongs to was added, it goes on there and there is nothing to ask, whoever the
+        # computer is signed in to.
+        added = await asyncio.to_thread(accounts.with_login, owner)
+        if added is None or not (await accounts.state(added)).usable:
+            return now
+        return _Standing(added, owner, await asyncio.to_thread(accounts.login, added))
+
+    async def _owner(self, session_id: str, saved: Optional[SessionRecord]) -> Optional[Login]:
+        if session_id in self._ran_on:
+            return self._ran_on[session_id]
         if saved is not None and (saved.status == "ended" or saved.has_messages is False):
-            return None, login
+            return None
         owner = Login.from_json(saved.login) if saved is not None else None
         if owner is None:
             owner = await asyncio.to_thread(self._owner_by_transcript, session_id)
         if owner is not None:
             self._ran_on[session_id] = owner
-        return owner, login
+        return owner
+
+    async def _why_not(self, account: Optional[AgentAccount]) -> Optional[str]:
+        """Why nothing can be sent on this account now. Asked before every message, because Claude Code goes on in an
+        open session with whoever the folder is signed in as at that moment."""
+        if account is None:
+            return ACCOUNT_REMOVED
+        if account.kind != FOLDER:
+            return None
+        accounts = self._ctx.accounts
+        login = await asyncio.to_thread(accounts.login, account)
+        if login is None or (account.login is not None and not account.login.same_as(login)):
+            accounts.forget_state(account.id)
+        return why_not(account, await accounts.state(account))
+
+    async def _move_to(self, session_id: str, saved: Optional[SessionRecord], now: _Standing) -> _Standing:
+        """Moves a session of the computer's login to the added account that `_standing` found for it. One at work
+        cannot be moved: its process has the computer's new login already, so that is what counts."""
+        if saved is None or now.account is None or now.account.kind != FOLDER or saved.account == now.account.id:
+            return now
+        await self._ctx.sdk_adapter.let_go_if_idle(session_id)
+        if self._ctx.sdk_adapter.is_active(session_id):
+            own = self._ctx.accounts.own(CLAUDE)
+            return _Standing(own, now.owner, await asyncio.to_thread(self._ctx.accounts.login, own))
+        async with self._ctx._session_registry_lock:
+            await asyncio.to_thread(
+                session_registry.set_account, session_id, now.account.id, self._ctx.session_registry_path
+            )
+        return now
 
     def _owner_by_transcript(self, session_id: str) -> Optional[Login]:
         transcript = history.find_transcript(session_id, str(self._ctx.observe_adapter.projects_dir))
@@ -189,9 +262,10 @@ class LoginGate:
             lambda adapter: adapter.send_message(session_id, message.text, attachments=message.files, echo=False),
         )
 
-    async def _ask(self, ws: Any, session_id: str, owner: Login, login: Login) -> _Question:
-        question = self._open[session_id] = _Question(str(uuid4()), login)
-        asked = {"questions": [_question(owner, login)]}
+    async def _ask(self, ws: Any, session_id: str, now: _Standing) -> _Question:
+        assert now.owner is not None and now.login is not None
+        question = self._open[session_id] = _Question(str(uuid4()), now.login)
+        asked = {"questions": [_question(now.owner, now.login)]}
         # The call the request belongs to comes first, as from Claude: the phone draws the options from it.
         await self._ctx.tell_of_session(
             ws, session_id, "tool_call", tool=_TOOL, input=asked, tool_use_id=question.request_id

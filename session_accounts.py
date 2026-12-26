@@ -1,0 +1,296 @@
+"""Which account a session runs on, and everything Claude Code is started with because of it.
+
+One place answers this for a start, a resume, a summary and a question about usage alike, so that none of them can go
+out on another account than the one the session belongs to.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from time import monotonic
+from typing import Any, Optional
+
+from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, project_key_for_directory
+
+from . import account_folders, account_state, login_identity, session_registry
+from .account_state import AccountChecks, AccountState
+from .agent_accounts import (
+    CLAUDE,
+    CODEX,
+    FOLDER,
+    OWN,
+    OWN_IDS,
+    OWN_NAME,
+    SECRET,
+    SECRET_IDS,
+    SECRET_NAMES,
+    AccountStore,
+    AgentAccount,
+    agent_of,
+)
+from .login_identity import OTHER_LOGIN_KEYS, Login
+from .session_registry import SessionRecord
+
+logger = logging.getLogger(__name__)
+
+# How long an answer about an account is good for before a start. The login itself is looked at before every message.
+STATE_SECONDS = 60.0
+# How long the first start of a company's account waits for the company's settings.
+COMPANY_SETTINGS_SECONDS = 5.0
+_COMPANY_PLANS = frozenset({"team", "enterprise"})
+
+# Set for every session. Claude Code can refuse to send a chat to another account by itself, which it does on the
+# command line. The companion has asked the person before it comes to that (login_gate.py).
+_ASKED_ALREADY = {"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"}
+
+
+class AccountUnusable(Exception):
+    """A session cannot run on this account now. The text is for the person."""
+
+
+@dataclass(frozen=True)
+class ClaudeRun:
+    """How to start Claude Code for one account."""
+
+    cli_path: Optional[str]
+    env: dict[str, str]
+    # After how many days the computer keeps conversations. Given to every start on an added account: settings that
+    # cannot be read for a moment would bring back Claude Code's own 30 days, and it deletes at a start.
+    kept_days: Optional[int] = None
+
+    def settings(self, **more: Any) -> Optional[str]:
+        values = {**({} if self.kept_days is None else {"cleanupPeriodDays": self.kept_days}), **more}
+        return json.dumps(values) if values else None
+
+
+def digest_args(run: Optional[ClaudeRun]) -> dict[str, Any]:
+    """`run` for digest.py. With None only an API key of the person's own can write a summary."""
+    if run is None:
+        return {"use_cli": False}
+    return {"env": run.env, "cli_path": run.cli_path, "kept_days": run.kept_days}
+
+
+@dataclass(frozen=True)
+class SessionStart:
+    """What a session of this account is started with."""
+
+    account: AgentAccount
+    run: ClaudeRun
+    settings: Optional[str] = None
+    allowed_tools: tuple[str, ...] = ()
+    # A file with the person's own tools, to be deleted once Claude Code has read it.
+    tools_file: Optional[str] = None
+
+
+class SessionAccounts:
+    def __init__(self, ctx: Any, checks: Optional[AccountChecks] = None) -> None:
+        self._ctx = ctx
+        self.store = AccountStore(ctx.session_registry_path)
+        self.checks = checks or AccountChecks(
+            cli_path=lambda: ctx.config.cli_path, base_env=lambda: ctx.config.cli_env
+        )
+        self._states: dict[str, tuple[float, AccountState]] = {}
+        self._first_looks: dict[str, asyncio.Lock] = {}
+
+    # -- the accounts there are --------------------------------------------------------------------------------------
+
+    def own(self, agent: str) -> AgentAccount:
+        return AgentAccount(OWN_IDS[agent], agent, OWN, OWN_NAME)
+
+    def secret(self, agent: str) -> Optional[AgentAccount]:
+        config = self._ctx.config
+        there = config.codex_personal_api_key if agent == CODEX else config.personal_oauth_token
+        return AgentAccount(SECRET_IDS[agent], agent, SECRET, SECRET_NAMES[agent]) if there else None
+
+    def usual(self, agent: str) -> AgentAccount:
+        """The one today's switch stands on: what a phone gets that knows no accounts, and a project's first session."""
+        config = self._ctx.config
+        switch = config.codex_active_account if agent == CODEX else config.active_account
+        return (self.secret(agent) if switch == "personal" else None) or self.own(agent)
+
+    def all(self, agent: str) -> list[AgentAccount]:
+        secret = self.secret(agent)
+        return [self.own(agent), *self.store.added(agent), *([secret] if secret else [])]
+
+    def get(self, account_id: Optional[str]) -> Optional[AgentAccount]:
+        agent = agent_of(account_id or "")
+        return next((a for a in self.all(agent) if a.id == account_id), None) if agent else None
+
+    def for_project(self, cwd: Optional[str], agent: str) -> AgentAccount:
+        """The one last chosen for it, or the usual one."""
+        chosen = self.store.choice(os.path.realpath(cwd), agent) if cwd else None
+        return self.get(chosen) or self.usual(agent)
+
+    def of_row(self, saved: Optional[SessionRecord], agent: str = CLAUDE) -> Optional[AgentAccount]:
+        """The account of a session, None when it was removed. A row from before there were accounts, like a chat that
+        has none, goes with the usual one."""
+        if saved is None or saved.account is None:
+            return self.usual(agent)
+        return self.get(saved.account)
+
+    async def of_session(self, session_id: str) -> Optional[AgentAccount]:
+        async with self._ctx._session_registry_lock:
+            saved = await asyncio.to_thread(session_registry.get_session, session_id, self._ctx.session_registry_path)
+        return await asyncio.to_thread(self.of_row, saved)
+
+    def with_login(self, login: Login, agent: str = CLAUDE) -> Optional[AgentAccount]:
+        """The added account that belongs to this login."""
+        return next((a for a in self.store.added(agent) if a.login is not None and a.login.same_as(login)), None)
+
+    # -- running Claude Code on one ------------------------------------------------------------------------------------
+
+    def env(self, account: AgentAccount) -> dict[str, str]:
+        env = {**self._ctx.config.cli_env, **_ASKED_ALREADY}
+        if account.kind == FOLDER:
+            return {**env, **account.env(account_folders.plugins_dir())}
+        if account.kind == SECRET and self._ctx.config.personal_oauth_token is not None:
+            # The SDK lays this over the companion's own environment, so a key that wins over the token and is set
+            # there has to be overridden, not left out. An empty one is ignored.
+            env.update({key: "" for key in OTHER_LOGIN_KEYS if key in env or key in os.environ})
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = self._ctx.config.personal_oauth_token
+        return env
+
+    async def run(self, account: AgentAccount) -> ClaudeRun:
+        if account.kind != FOLDER:
+            return ClaudeRun(self._ctx.config.cli_path, self.env(account))
+        program = await self.checks.program(account.agent)
+        days = await asyncio.to_thread(account_folders.usual_kept_days)
+        return ClaudeRun(program.path, self.env(account), days)
+
+    def login(self, account: AgentAccount) -> Optional[Login]:
+        """Who this account is signed in as now. None for a saved secret, and when nobody is."""
+        return login_identity.current_login(self.env(account))
+
+    async def state(self, account: AgentAccount, *, fresh: bool = False) -> AccountState:
+        """What its program says about an added account. A good answer is used again for a minute. Any other is asked for
+        anew, because the person may have seen to it meanwhile."""
+        known = self._states.get(account.id)
+        if not fresh and known is not None and monotonic() - known[0] < STATE_SECONDS:
+            return known[1]
+        state = await self.checks.look(account)
+        self._states.pop(account.id, None)
+        if state.usable:
+            self._states[account.id] = (monotonic(), state)
+        if state.usable and state.login is not None and state.login != account.login:
+            await self._note_login(account, state.login)
+        return state
+
+    def forget_state(self, account_id: str) -> None:
+        self._states.pop(account_id, None)
+
+    async def prepare(self, account: AgentAccount) -> None:
+        """Makes sure a session can run on this account now, or raises AccountUnusable with the reason."""
+        if account.kind != FOLDER:
+            return
+        await asyncio.to_thread(account_folders.prepare, account)
+        await self._require(account)
+        async with self._first_looks.setdefault(account.id, asyncio.Lock()):
+            current = await asyncio.to_thread(self.store.get, account.id)
+            if current is not None and not current.looked_at and account.agent == CLAUDE:
+                await self._look_first(account)
+        # After the first look only: from here on every start of this account deletes what it finds too old.
+        await self._require(account)
+        await asyncio.to_thread(account_folders.share_conversations, account)
+        problem = await asyncio.to_thread(account_folders.problem, account)
+        if problem is not None:
+            self.forget_state(account.id)
+            raise AccountUnusable(
+                account_state.why_not(account, AccountState(account_state.FOLDER, problem=problem))
+            )
+
+    async def start(self, account: AgentAccount, session_id: str, cwd: Optional[str]) -> SessionStart:
+        """Everything for one start of a Claude session. `prepare` has been called."""
+        run = await self.run(account)
+        if account.kind != FOLDER:
+            return SessionStart(account, run, run.settings())
+        memory = await asyncio.to_thread(account_folders.usual_memory_dir, cwd) if cwd else None
+        return SessionStart(
+            account,
+            run,
+            # Through the account's link Claude Code would take the project's memory for somebody else's folder and ask
+            # on the phone before each look at it and each change.
+            run.settings(**({} if memory is None else {"autoMemoryDirectory": memory})),
+            _own_conversation_rules(account, cwd),
+            await asyncio.to_thread(account_folders.write_tools, account, session_id, cwd),
+        )
+
+    async def note_used(self, account: AgentAccount) -> None:
+        """A session runs on it, so from now on it belongs to the login it has."""
+        if account.kind == FOLDER and not account.used:
+            await asyncio.to_thread(self.store.note_used, account.id)
+
+    # ------------------------------------------------------------------------------------------------------------------
+
+    async def _require(self, account: AgentAccount) -> None:
+        reason = account_state.why_not(account, await self.state(account))
+        if reason is not None:
+            raise AccountUnusable(reason)
+
+    async def _note_login(self, account: AgentAccount, login: Login) -> None:
+        same = await asyncio.to_thread(self.store.note_login, account.id, login)
+        if same:
+            async with self._ctx._session_registry_lock:
+                await asyncio.to_thread(
+                    session_registry.move_to_account, same, account.id, self._ctx.session_registry_path
+                )
+
+    async def _look_first(self, account: AgentAccount) -> None:
+        """Starts Claude Code once without a message, so that it fetches the settings of the account's company and keeps
+        them in the folder. They can say to delete conversations early, which has to be known before it is given the
+        shared ones."""
+        run = await self.run(account)
+        options = ClaudeAgentOptions(
+            cwd=account.folder,
+            cli_path=run.cli_path,
+            env={**run.env, "ENABLE_CLAUDEAI_MCP_SERVERS": "false"},
+            tools=[],
+            strict_mcp_config=True,
+            settings=run.settings(disableAllHooks=True),
+            extra_args={"no-session-persistence": None},
+            stderr=lambda line: None,
+        )
+        client = self._new_client(options)
+        try:
+            await client.connect()
+            state = await self.state(account)
+            if state.plan in _COMPANY_PLANS:
+                await _wait_for(Path(account.folder or "") / "remote-settings.json", COMPANY_SETTINGS_SECONDS)
+        except Exception as exc:
+            logger.warning("claude did not start for %s (%s)", account.id, type(exc).__name__)
+            raise AccountUnusable(
+                f"Claude Code could not be started for \u201c{account.name}\u201d. Try again in a moment."
+            ) from None
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                logger.debug("closing the first look at %s failed", account.id, exc_info=True)
+        self.forget_state(account.id)
+        await asyncio.to_thread(self.store.note_looked_at, account.id)
+
+    # Replaced in tests.
+    _new_client = staticmethod(lambda options: ClaudeSDKClient(options))
+
+
+async def _wait_for(path: Path, seconds: float) -> None:
+    deadline = monotonic() + seconds
+    while not path.exists() and monotonic() < deadline:
+        await asyncio.sleep(0.1)
+
+
+def _own_conversation_rules(account: AgentAccount, cwd: Optional[str]) -> tuple[str, ...]:
+    """Lets a session read what it filed beside its own conversation, as one on the computer's login may: a long result
+    is kept there, and Claude opens it again. Only the folder of this project, by both of its paths."""
+    if not cwd or account.folder is None:
+        return ()
+    key = project_key_for_directory(cwd)
+    places = (
+        os.path.join(account.folder, "projects", key),
+        os.path.join(os.path.realpath(account_folders.usual_dir(CLAUDE)), "projects", key),
+    )
+    # An absolute path takes a second leading slash in a rule.
+    return tuple(f"Read(/{place}/**)" for place in places)

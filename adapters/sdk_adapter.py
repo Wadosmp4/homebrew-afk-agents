@@ -17,7 +17,7 @@ import re
 import stat
 import warnings
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -236,7 +236,13 @@ class SDKAdapter(OwnSessions):
         cli_env: Optional[dict[str, str]] = None,
         client_request_id: Optional[str] = None,
         read_context: bool = True,
+        settings: Optional[str] = None,
+        allowed_tools: Sequence[str] = (),
+        tools_file: Optional[str] = None,
+        account: Optional[Mapping[str, str]] = None,
     ) -> None:
+        """`account` goes out with session_started: what the phone calls the account the session runs on. `tools_file`
+        names MCP servers beside this app's own."""
         # One that crashed or ended may be started again under its id; only a live one stands in the way.
         existing = self._sessions.get(session_id)
         if existing is not None and not existing._ended:
@@ -274,11 +280,13 @@ class SDKAdapter(OwnSessions):
                 # The session still starts; only files sent from the phone would then need a permission prompt.
                 logger.warning("could not create the attachments folder for %s", session_id, exc_info=True)
         mcp_servers: dict[str, Any] = {}
-        allowed_tools: list[str] = []
+        allowed = list(allowed_tools)
         if self.attachments is not None:
             mcp_servers[AFK_SERVER] = session.afk_server()
-            allowed_tools.append(SEND_TO_PHONE_TOOL)
+            allowed.append(SEND_TO_PHONE_TOOL)
         extra_args = await self._thought_summary_args(cli_path, cli_env, session.cwd)
+        if tools_file is not None:
+            extra_args["mcp-config"] = tools_file
         if self._sessions.get(session_id) is not session:
             logger.info("session %s was ended before its CLI was started", session_id)
             return
@@ -289,7 +297,8 @@ class SDKAdapter(OwnSessions):
             cwd=session.cwd,
             add_dirs=add_dirs,
             mcp_servers=mcp_servers,
-            allowed_tools=allowed_tools,
+            allowed_tools=allowed,
+            settings=settings,
             disallowed_tools=secrets_guard.deny_rules(self.config_path),
             model=model,
             permission_mode=permission_mode,
@@ -342,6 +351,7 @@ class SDKAdapter(OwnSessions):
             # How the phone that asked knows its new session. Comparing folders would not do: `cwd` has its symlinks
             # resolved. None when no phone asked (a resume).
             client_request_id=client_request_id,
+            **(account or {}),
         )
         session.reader_task = asyncio.create_task(session.read_loop())
         # One reading as soon as the session is up, so the phone's context meter shows before the first turn
@@ -374,7 +384,7 @@ class SDKAdapter(OwnSessions):
             return
         except Exception as exc:
             if (
-                not options.extra_args
+                not THOUGHT_SUMMARY_ARGS.keys() & options.extra_args.keys()
                 or not exited_before_answering(exc)
                 or monotonic() - started_at >= _IMMEDIATE_EXIT_SECONDS
                 or self._sessions.get(session.session_id) is not session
@@ -390,7 +400,8 @@ class SDKAdapter(OwnSessions):
         if self._sessions.get(session.session_id) is not session:
             return  # ended while the first process was being let go; connect() backs out
         session.said.clear()
-        session.client = self._client_factory(replace(options, extra_args={}))
+        others = {name: value for name, value in options.extra_args.items() if name not in THOUGHT_SUMMARY_ARGS}
+        session.client = self._client_factory(replace(options, extra_args=others))
         await session.client.connect(session.prompt_stream())
 
     async def send_message(

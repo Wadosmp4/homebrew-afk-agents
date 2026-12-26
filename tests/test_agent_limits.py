@@ -27,18 +27,14 @@ class _Adapter:
 @pytest.fixture
 def limits():
     claude, codex = _Adapter(), _Adapter()
-    async def may_read(session_id: str) -> bool:
-        return True
-
     coordinator = AgentLimitCoordinator(
-        may_read=may_read,
         sdk_adapter=claude,
         codex_adapter=codex,
         observe_adapter=None,
         config=None,
         get_active_ws=lambda: None,
         start_session_for_agent=None,
-        effective_cli_env=dict,
+        run_for=None,
     )
     coordinator.claude, coordinator.codex = claude, codex
     return coordinator

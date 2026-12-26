@@ -60,6 +60,35 @@ class AccountState:
         return self.status == SIGNED_IN
 
 
+def why_not(account: AgentAccount, state: AccountState) -> Optional[str]:
+    """Why a session cannot run on this account now, as a sentence for the person. None when it can."""
+    program = "Codex" if account.agent == CODEX else "Claude Code"
+    name = f"\u201c{account.name}\u201d"
+    if state.status == SIGNED_IN:
+        return None
+    if state.status in (NEW, SIGNED_OUT):
+        return f"{name} is signed out. Sign in to it on your computer; Settings in this app shows the command."
+    if state.status == OTHER_LOGIN:
+        now = (state.login.name if state.login else None) or "somebody else"
+        before = (account.login.name if account.login else None) or "the account it was added with"
+        return f"{name} belongs to {before} but is signed in as {now}. Sign in to it again on your computer as {before}."
+    if state.status == KEY:
+        return f"{name} cannot be used: a key in {program}'s settings on your computer takes the place of its sign-in."
+    if state.status == PROGRAM_MISSING:
+        return f"{program} was not found on this computer."
+    if state.status == PROGRAM_TOO_OLD:
+        return "Claude Code on your computer is too old to keep several accounts apart. Run `claude update` there."
+    if state.status == FOLDER and state.problem is not None:
+        if state.problem.kind == "deletes_sooner":
+            return (
+                f"{name} cannot be used here: its company has conversations deleted after {state.problem.days} days, and "
+                "that would delete those of your other accounts too."
+            )
+        what = "settings" if state.problem.kind == "own_settings" else "conversations"
+        return f"{name} cannot share this computer's {what}, because it has its own at {state.problem.path}. Move them away first."
+    return f"{program} did not say whether {name} is signed in. Try again in a moment."
+
+
 class Programs:
     """Where the two programs are. Replaced in tests, which must not start the real ones."""
 

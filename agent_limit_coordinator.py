@@ -16,6 +16,7 @@ from .adapters.base import AdapterProtocol
 from .adapters.codex_adapter import HARD_LIMIT
 from .adapters.observe_adapter import ObserveAdapter
 from .config import CompanionConfig
+from .session_accounts import ClaudeRun, digest_args
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +47,7 @@ class AgentLimitCoordinator:
         config: CompanionConfig,
         get_active_ws: Callable[[], Optional[Any]],
         start_session_for_agent: Callable[..., Awaitable[str]],
-        effective_cli_env: Callable[[], dict[str, str]],
-        may_read: Callable[[str], Awaitable[bool]],
+        run_for: Callable[[str], Awaitable[Optional[ClaudeRun]]],
     ) -> None:
         self.sdk_adapter = sdk_adapter
         self.codex_adapter = codex_adapter
@@ -56,9 +56,8 @@ class AgentLimitCoordinator:
         # Asked each time, because the daemon's connection changes while this object lives.
         self._get_active_ws = get_active_ws
         self._start_session_for_agent = start_session_for_agent
-        self._effective_cli_env = effective_cli_env
-        # Whether the computer's login may be given a session's conversation (login_gate.py).
-        self._may_read = may_read
+        # How to run Claude Code for a session's own account. None when that account cannot be used now.
+        self._run_for = run_for
         # (agent, rate_limit_type) -> the rate_limit `status`
         # ("allowed_warning"/"rejected") that raised/last-escalated the
         # currently-active, still-unresolved offer for that key; absent
@@ -244,9 +243,10 @@ class AgentLimitCoordinator:
             )
             if events:
                 api_client = digest.get_api_client() if self.config.digest_use_api else None
+                run = await self._run_for(session_id)
                 summary = None
-                if api_client is not None or await self._may_read(session_id):
-                    summary = await digest.generate_digest(events, api_client=api_client, env=self._effective_cli_env())
+                if api_client is not None or run is not None:
+                    summary = await digest.generate_digest(events, api_client=api_client, **digest_args(run))
                 about = f"## Summary\n{summary}" if summary else self._session_in_its_own_words(events)
         diff_text = await self._compose_handoff_diff(cwd)
         origin_label = _AGENT_DISPLAY_NAMES.get(agent, agent)

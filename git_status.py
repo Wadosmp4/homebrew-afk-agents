@@ -797,6 +797,19 @@ _IN_PROGRESS_MARKERS = (
 )
 
 
+def main_checkout(cwd: str) -> Optional[str]:
+    """The folder of the repository `cwd` belongs to: for a worktree the one it was made from, for a subfolder the top
+    one. `cwd` itself outside a repository. None when git says something this does not know, as for a submodule."""
+    try:
+        result = _run_git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return cwd if "not a git repository" in result.stderr else None
+    folder, name = os.path.split(result.stdout.strip())
+    return folder if name == ".git" else None
+
+
 def _git_dir(cwd: str) -> Optional[str]:
     result = _run_git(cwd, "rev-parse", "--git-dir")
     return os.path.join(cwd, result.stdout.strip()) if result.returncode == 0 else None

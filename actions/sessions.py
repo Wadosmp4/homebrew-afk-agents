@@ -15,7 +15,10 @@ from claude_agent_sdk import CLINotFoundError
 from .. import digest, history, permission_rules, session_registry
 from ..adapters.codex_adapter import CodexLoginError
 from ..adapters.events import Event
+from ..agent_accounts import CLAUDE, AgentAccount
 from ..attachments import IncomingFile, message_echo
+
+from ..session_accounts import AccountUnusable, ClaudeRun, digest_args
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +49,11 @@ async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action
         await _report_start_failed(ctx, ws, action, request_id, "This computer can't start that agent. Update its companion.")
         return
     try:
+        account = await _asked_account(ctx, agent, action)
         await ctx._start_session_for_agent(
             ws,
             agent,
+            account=account,
             cwd=action.get("cwd"),
             model=action.get("model"),
             permission_mode=action.get("permission_mode"),
@@ -57,6 +62,8 @@ async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action
             # do: its path comes back with symlinks resolved.
             client_request_id=action.get("client_request_id"),
         )
+        if ACCOUNT_FIELD in action and action.get("cwd"):
+            await asyncio.to_thread(ctx.accounts.store.choose, os.path.realpath(action["cwd"]), agent, account.id)
     except Exception as exc:
         # Not the action itself: it names the user's folders.
         logger.exception("start_session failed for agent %r", agent)
@@ -64,11 +71,31 @@ async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action
         await _report_start_failed(ctx, ws, action, request_id, reason)
 
 
+# Which account a session is to run on. A phone that knows accounts always sends it, with BY_PROJECT for a folder that was
+# typed by hand. Without it the request comes from an older phone, which could not show another account than the usual.
+ACCOUNT_FIELD = "account_id"
+BY_PROJECT = "by_project"
+
+
+async def _asked_account(ctx, agent: str, action: dict[str, Any]) -> AgentAccount:
+    if ACCOUNT_FIELD not in action:
+        return ctx.accounts.usual(agent)
+    asked = action[ACCOUNT_FIELD]
+    if asked == BY_PROJECT:
+        return await asyncio.to_thread(ctx.accounts.for_project, action.get("cwd"), agent)
+    account = await asyncio.to_thread(ctx.accounts.get, asked) if isinstance(asked, str) else None
+    if account is None or account.agent != agent:
+        raise AccountUnusable("That account is no longer on this computer.")
+    return account
+
+
 def _start_failure_reason(exc: Exception, agent: str, cwd: Any) -> str:
     """What to show on the phone. Never an exception's own text, which can quote paths, settings and output, unless it
     was written for the user."""
     if isinstance(cwd, str) and cwd and not os.path.isdir(os.path.realpath(cwd)):
         return "That folder isn't on this computer."
+    if isinstance(exc, AccountUnusable):
+        return str(exc)
     if agent == "codex":
         if isinstance(exc, CodexLoginError):
             return str(exc)
@@ -176,13 +203,12 @@ async def handle_session_digest(ctx, adapter, session_id: str) -> None:
     events = await asyncio.to_thread(history.read_session_history, session_id, str(ctx.observe_adapter.projects_dir))
     # The direct-API path only when the user turned it on (CompanionConfig.digest_use_api).
     api_client = digest.get_api_client() if ctx.config.digest_use_api else None
-    # Without a key the summary is written by the computer's login, which may be another account's by now.
-    if not events or (api_client is None and not await ctx.login_gate.may_read(session_id)):
+    # Written by the session's own account, unless there is a key for it.
+    run = await ctx.claude_run_for(session_id) if events else None
+    if not events or (api_client is None and run is None):
         adapter.emit_custom(session_id, "session_digest", available=False, text=None)
         return
-    # The one-shot CLI subprocess needs the same personal-account override a real session gets from
-    # _effective_cli_env().
-    text = await digest.generate_digest(events, api_client=api_client, env=ctx._effective_cli_env())
+    text = await digest.generate_digest(events, api_client=api_client, **digest_args(run))
     adapter.emit_custom(session_id, "session_digest", available=text is not None, text=text)
 
 
@@ -242,9 +268,9 @@ async def handle_compose_digest(
     """The written version of the catch-up list, made only when the user asks for it: the phone sends each listed
     session's notes, from every paired computer, for one model call. It is about no single session, so the answer goes
     out on a sentinel session id."""
-    summaries = session_summaries or []
+    summaries = [s for s in session_summaries if isinstance(s, dict)] if isinstance(session_summaries, list) else []
     api_client = digest.get_api_client() if ctx.config.digest_use_api else None
-    text = await digest.compose_cross_session_digest(summaries, api_client=api_client, env=ctx._effective_cli_env())
+    text = await _overview(ctx, summaries, api_client)
     event = {
         "session_id": "_cross_session_digest",
         "event_id": 0,
@@ -254,6 +280,33 @@ async def handle_compose_digest(
         "data": {"available": text is not None, "text": text},
     }
     await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
+
+
+async def _overview(ctx, summaries: list[dict[str, Any]], api_client: Any) -> Optional[str]:
+    """One model call for each account, with the notes of its own sessions only, joined under the accounts' names. What
+    this computer knows nothing about (a session of another computer) goes with the usual account."""
+    if api_client is not None or not summaries:
+        run = await ctx.accounts.run(ctx.accounts.usual(CLAUDE))
+        return await digest.compose_cross_session_digest(summaries, api_client=api_client, **_no_switch(run))
+    groups: dict[str, tuple[AgentAccount, list[dict[str, Any]]]] = {}
+    for summary in summaries:
+        account = await ctx.account_for_overview(summary.get("session_id"))
+        groups.setdefault(account.id, (account, []))[1].append(summary)
+    parts = []
+    for account, its in groups.values():
+        try:
+            await ctx.accounts.prepare(account)
+        except AccountUnusable:
+            continue
+        run = await ctx.accounts.run(account)
+        text = await digest.compose_cross_session_digest(its, **_no_switch(run))
+        if text is not None:
+            parts.append(text if len(groups) == 1 else f"{account.name}\n{text}")
+    return "\n\n".join(parts) or None
+
+
+def _no_switch(run: ClaudeRun) -> dict[str, Any]:
+    return {name: value for name, value in digest_args(run).items() if name != "use_cli"}
 
 
 async def on_respond_to_permission(ctx, adapter, session_id: str, action: dict[str, Any]) -> None:

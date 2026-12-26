@@ -33,6 +33,7 @@ from claude_agent_sdk import RateLimitEvent, RateLimitInfo, TaskNotificationMess
 from companion.adapters.codex_adapter import CodexAdapter
 from companion.adapters.observe_adapter import KNOWN_ENTRYPOINTS, ObserveAdapter
 from companion.adapters.sdk_adapter import SDKAdapter
+from companion.agent_accounts import CLAUDE
 from companion.config import CompanionConfig, load_config, save_config, update_config_field
 from companion import daemon as daemon_module
 from companion.actions import projects as project_actions
@@ -3135,7 +3136,9 @@ async def test_the_phone_hears_of_a_session_only_once_it_is_noted(running_daemon
 @pytest.mark.asyncio
 async def test_a_session_that_ended_while_it_was_starting_is_not_noted_as_running(running_daemon):
     daemon, _port, _fake_clients = running_daemon
-    await daemon._record_started_session("ended-already", daemon.sdk_adapter, "/tmp/some-repo", None, None)
+    await daemon._record_started_session(
+        "ended-already", daemon.sdk_adapter, "/tmp/some-repo", None, None, daemon.accounts.usual(CLAUDE)
+    )
     assert session_registry.get_session("ended-already", daemon.session_registry_path) is None
 
 
@@ -4127,7 +4130,7 @@ async def test_start_session_codex_branch_passes_no_api_key_under_vscode_mode(
 
 
 def _bare_daemon(tmp_path, **config_kwargs) -> CompanionDaemon:
-    """A daemon that is never run: _effective_cli_env reads only self.config and os.environ, so no relay is needed."""
+    """A daemon that is never run: a session's environment comes from the config and os.environ, so no relay is needed."""
     config = CompanionConfig(
         relay_url="ws://127.0.0.1:1/ws/companion",
         device_token="t",
@@ -4143,16 +4146,28 @@ def _bare_daemon(tmp_path, **config_kwargs) -> CompanionDaemon:
     )
 
 
+def _own_env(options) -> dict[str, str]:
+    """A session's environment without what every session has."""
+    return {name: value for name, value in options.env.items() if name != "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"}
+
+
+def _env_of_a_new_session(daemon: CompanionDaemon) -> dict[str, str]:
+    env = daemon.accounts.env(daemon.accounts.usual(CLAUDE))
+    # Set for every session: the companion has asked by itself before a chat goes to another account.
+    assert env.pop("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG") == "1"
+    return env
+
+
 def test_effective_cli_env_passes_cli_env_unchanged_for_vscode_identity(tmp_path):
     daemon = _bare_daemon(tmp_path, cli_env={"SOME_VAR": "x"})
 
-    assert daemon._effective_cli_env() == {"SOME_VAR": "x"}
+    assert _env_of_a_new_session(daemon) == {"SOME_VAR": "x"}
 
 
 def test_effective_cli_env_falls_back_to_unchanged_when_personal_has_no_token(tmp_path):
     daemon = _bare_daemon(tmp_path, active_account="personal", cli_env={"SOME_VAR": "x"})
 
-    assert daemon._effective_cli_env() == {"SOME_VAR": "x"}
+    assert _env_of_a_new_session(daemon) == {"SOME_VAR": "x"}
 
 
 def test_effective_cli_env_merges_the_oauth_token_for_personal_identity(tmp_path):
@@ -4160,12 +4175,12 @@ def test_effective_cli_env_merges_the_oauth_token_for_personal_identity(tmp_path
         tmp_path, active_account="personal", personal_oauth_token="sk-ant-oat-test", cli_env={"SOME_VAR": "x"}
     )
 
-    assert daemon._effective_cli_env() == {"SOME_VAR": "x", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}
+    assert _env_of_a_new_session(daemon) == {"SOME_VAR": "x", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}
 
 
-def test_effective_cli_env_strips_a_configured_precedence_key_only_for_personal(tmp_path):
+def test_effective_cli_env_empties_a_configured_precedence_key_only_for_personal(tmp_path):
     vscode_daemon = _bare_daemon(tmp_path, cli_env={"ANTHROPIC_API_KEY": "sk-ambient"})
-    assert vscode_daemon._effective_cli_env() == {"ANTHROPIC_API_KEY": "sk-ambient"}
+    assert _env_of_a_new_session(vscode_daemon) == {"ANTHROPIC_API_KEY": "sk-ambient"}
 
     personal_daemon = _bare_daemon(
         tmp_path,
@@ -4173,7 +4188,9 @@ def test_effective_cli_env_strips_a_configured_precedence_key_only_for_personal(
         personal_oauth_token="sk-ant-oat-test",
         cli_env={"ANTHROPIC_API_KEY": "sk-ambient", "ANTHROPIC_AUTH_TOKEN": "also-ambient"},
     )
-    assert personal_daemon._effective_cli_env() == {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}
+    assert _env_of_a_new_session(personal_daemon) == {
+        "ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test",
+    }
 
 
 def test_effective_cli_env_neutralizes_a_precedence_key_ambient_in_the_daemons_own_environment(tmp_path, monkeypatch):
@@ -4182,7 +4199,7 @@ def test_effective_cli_env_neutralizes_a_precedence_key_ambient_in_the_daemons_o
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-inherited-from-daemon-process")
     daemon = _bare_daemon(tmp_path, active_account="personal", personal_oauth_token="sk-ant-oat-test")
 
-    env = daemon._effective_cli_env()
+    env = _env_of_a_new_session(daemon)
 
     assert env["ANTHROPIC_API_KEY"] == ""
     assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-test"
@@ -4201,12 +4218,12 @@ async def test_switching_active_account_does_not_retroactively_affect_an_already
     try:
         await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo"})
         await phone.next_event()  # session_started
-        assert fake_clients[0].options.env == {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-first"}
+        assert _own_env(fake_clients[0].options) == {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-first"}
 
         daemon.config.active_account = "vscode"
         daemon.config.personal_oauth_token = "sk-ant-oat-second"
 
-        assert fake_clients[0].options.env == {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-first"}
+        assert _own_env(fake_clients[0].options) == {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-first"}
     finally:
         await phone.close()
 
@@ -4226,7 +4243,7 @@ async def test_start_session_action_threads_the_configured_cli_settings_into_the
         await phone.next_event()  # session_started
 
         assert fake_clients[0].options.cli_path == "/usr/local/bin/claude-custom"
-        assert fake_clients[0].options.env == {"ANTHROPIC_API_KEY": "sk-test"}
+        assert _own_env(fake_clients[0].options) == {"ANTHROPIC_API_KEY": "sk-test"}
     finally:
         await phone.close()
 
@@ -4254,7 +4271,7 @@ async def test_resumed_sdk_session_also_threads_the_configured_cli_settings(runn
         await _next_sdk_session_started(phone, "old-session-1")
 
         assert fake_clients[0].options.cli_path == "/usr/local/bin/claude-custom"
-        assert fake_clients[0].options.env == {"ANTHROPIC_API_KEY": "sk-test"}
+        assert _own_env(fake_clients[0].options) == {"ANTHROPIC_API_KEY": "sk-test"}
     finally:
         await phone.close()
 

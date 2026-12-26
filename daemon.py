@@ -64,8 +64,9 @@ from .adapters.codex_adapter import CodexAdapter
 from .adapters.events import TRANSIENT_EVENT_TYPES, Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
-from .login_gate import SENDING_KINDS, LoginGate
-from .login_identity import current_login
+from .agent_accounts import CLAUDE, SECRET, AgentAccount
+from .login_gate import ACCOUNT_REMOVED, SENDING_KINDS, LoginGate
+from .session_accounts import AccountUnusable, ClaudeRun, SessionAccounts
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
 from .event_outbox import EventOutbox
 from .secret_store import SecretStoreError
@@ -183,9 +184,9 @@ def _describe_action(action: dict[str, Any]) -> str:
     return f"{action.get('kind')!r} for session {action.get('session_id')!r} (fields: {', '.join(fields) or 'none'})"
 
 
-# These win over CLAUDE_CODE_OAUTH_TOKEN inside the CLI, so one set in the daemon's environment would defeat the
-# "personal" login.
-_PRECEDENCE_ENV_KEYS_TO_NEUTRALIZE_FOR_PERSONAL = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+def _account_fields(account: AgentAccount) -> dict[str, str]:
+    """How the phone hears of a session's account."""
+    return {"account_id": account.id, "account_name": account.name}
 
 
 # The relay takes messages of up to 4 MiB (`--ws-max-size` in its Procfile) and passes a phone's on with a few short fields
@@ -360,9 +361,10 @@ class CompanionDaemon:
         # side: a second one would try to bring it back as well and fail, or get its message in before the first. Never
         # removed: one small lock per session.
         self._resume_locks: dict[str, asyncio.Lock] = {}
+        self.accounts = SessionAccounts(self)
         self.login_gate = LoginGate(self)
-        # session_id -> why Claude would not go on with it, from the attempt to the answer to the phone.
-        self._refused_to_resume: dict[str, str] = {}
+        # session_id -> why it cannot go on, as a sentence for the person, from the attempt to the answer to the phone.
+        self._cannot_go_on: dict[str, str] = {}
         # The connection being served, or None between connections. AgentLimitCoordinator starts a session from a place
         # that has no `ws` at hand.
         self._active_ws: Optional["websockets.WebSocketClientProtocol"] = None
@@ -373,8 +375,7 @@ class CompanionDaemon:
             config=self.config,
             get_active_ws=lambda: self._active_ws,
             start_session_for_agent=self._start_session_for_agent,
-            effective_cli_env=self._effective_cli_env,
-            may_read=self.login_gate.may_read,
+            run_for=self.claude_run_for,
         )
 
     def stop(self) -> None:
@@ -782,38 +783,52 @@ class CompanionDaemon:
             await self.login_path.ready()
 
     async def _connect_claude_session(
-        self, session_id: str, *, cwd, model, permission_mode, sandbox, client_request_id
+        self, session_id: str, *, account: AgentAccount, cwd, model, permission_mode, sandbox, client_request_id
     ) -> AdapterProtocol:
-        await self._path_is_known()
-        await self.sdk_adapter.connect(
+        await self._start_claude(
             session_id,
+            account,
             cwd=cwd,
             model=model,
             permission_mode=permission_mode,
-            # cli_path/cli_env are computer-level settings with no per-request equivalent from the phone, so
-            # they always come from this companion's own config. cli_env goes through `_effective_cli_env`, not
-            # the raw field, so a "personal"-identity spawn gets CLAUDE_CODE_OAUTH_TOKEN merged in.
-            cli_path=self.config.cli_path,
-            cli_env=self._effective_cli_env(),
             client_request_id=client_request_id,
         )
         return self.sdk_adapter
 
+    async def _start_claude(self, session_id: str, account: AgentAccount, *, cwd: Optional[str], **more: Any) -> None:
+        """Every start of a Claude session, new or resumed. Raises AccountUnusable when its account cannot be used."""
+        await self._path_is_known()
+        await self.accounts.prepare(account)
+        start = await self.accounts.start(account, session_id, cwd)
+        try:
+            await self.sdk_adapter.connect(
+                session_id,
+                cwd=cwd,
+                cli_path=start.run.cli_path,
+                cli_env=start.run.env,
+                settings=start.settings,
+                allowed_tools=start.allowed_tools,
+                tools_file=start.tools_file,
+                account=_account_fields(account),
+                **more,
+            )
+        finally:
+            if start.tools_file is not None:
+                # Claude Code reads it while it starts, and it can hold keys.
+                await asyncio.to_thread(os.unlink, start.tools_file)
+
     async def _connect_codex_session(
-        self, session_id: str, *, cwd, model, permission_mode, sandbox, client_request_id
+        self, session_id: str, *, account: AgentAccount, cwd, model, permission_mode, sandbox, client_request_id
     ) -> AdapterProtocol:
         # No permission_mode: Codex has no interactive per-tool-call approval (it runs under its own auto-review
-        # mode). The key is the configured personal one only while Codex's own account choice is "personal";
-        # this never reads Claude's account fields, nor the reverse.
+        # mode).
         await self._path_is_known()
         await self.codex_adapter.connect(
             session_id,
             cwd=cwd,
             model=model,
             sandbox=sandbox,
-            api_key=(
-                self.config.codex_personal_api_key if self.config.codex_active_account == "personal" else None
-            ),
+            api_key=self.config.codex_personal_api_key if account.kind == SECRET else None,
             client_request_id=client_request_id,
         )
         return self.codex_adapter
@@ -824,23 +839,26 @@ class CompanionDaemon:
         agent: str,
         *,
         cwd: Optional[str],
+        account: Optional[AgentAccount] = None,
         model: Optional[str] = None,
         permission_mode: Optional[str] = None,
         sandbox: Optional[str] = None,
         client_request_id: Optional[str] = None,
     ) -> str:
-        """Starts a session with the chosen agent, notes it on this computer and begins forwarding its events. Returns its
+        """Starts a session with the chosen agent, on the usual account when none is given, notes it on this computer and begins forwarding its events. Returns its
         id. Shared by the `start_session` action and the agent-limit handoff, so there is one copy of the sequence.
         Callers must have validated `agent` against `_session_starters`. Raises whatever the adapter's connect raises,
         deliberately: each caller decides how to surface it (the action reports it to the phone; the handoff reports a
         failed result with a reason)."""
         session_id = str(uuid4())
+        account = account or self.accounts.usual(agent)
         # The phone hears of the session only once it is noted: a change of its mode, or its end, would otherwise find
         # nothing to change, and the note made after it would undo it.
         self._starting.add(session_id)
         try:
             adapter = await self._session_starters[agent](
                 session_id,
+                account=account,
                 cwd=cwd,
                 model=model,
                 permission_mode=permission_mode,
@@ -850,7 +868,9 @@ class CompanionDaemon:
             resolved_cwd = adapter.get_cwd(session_id)
             if resolved_cwd:
                 try:
-                    await self._record_started_session(session_id, adapter, resolved_cwd, model, permission_mode)
+                    await self._record_started_session(
+                        session_id, adapter, resolved_cwd, model, permission_mode, account
+                    )
                 except (OSError, ValueError, sqlite3.Error):
                     # The session runs, so it must not be reported as failed over what is only noted for later.
                     logger.exception("could not note the start of session %s", session_id)
@@ -864,14 +884,21 @@ class CompanionDaemon:
         return session_id
 
     async def _record_started_session(
-        self, session_id: str, adapter: AdapterProtocol, cwd: str, model: Optional[str], permission_mode: Optional[str]
+        self,
+        session_id: str,
+        adapter: AdapterProtocol,
+        cwd: str,
+        model: Optional[str],
+        permission_mode: Optional[str],
+        account: AgentAccount,
     ) -> None:
         # Only Claude sessions get a registry row. The row exists to resume a session after a restart, which
         # resolves the cwd through ~/.claude/projects: a Codex session id can never match there, so its row
         # could never be resumed and would stay 'active' forever. First, because it matters more than the list of
         # recent projects.
         if adapter is self.sdk_adapter:
-            login = await asyncio.to_thread(current_login, self._effective_cli_env())
+            login = await asyncio.to_thread(self.accounts.login, account)
+            await self.accounts.note_used(account)
             async with self._session_registry_lock:
                 # Not one that has ended already: a row written now would say that it still runs.
                 if session_id in adapter.discover_sessions():
@@ -883,6 +910,7 @@ class CompanionDaemon:
                         permission_mode=permission_mode,
                         has_messages=False,
                         login=login.to_json() if login is not None else None,
+                        account=account.id,
                         path=self.session_registry_path,
                     )
         async with self._recents_lock:
@@ -919,12 +947,13 @@ class CompanionDaemon:
         relay, it would tell one that catches up later that a session is lost which has been brought back since."""
         await self._send_direct_event(ws, session_id, "session_unavailable", transient=True)
 
-    async def _report_refusal(
-        self, ws: "websockets.WebSocketClientProtocol", session_id: str, action: dict[str, Any], said: str
+    async def report_cannot_go_on(
+        self, ws: "websockets.WebSocketClientProtocol", session_id: str, action: dict[str, Any], why: str
     ) -> None:
-        """Claude Code would not go on with this session and said why. Its conversation is still there, so it is not
-        reported as lost. A message is confirmed first, or the phone would send it again and again."""
-        told = f"Claude Code would not go on with this chat: {said}"
+        """This session cannot go on now, for a reason the person can do something about. Its conversation is still
+        there, so it is not reported as lost. A message is confirmed first, or the phone would send it again and
+        again."""
+        told = why
         if action.get("kind") == "send_message":
             message, _ = await session_actions.accept_message(self, session_id, action)
             if message is not None:
@@ -1001,9 +1030,9 @@ class CompanionDaemon:
         folder = await self._folder_of_a_resting_session(kind, session_id)
         adapter = folder if folder is not None else await self._resolve_session_adapter(kind, session_id)
         if adapter is None:
-            said = self._refused_to_resume.pop(session_id, None)
-            if said is not None:
-                await self._report_refusal(ws, session_id, action, said)
+            why = self._cannot_go_on.pop(session_id, None)
+            if why is not None:
+                await self.report_cannot_go_on(ws, session_id, action, why)
                 return
             logger.warning("action for unknown session_id: %s", _describe_action(action))
             await self._report_session_unavailable(ws, session_id)
@@ -1163,6 +1192,10 @@ class CompanionDaemon:
             return None
         if saved is not None and saved.status == "ended":
             return None
+        account = await self.login_gate.account_of(session_id, saved)
+        if account is None:
+            self._cannot_go_on[session_id] = ACCOUNT_REMOVED
+            return None
         cwd = await asyncio.to_thread(
             history.find_transcript_cwd, session_id, str(self.observe_adapter.projects_dir)
         )
@@ -1172,22 +1205,23 @@ class CompanionDaemon:
                 return None
             cwd = saved.cwd
             resume = None
-        await self._path_is_known()
         try:
-            await self.sdk_adapter.connect(
+            await self._start_claude(
                 session_id,
+                account,
                 cwd=cwd,
                 resume=resume,
                 model=saved.model if saved is not None else None,
                 permission_mode=saved.permission_mode if saved is not None else None,
-                # Settings of this computer, not of the session: the registry has neither.
-                cli_path=self.config.cli_path,
-                cli_env=self._effective_cli_env(),
                 read_context=await self.login_gate.may_read(session_id),
             )
+        except AccountUnusable as exc:
+            logger.info("the account of session %r cannot be used now", session_id)
+            self._cannot_go_on[session_id] = str(exc)
+            return None
         except SessionStartError as exc:
             logger.error("claude would not go on with session %r", session_id)
-            self._refused_to_resume[session_id] = exc.said
+            self._cannot_go_on[session_id] = f"Claude Code would not go on with this chat: {exc.said}"
             return None
         except Exception:
             logger.exception("failed to resume SDK-owned session %r", session_id)
@@ -1202,8 +1236,10 @@ class CompanionDaemon:
                 cwd=resolved_cwd,
                 model=saved.model if saved is not None else None,
                 permission_mode=saved.permission_mode if saved is not None else None,
+                account=account.id,
                 path=self.session_registry_path,
             )
+        await self.accounts.note_used(account)
         return self.sdk_adapter
 
     async def _watch_active_sessions(self, ws: "websockets.WebSocketClientProtocol") -> None:
@@ -1365,22 +1401,28 @@ class CompanionDaemon:
             if agent is not None:
                 self.agent_limits.handle_rate_limit_reading(agent, event.data)
 
-    def _effective_cli_env(self) -> dict[str, str]:
-        """The environment a new Claude session starts with: the configured one, plus CLAUDE_CODE_OAUTH_TOKEN when the
-        account is "personal" and has a token.
+    async def claude_run_for(self, session_id: str) -> Optional[ClaudeRun]:
+        """How to have Claude read this session's conversation for a summary: on the session's own account, and None
+        when that one cannot be used now."""
+        try:
+            account = await self.accounts.of_session(session_id)
+            if account is None or not await self.login_gate.may_read(session_id):
+                return None
+            await self.accounts.prepare(account)
+            return await self.accounts.run(account)
+        except AccountUnusable:
+            return None
+        except (sqlite3.Error, OSError):
+            logger.exception("could not find out which account session %r runs on", session_id)
+            return None
 
-        The SDK lays this over the daemon's own environment, so a key that wins over the token and is set there
-        (ANTHROPIC_API_KEY for digest_use_api, say) has to be overridden, not left out. An empty string is the closest
-        there is to unset; that the CLI treats it so has not been confirmed."""
-        if self.config.active_account != "personal" or self.config.personal_oauth_token is None:
-            return self.config.cli_env
-        env = dict(self.config.cli_env)
-        for key in _PRECEDENCE_ENV_KEYS_TO_NEUTRALIZE_FOR_PERSONAL:
-            env.pop(key, None)
-            if key in os.environ:
-                env[key] = ""
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = self.config.personal_oauth_token
-        return env
+    async def account_for_overview(self, session_id: Any) -> AgentAccount:
+        """Whose the notes of a session are. The usual account for one this computer does not know."""
+        account = None
+        if isinstance(session_id, str) and session_id:
+            with contextlib.suppress(sqlite3.Error, OSError):
+                account = await self.accounts.of_session(session_id)
+        return account if account is not None and account.agent == CLAUDE else self.accounts.usual(CLAUDE)
 
     def _secret_values(self) -> tuple[str, ...]:
         """The secrets to take out of what is forwarded: any session's output can quote one of them."""
