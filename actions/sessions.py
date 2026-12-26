@@ -454,7 +454,7 @@ SESSION_ACTIONS = {
     "respond_to_permission": on_respond_to_permission,
     # Not an adapter capability: the offer state lives on the daemon's agent_limits, not on any one adapter.
     "resolve_agent_limit_offer": lambda ctx, adapter, sid, a: ctx.agent_limits.resolve_agent_limit_offer(
-        adapter, sid, a.get("rate_limit_type"), a.get("decision")
+        adapter, sid, a
     ),
     "get_session_digest": lambda ctx, adapter, sid, a: handle_session_digest(ctx, adapter, sid),
     "set_session_auto_approve": on_set_session_auto_approve,

@@ -71,12 +71,14 @@ from .accounts_view import AccountsView
 from .session_accounts import AccountUnusable, ClaudeRun, SessionAccounts
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
 from .event_outbox import EventOutbox
+from .handover import HandedOver, Handovers
 from .secret_store import SecretStoreError
 from .token_rotation import CHECK_SECONDS as TOKEN_CHECK_SECONDS
 from .token_rotation import request_next_token
 from .updater import PACKAGE_NAME
 from .plan_state import PlanState
 from .status_socket import StatusSocketServer
+from .stops import LIMIT, SIGNED_OUT
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +128,9 @@ COMPANION_CAPABILITIES = (
 # How often to see whether the event key is due for renewal.
 KEY_ROTATION_CHECK_SECONDS = 60 * 60
 
+# How often to see whether a usage limit has reset.
+LIMITS_CHECK_SECONDS = 20.0
+
 # How long a heartbeat may wait to be written. The library's own ping does not notice a dead connection while something
 # large is on its way: it first waits, without a limit, for that to have been written. The relay closes a connection that
 # has not answered it for 20 seconds, so one this slow is lost either way.
@@ -173,6 +178,9 @@ _RESUME_WORTHY_ACTION_KINDS = frozenset({"send_message", "respond_to_permission"
 
 # The actions that need a session's folder and nothing of its process: looking at files and git, saving, branches.
 _FOLDER_ACTION_KINDS = frozenset(files_git.SESSION_ACTIONS)
+
+# By these the agent has begun to answer.
+_ANSWERS = frozenset({"thought", "tool_call", "assistant_message"})
 
 # What the phone is told about a session whose agent stopped because this companion did.
 RESTARTED = "AFK Agents restarted on your computer before this was finished."
@@ -265,6 +273,7 @@ class CompanionDaemon:
             self.attachments
         )
         self._sweep_task: Optional[asyncio.Task] = None
+        self._limits_task: Optional[asyncio.Task] = None
         self.sdk_adapter = sdk_adapter or SDKAdapter(permission_rules_path=self.permission_rules_path)
         # An injected adapter (tests, the e2e stack) gets this daemon's folder too, unless it brought its own or
         # is a stand-in without the setting.
@@ -375,15 +384,8 @@ class CompanionDaemon:
         # The connection being served, or None between connections. AgentLimitCoordinator starts a session from a place
         # that has no `ws` at hand.
         self._active_ws: Optional["websockets.WebSocketClientProtocol"] = None
-        self.agent_limits = AgentLimitCoordinator(
-            sdk_adapter=self.sdk_adapter,
-            codex_adapter=self.codex_adapter,
-            observe_adapter=self.observe_adapter,
-            config=self.config,
-            get_active_ws=lambda: self._active_ws,
-            start_session_for_agent=self._start_session_for_agent,
-            run_for=self.claude_run_for,
-        )
+        self.agent_limits = AgentLimitCoordinator(self)
+        self.handovers = Handovers(self, pathlib.Path(self.attachments.root).parent / "handovers" / "chats")
 
     def stop(self) -> None:
         """Request a graceful stop. `run()` returns once the current
@@ -400,6 +402,7 @@ class CompanionDaemon:
             await self.status_server.start()
             # Started before connecting: retention must hold even while the relay is unreachable.
             self._sweep_task = asyncio.create_task(self._sweep_attachments_loop())
+            self._limits_task = asyncio.create_task(self._watch_limits())
             self._left_open = await self._read_left_open()
             while not self._stop_event.is_set():
                 self.state = "connecting"
@@ -451,6 +454,7 @@ class CompanionDaemon:
                 self._backoff = min(self._backoff * 2, self.config.reconnect_max_delay)
         finally:
             await cancel_and_wait(self._sweep_task)
+            await cancel_and_wait(self._limits_task)
             if self.login_path is not None:
                 await self.login_path.stop()
             await self.observe_adapter.stop()
@@ -737,9 +741,19 @@ class CompanionDaemon:
         record = await asyncio.to_thread(session_registry.get_session, session_id, self.session_registry_path)
         return record is not None and record.status != "ended"
 
+    async def _watch_limits(self) -> None:
+        """A usage limit resets by the clock, whether or not the relay can be reached."""
+        while not self._stop_event.is_set():
+            try:
+                await self.agent_limits.tick()
+            except Exception:
+                logger.exception("looking at the usage limits failed")
+            await self._sleep_or_stop(LIMITS_CHECK_SECONDS)
+
     async def _sweep_attachments_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
+                await asyncio.to_thread(self.handovers.sweep, time.time())
                 removed = await asyncio.to_thread(self.attachments.sweep)
                 if removed:
                     logger.info("attachments sweep removed %d expired files", removed)
@@ -796,17 +810,45 @@ class CompanionDaemon:
             await self.login_path.ready()
 
     async def _connect_claude_session(
-        self, session_id: str, *, account: AgentAccount, cwd, model, permission_mode, sandbox, client_request_id
+        self,
+        session_id: str,
+        *,
+        account: AgentAccount,
+        cwd,
+        model,
+        permission_mode,
+        sandbox,
+        client_request_id,
+        handed_over: Optional[HandedOver] = None,
     ) -> AdapterProtocol:
-        await self._start_claude(
-            session_id,
-            account,
-            cwd=cwd,
-            model=model,
-            permission_mode=permission_mode,
-            client_request_id=client_request_id,
-        )
+        try:
+            await self._start_claude(
+                session_id,
+                account,
+                cwd=cwd,
+                model=model,
+                permission_mode=permission_mode,
+                client_request_id=client_request_id,
+                **self._taken_over(session_id, handed_over),
+            )
+        except BaseException:
+            self.handovers.drop_copy(session_id)
+            raise
         return self.sdk_adapter
+
+    def _files_sent_to(self, session_id: str) -> list[pathlib.Path]:
+        folder = self.attachments.session_dir(session_id)
+        return [folder] if folder.is_dir() else []
+
+    def _taken_over(self, session_id: str, handed_over: Optional[HandedOver]) -> dict[str, Any]:
+        """How a session starts that another one was handed over to: from the copy of its conversation, and with the
+        files that were sent to it."""
+        if handed_over is None:
+            return {}
+        more: dict[str, Any] = {"more_dirs": self._files_sent_to(handed_over.origin)}
+        if handed_over.copy is not None:
+            more.update(resume=str(self.handovers.keep_as(handed_over.copy, session_id)), fork=True)
+        return more
 
     async def _start_claude(self, session_id: str, account: AgentAccount, *, cwd: Optional[str], **more: Any) -> None:
         """Every start of a Claude session, new or resumed. Raises AccountUnusable when its account cannot be used."""
@@ -831,7 +873,16 @@ class CompanionDaemon:
                 await asyncio.to_thread(os.unlink, start.tools_file)
 
     async def _connect_codex_session(
-        self, session_id: str, *, account: AgentAccount, cwd, model, permission_mode, sandbox, client_request_id
+        self,
+        session_id: str,
+        *,
+        account: AgentAccount,
+        cwd,
+        model,
+        permission_mode,
+        sandbox,
+        client_request_id,
+        handed_over: Optional[HandedOver] = None,
     ) -> AdapterProtocol:
         # No permission_mode: Codex has no interactive per-tool-call approval (it runs under its own auto-review
         # mode).
@@ -857,6 +908,7 @@ class CompanionDaemon:
         permission_mode: Optional[str] = None,
         sandbox: Optional[str] = None,
         client_request_id: Optional[str] = None,
+        handed_over: Optional[HandedOver] = None,
     ) -> str:
         """Starts a session with the chosen agent, on the usual account when none is given, notes it on this computer and begins forwarding its events. Returns its
         id. Shared by the `start_session` action and the agent-limit handoff, so there is one copy of the sequence.
@@ -877,12 +929,20 @@ class CompanionDaemon:
                 permission_mode=permission_mode,
                 sandbox=sandbox,
                 client_request_id=client_request_id,
+                handed_over=handed_over,
             )
+            self.agent_limits.note_session(session_id, account)
             resolved_cwd = adapter.get_cwd(session_id)
             if resolved_cwd:
                 try:
                     await self._record_started_session(
-                        session_id, adapter, resolved_cwd, model, permission_mode, account
+                        session_id,
+                        adapter,
+                        resolved_cwd,
+                        model,
+                        permission_mode,
+                        account,
+                        handed_over.origin if handed_over is not None else None,
                     )
                 except (OSError, ValueError, sqlite3.Error):
                     # The session runs, so it must not be reported as failed over what is only noted for later.
@@ -904,6 +964,7 @@ class CompanionDaemon:
         model: Optional[str],
         permission_mode: Optional[str],
         account: AgentAccount,
+        origin: Optional[str] = None,
     ) -> None:
         # Only Claude sessions get a registry row. The row exists to resume a session after a restart, which
         # resolves the cwd through ~/.claude/projects: a Codex session id can never match there, so its row
@@ -924,6 +985,7 @@ class CompanionDaemon:
                         has_messages=False,
                         login=login.to_json() if login is not None else None,
                         account=account.id,
+                        origin=origin,
                         path=self.session_registry_path,
                     )
         async with self._recents_lock:
@@ -1022,11 +1084,12 @@ class CompanionDaemon:
     async def tell_of_session(
         self, ws: "websockets.WebSocketClientProtocol", session_id: str, type_: str, **data: Any
     ) -> None:
-        """An event of a Claude session that did not come from Claude, whether the session runs now or rests. It counts
-        for what a restart leaves open."""
-        if self.sdk_adapter.is_active(session_id):
-            self.sdk_adapter.emit_custom(session_id, type_, **data)
-            return
+        """An event of a session that did not come from its agent, whether the session runs now or rests. It counts for
+        what a restart leaves open."""
+        for adapter in (self.sdk_adapter, self.codex_adapter):
+            if adapter.is_active(session_id):
+                adapter.emit_custom(session_id, type_, **data)
+                return
         await self._send_direct_event(ws, session_id, type_, **data)
         await self._note_open_turn("claude_code", session_id, type_, data)
 
@@ -1041,6 +1104,10 @@ class CompanionDaemon:
             await self.login_gate.answer(ws, session_id, action)
             return
         if kind in SENDING_KINDS and await self.login_gate.holds(ws, session_id, action):
+            return
+        if kind == "hand_over":
+            # Not to the session itself: one at rest is handed over without waking it on its own account.
+            await self.handovers.on_hand_over(ws, session_id, action)
             return
         if kind == "end_session":
             await self.login_gate.forget(ws, session_id)
@@ -1226,18 +1293,22 @@ class CompanionDaemon:
         cwd = await asyncio.to_thread(
             history.find_transcript_cwd, session_id, str(self.observe_adapter.projects_dir)
         )
-        resume: Optional[str] = session_id
+        resume: dict[str, Any] = {"resume": session_id}
         if cwd is None:
             if saved is None or saved.has_messages is not False:
                 return None
             cwd = saved.cwd
-            resume = None
+            # One that was handed over begins with the conversation it was given, until it has one of its own.
+            copy = self.handovers.copy_of(session_id)
+            resume = {"resume": str(copy), "fork": True} if copy is not None else {}
+        if saved is not None and saved.origin is not None:
+            resume["more_dirs"] = self._files_sent_to(saved.origin)
         try:
             await self._start_claude(
                 session_id,
                 account,
                 cwd=cwd,
-                resume=resume,
+                **resume,
                 model=saved.model if saved is not None else None,
                 permission_mode=saved.permission_mode if saved is not None else None,
                 read_context=await self.login_gate.may_read(session_id),
@@ -1269,6 +1340,7 @@ class CompanionDaemon:
                 path=self.session_registry_path,
             )
         await self.accounts.note_used(account)
+        self.agent_limits.note_session(session_id, account)
         return self.sdk_adapter
 
     async def _watch_active_sessions(self, ws: "websockets.WebSocketClientProtocol") -> None:
@@ -1425,10 +1497,27 @@ class CompanionDaemon:
         # Every adapter event crosses here on its way to the phone, so this is where a real rate_limit
         # reading raises, escalates or clears an agent-limit offer. Only real readings count, never
         # rate_limit_estimate: a guess must not raise an offer. Observed sessions never emit rate_limit.
+        agent = self.agent_limits.agent_for_adapter(adapter)
+        if agent is None:
+            return
         if event.type == "rate_limit":
-            agent = self.agent_limits.agent_for_adapter(adapter)
-            if agent is not None:
-                self.agent_limits.handle_rate_limit_reading(agent, event.data)
+            self.agent_limits.handle_rate_limit_reading(session_id, agent, event.data)
+        elif event.type == "error" and event.data.get("code") in (LIMIT, SIGNED_OUT):
+            self.agent_limits.note_stopped(session_id, event.data["code"])
+        elif event.type in _ANSWERS and not event.data.get("refused"):
+            self.agent_limits.note_answer(session_id)
+        elif event.type == "session_ended" and event.data.get("reason") != "crashed":
+            self.agent_limits.note_over(session_id)
+
+    async def use_default_model(self, session_id: str) -> None:
+        await self.sdk_adapter.use_default_model(session_id)
+        async with self._session_registry_lock:
+            await asyncio.to_thread(session_registry.clear_model, session_id, self.session_registry_path)
+
+    async def send_to_session(self, session_id: str, text: str) -> None:
+        """A message this computer writes in the person's place, shown in the chat like one of theirs."""
+        adapter = self.codex_adapter if session_id in self.codex_adapter.discover_sessions() else self.sdk_adapter
+        await adapter.send_message(session_id, text)
 
     async def claude_run_for(self, session_id: str) -> Optional[ClaudeRun]:
         """How to have Claude read this session's conversation for a summary: on the session's own account, and None

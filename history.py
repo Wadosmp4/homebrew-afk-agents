@@ -99,6 +99,20 @@ def last_activity_at(session_id: str, projects_dir: Optional[str] = None) -> Opt
     return datetime.fromtimestamp(_last_activity(transcript), tz=timezone.utc)
 
 
+def answered_at(session_id: str, projects_dir: Optional[str] = None) -> Optional[float]:
+    """When the agent last answered in this conversation, whoever asked: this companion, VS Code or a terminal. A refusal
+    is written down like an answer and is none. None when there is no such conversation."""
+    transcript = find_transcript(session_id, projects_dir)
+    for entry in _latest_entries(transcript) if transcript is not None else ():
+        if entry.get("type") != "assistant" or entry.get("isApiErrorMessage") or entry.get("isSidechain"):
+            continue
+        try:
+            return parse_time(entry["timestamp"]).timestamp()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return None
+
+
 def read_session_history(session_id: str, projects_dir: Optional[str] = None) -> Optional[list[dict]]:
     """Every normalized event for one past session, in order - None if no
     transcript with this session_id exists anywhere under projects_dir."""

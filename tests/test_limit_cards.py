@@ -1,0 +1,404 @@
+"""What a session can go on with when its account is near or at a limit or signed out (agent_limit_coordinator.py),
+through the daemon and a real relay. Claude Code is played: a message with LIMIT in it is refused like the real one."""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from claude_agent_sdk import AssistantMessage, RateLimitEvent, RateLimitInfo, ResultMessage, TextBlock
+
+from companion import agent_usage
+from companion.account_state import SIGNED_IN, SIGNED_OUT, AccountChecks, AccountState
+from companion.agent_accounts import CLAUDE, CODEX
+from companion.session_accounts import SessionAccounts
+from companion.tests.test_daemon import (
+    _wait_until,
+    companion_token,  # noqa: F401 - fixture
+    phone_token,  # noqa: F401 - fixture
+    relay,  # noqa: F401 - fixture
+)
+from companion.tests.test_login_gate import HOME, OTHER, WORK, _Claude, login_file, phone  # noqa: F401
+from companion.tests.test_session_accounts import _sign_in, _start, computer as _plain_computer  # noqa: F401
+
+HOUR = 3600
+
+
+def _result(refused=False, **more):
+    return ResultMessage(
+        subtype="success", duration_ms=1, duration_api_ms=1, is_error=refused, num_turns=1, session_id="s",
+        **({"api_error_status": 429, "result": "You've hit your limit"} if refused else {}), **more,
+    )
+
+
+class Claude(_Claude):
+    """Answers a message, or refuses it: LIMIT (the 5-hour one), OPUS (the weekly one of that model), EXPIRED."""
+
+    computer = None
+
+    async def _listen(self, prompt) -> None:
+        async for message in prompt:
+            said = message["message"]["content"]
+            text = said if isinstance(said, str) else " ".join(b.get("text", "") for b in said)
+            self.heard.append(said)
+            self._write_its_transcript()
+            if _Claude.busy:
+                continue
+            kind = next((k for k in ("LIMIT", "OPUS", "EXPIRED") if k in text), None) or self.computer.refuses(self)
+            if kind is None:
+                self.push(AssistantMessage(content=[TextBlock(text=f"Answer to {text[:20]}")], model="claude-opus-5-6"))
+                self.push(_result())
+                continue
+            if kind != "EXPIRED":
+                self.computer.reading(self, "seven_day_opus" if kind == "OPUS" else "five_hour", "rejected")
+            error = "authentication_failed" if kind == "EXPIRED" else "rate_limit"
+            self.push(AssistantMessage(content=[TextBlock(text="Refused")], model="<synthetic>", error=error))
+            self.push(_result(refused=True))
+
+    def _write_its_transcript(self) -> None:
+        if self.options.fork_session:
+            self.computer.write_chat(self.options.session_id, None)
+
+
+class _Asked:
+    """Claude Code started to be asked how much is used."""
+
+    def __init__(self, computer, options):
+        folder = options.env.get("CLAUDE_CONFIG_DIR")
+        self._query = SimpleNamespace(_send_control_request=self._answer)
+        self._used = computer.used.get(Path(folder).name if folder else "claude")
+        computer.asked.append(Path(folder).name if folder else "claude")
+
+    async def connect(self):
+        pass
+
+    async def disconnect(self):
+        pass
+
+    async def _answer(self, request):
+        assert request == {"subtype": "get_usage"}
+        if self._used is None:
+            return {"rate_limits_available": False, "rate_limits": None}
+        at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 5 * HOUR))
+        return {"rate_limits": {name: {"utilization": used, "resets_at": at} for name, used in self._used.items()}}
+
+
+@pytest.fixture
+async def computer(_plain_computer, monkeypatch):  # noqa: F811
+    it = _plain_computer
+    it.used, it.asked, it.refusing, it.codex = {}, [], {}, AccountState(SIGNED_OUT)
+    it.refuses = lambda claude: it.refusing.get(Path(claude.options.env.get("CLAUDE_CONFIG_DIR", "claude")).name)
+
+    def reading(claude, window, status, used=None, resets_in=2 * HOUR):
+        info = {"status": status, "rateLimitType": window, "utilization": used, "resetsAt": int(time.time() + resets_in)}
+        claude.push(RateLimitEvent(rate_limit_info=RateLimitInfo(
+            status=status, resets_at=info["resetsAt"], rate_limit_type=window, utilization=used, raw=info,
+        ), uuid="u", session_id="s"))
+
+    it.reading = reading
+    monkeypatch.setattr(Claude, "computer", it)
+    it._client = lambda options: it.claudes.append(Claude(options)) or it.claudes[-1]
+    it.daemon.sdk_adapter._client_factory = it._client
+    monkeypatch.setattr(SessionAccounts, "_new_client", staticmethod(lambda options: _Asked(it, options)))
+
+    async def codex(self):
+        return it.codex
+
+    monkeypatch.setattr(AccountChecks, "look_at_own_codex", codex)
+    return it
+
+
+def add(computer, name="Personal", login=HOME):
+    """An added account that has been signed in to and looked at."""
+    accounts = computer.daemon.accounts
+    account = accounts.store.add(CLAUDE, name)
+    if login is not None:
+        _sign_in(account, login)
+        accounts.store.note_looked_at(account.id)
+    return account
+
+
+async def stopped(phone, computer, account_id="claude", say="first LIMIT"):  # noqa: F811
+    """A session of this account whose turn was stopped."""
+    session_id = (await _start(phone, account_id))["session_id"]
+    await phone.say(session_id, "hello")
+    await phone.until("waiting_for_input")
+    computer.write_chat(session_id, HOME if account_id == "claude-2" else WORK)
+    await phone.say(session_id, say)
+    await phone.until("agent_limit_offer")
+    return session_id
+
+
+async def cards(computer):
+    limits = computer.daemon.agent_limits
+    while limits._tasks:
+        await asyncio.gather(*limits._tasks)
+    return await limits.cards()
+
+
+@pytest.mark.asyncio
+async def test_a_limit_is_on_the_card_of_its_accounts_sessions_only(phone, computer):  # noqa: F811
+    add(computer)
+    other = (await _start(phone, "claude-2"))["session_id"]
+    session_id = await stopped(phone, computer)
+    card = (await cards(computer))[session_id]
+    assert (card["stage"], card["stopped_by"], card["account_id"]) == ("stopped", "limit", "claude")
+    assert [limit["type"] for limit in card["limits"]] == ["five_hour"] and card["resets_at"] == card["limits"][0]["resets_at"]
+    assert other not in await cards(computer)
+    # Another session of the same account, at rest: it is warned, with what could take over.
+    computer.daemon.accounts.set_offers_at_limit(True)
+    third = (await _start(phone, "claude"))["session_id"]
+    assert (await cards(computer))[third]["stage"] == "near"
+
+
+async def _ways(computer, session_id):
+    card = (await cards(computer))[session_id]
+    return [(way["account_id"], way["takes"]) for way in card["ways"]], card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offered", [True, False])
+@pytest.mark.parametrize("codex", [SIGNED_IN, SIGNED_OUT])
+async def test_who_can_take_over(phone, computer, offered, codex):  # noqa: F811
+    add(computer)
+    computer.daemon.accounts.set_offers_at_limit(offered)
+    computer.codex = AccountState(codex)
+    computer.used["claude-2"] = {"five_hour": 20, "seven_day": 45}
+    ways, card = await _ways(computer, await stopped(phone, computer))
+    assert ways == [
+        *([("claude-2", "conversation")] if offered else []),
+        *([("codex", "summary")] if codex == SIGNED_IN else []),
+    ]
+    assert card["others_not_offered"] is (not offered)
+    if offered:
+        assert card["ways"][0]["used_percent"] == 45, "its fullest window"
+
+
+@pytest.mark.asyncio
+async def test_the_one_with_the_most_room_comes_first_and_an_unknown_one_last(phone, computer):  # noqa: F811
+    for name, login in (("A", HOME), ("B", OTHER), ("C", {**OTHER, "accountUuid": "acc-c"})):
+        add(computer, name, login)
+    computer.daemon.accounts.set_offers_at_limit(True)
+    computer.used = {"claude-2": {"five_hour": 60}, "claude-4": {"five_hour": 10}}
+    ways, _ = await _ways(computer, await stopped(phone, computer))
+    assert [account_id for account_id, _ in ways] == ["claude-4", "claude-2", "claude-3"]
+
+
+@pytest.mark.asyncio
+async def test_what_the_card_says_when_nobody_can_take_over(phone, computer):  # noqa: F811
+    full, out = add(computer, "Full"), add(computer, "Out", OTHER)
+    _sign_in(out, OTHER)
+    Path(out.folder, ".claude.json").unlink()
+    computer.daemon.accounts.store.note_login(out.id, computer.daemon.accounts.store.get(full.id).login or _login(OTHER))
+    computer.daemon.accounts.set_offers_at_limit(True)
+    computer.used["claude-2"] = {"five_hour": 100}
+    ways, card = await _ways(computer, await stopped(phone, computer))
+    assert ways == [] and card["signed_out"] == ["claude-3"]
+    assert [later["account_id"] for later in card["later"]] == ["claude-2"] and card["later"][0]["at"]
+
+
+def _login(login):
+    from companion.login_identity import Login
+
+    return Login(login["accountUuid"], login["organizationUuid"], login["emailAddress"])
+
+
+@pytest.mark.asyncio
+async def test_alone_the_card_has_only_the_time(phone, computer):  # noqa: F811
+    ways, card = await _ways(computer, await stopped(phone, computer))
+    assert ways == card["later"] == card["signed_out"] == [] and card["others_not_offered"] is False
+    assert card["resets_at"] is not None and card["other_model"] is None
+
+
+@pytest.mark.asyncio
+async def test_the_same_account_under_another_name_is_not_offered(phone, computer):  # noqa: F811
+    add(computer, "Work", WORK)
+    computer.daemon.accounts.set_offers_at_limit(True)
+    session_id = await stopped(phone, computer, "claude-2")
+    ways, _ = await _ways(computer, session_id)
+    assert ways == []
+
+
+@pytest.mark.asyncio
+async def test_a_limit_of_one_model(phone, computer):  # noqa: F811
+    add(computer)
+    computer.daemon.accounts.set_offers_at_limit(True)
+    computer.used["claude-2"] = {"five_hour": 5, "seven_day_opus": 100}
+    session_id = await stopped(phone, computer, say="OPUS")
+    ways, card = await _ways(computer, session_id)
+    assert card["other_model"] == "sonnet"
+    assert ways == [] and [later["account_id"] for later in card["later"]] == ["claude-2"], "its Opus is used up as well"
+
+
+@pytest.mark.asyncio
+async def test_without_pro_added_accounts_are_not_offered(phone, computer, monkeypatch):  # noqa: F811
+    add(computer)
+    computer.daemon.accounts.set_offers_at_limit(True)
+    computer.codex = AccountState(SIGNED_IN)
+    session_id = await stopped(phone, computer)
+    monkeypatch.setattr(SessionAccounts, "included", lambda self: False)
+    ways, _ = await _ways(computer, session_id)
+    assert ways == [("codex", "summary")]
+
+
+@pytest.mark.asyncio
+async def test_a_warning_nobody_can_act_on_is_not_shown(phone, computer):  # noqa: F811
+    session_id = (await _start(phone, "claude"))["session_id"]
+    computer.reading(computer.claudes[0], "five_hour", "allowed_warning", 0.9)
+    await phone.until("rate_limit")
+    assert await cards(computer) == {} and "agent_limit_offer" not in await phone.silent()
+    # The other agent is signed in to: now it is worth a card.
+    computer.codex = AccountState(SIGNED_IN)
+    card = (await cards(computer))[session_id]
+    assert (card["stage"], [way["account_id"] for way in card["ways"]]) == ("near", ["codex"])
+
+
+@pytest.mark.asyncio
+async def test_not_now_near_a_limit_counts_for_all_sessions_until_one_is_stopped(phone, computer):  # noqa: F811
+    computer.codex = AccountState(SIGNED_IN)
+    one, two = (await _start(phone, "claude"))["session_id"], (await _start(phone, "claude"))["session_id"]
+    computer.reading(computer.claudes[0], "five_hour", "allowed_warning", 0.9)
+    await phone.until("agent_limit_offer")
+    assert set(await cards(computer)) == {one, two}
+    await phone.send_action({"kind": "resolve_agent_limit_offer", "session_id": one, "rate_limit_type": "five_hour", "decision": "dismiss"})
+    await phone.until("agent_limit_offer_resolved")
+    assert await cards(computer) == {}
+
+    await phone.say(two, "LIMIT")
+    await _wait_until(lambda: computer.daemon.agent_limits.stops.of_session(two) is not None)
+    shown = await cards(computer)
+    assert list(shown) == [two] and shown[two]["stage"] == "stopped" and not shown[two]["dismissed"]
+
+    # "Not now" on a stopped one is kept, and can be taken back from the session's menu.
+    for decision, dismissed in (("dismiss", True), ("show", False)):
+        await phone.send_action({
+            "kind": "resolve_agent_limit_offer", "session_id": two, "stop_id": shown[two]["stop_id"], "decision": decision,
+        })
+        await _wait_until(lambda: computer.daemon.agent_limits.stops.of_session(two).dismissed is dismissed)
+
+
+@pytest.mark.asyncio
+async def test_two_limits_make_one_card_with_the_later_time(phone, computer):  # noqa: F811
+    session_id = (await _start(phone, "claude"))["session_id"]
+    computer.reading(computer.claudes[0], "seven_day", "rejected", 1.0, resets_in=90 * HOUR)
+    await phone.until("rate_limit")
+    await phone.say(session_id, "LIMIT")
+    await phone.until("agent_limit_offer")
+    card = (await cards(computer))[session_id]
+    assert {limit["type"] for limit in card["limits"]} == {"five_hour", "seven_day"}
+    assert card["resets_at"] == next(limit["resets_at"] for limit in card["limits"] if limit["type"] == "seven_day")
+
+
+@pytest.mark.asyncio
+async def test_when_the_limit_has_reset_the_card_says_so_by_itself(phone, computer):  # noqa: F811
+    session_id = await stopped(phone, computer)
+    await cards(computer)
+    limits = computer.daemon.agent_limits
+    later = time.time() + 3 * HOUR
+    limits._clock = limits.book._clock = limits.stops._clock = lambda: later
+    await limits.tick()
+    # An older phone's card leaves.
+    assert (await phone.until("agent_limit_offer_resolved"))[-1]["data"]["resolution"] == "cleared"
+    assert (await cards(computer))[session_id]["stage"] == "over"
+    await limits.tick()
+    assert "agent_limit_offer_resolved" not in await phone.silent(), "said once"
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_session_is_still_known_after_a_restart(phone, computer):  # noqa: F811
+    session_id = await stopped(phone, computer)
+    before = (await cards(computer))[session_id]
+    await computer.stop()
+    await computer.start()
+    after = (await cards(computer))[session_id]
+    assert (after["stage"], after["stop_id"], after["resets_at"]) == ("stopped", before["stop_id"], before["resets_at"])
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_answers_again_has_no_card(phone, computer):  # noqa: F811
+    session_id = await stopped(phone, computer)
+    await phone.say(session_id, "again")
+    await phone.until("waiting_for_input")
+    assert await cards(computer) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_is_refused_again_keeps_the_same_stop(phone, computer):  # noqa: F811
+    session_id = await stopped(phone, computer)
+    before = (await cards(computer))[session_id]["stop_id"]
+    await phone.say(session_id, "again LIMIT")
+    await phone.until("error")
+    assert (await cards(computer))[session_id]["stop_id"] == before
+
+
+@pytest.mark.asyncio
+async def test_paid_extra_usage_goes_on_and_stops_nothing(phone, computer):  # noqa: F811
+    session_id = (await _start(phone, "claude"))["session_id"]
+    computer.reading(computer.claudes[0], "five_hour", "rejected", 1.0)
+    await phone.say(session_id, "hello")
+    await phone.until("waiting_for_input")
+    assert await cards(computer) == {} and computer.daemon.agent_limits.stops.all() == []
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_that_no_longer_holds(phone, computer):  # noqa: F811
+    account = add(computer)
+    session_id = await stopped(phone, computer, "claude-2", say="EXPIRED")
+    card = (await cards(computer))[session_id]
+    assert (card["stage"], card["stopped_by"], card["limits"]) == ("stopped", "signed_out", [])
+    entry = next(e for e in (await computer.daemon.accounts_view.snapshot())["accounts"] if e["id"] == account.id)
+    assert entry["status"] == "signed_out" and entry["sign_in_command"]
+    # Its program goes on calling it signed in. Only a new sign-in, with another end, counts.
+    Path(account.folder, "status.json").write_text(json.dumps(
+        {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max", "loginExpiresAt": "2027-05-05"}
+    ))
+    assert (await cards(computer))[session_id]["stage"] == "over"
+
+
+@pytest.mark.asyncio
+async def test_a_phone_that_looks_is_told_how_much_is_used(phone, computer):  # noqa: F811
+    add(computer)
+    computer.used = {"claude-2": {"five_hour": 30, "seven_day": 55}, "claude": None}
+    await phone.send_action({"kind": "list_agent_accounts", "usage": True})
+    first = (await phone.until("agent_accounts"))[-1]["data"]["accounts"]
+    assert all(entry["usage"] is None for entry in first), "what is known goes out at once"
+    entries = {e["id"]: e for e in (await phone.until("agent_accounts"))[-1]["data"]["accounts"]}
+    assert [(limit["type"], limit["used_percent"]) for limit in entries["claude-2"]["usage"]["limits"]] == [
+        ("five_hour", 30), ("seven_day", 55),
+    ]
+    assert entries["claude-2"]["usage"]["read_at"] and entries["claude-2"]["limited_until"] is None
+    assert entries["claude"]["usage"] is None, "not known is not nothing"
+    asked = len(computer.asked)
+    await phone.send_action({"kind": "list_agent_accounts", "usage": True})
+    await phone.silent()
+    assert computer.asked[asked:] == ["claude"], "an answer is used again for a minute"
+
+
+@pytest.mark.parametrize("answer", [None, [], {}, {"rate_limits": []}, {"rate_limits": {"five_hour": 5}}, {"rate_limits": {"five_hour": {"utilization": "x"}}}])
+def test_an_answer_of_another_shape_is_not_known(answer):
+    assert agent_usage.windows_of_answer(answer, 0) is None
+
+
+@pytest.mark.asyncio
+async def test_a_question_nobody_answers_is_given_up(monkeypatch):
+    monkeypatch.setattr(agent_usage, "ANSWER_SECONDS", 0.05)
+
+    async def silence(request):
+        await asyncio.sleep(30)
+
+    assert await agent_usage.ask_claude(SimpleNamespace(_query=SimpleNamespace(_send_control_request=silence))) is None
+    assert await agent_usage.ask_claude(object()) is None
+
+
+@pytest.mark.asyncio
+async def test_a_codex_session_is_offered_claude(phone, computer):  # noqa: F811
+    """The same way round for the other agent."""
+    limits = computer.daemon.agent_limits
+    account = computer.daemon.accounts.own(CODEX)
+    limits.note_session("c1", account)
+    limits.stops.note("c1", "limit", account.id, [])
+    ways, card = await _ways(computer, "c1")
+    assert card["agent"] == CODEX and ways == [("claude", "summary")] and card["resets_at"] is None

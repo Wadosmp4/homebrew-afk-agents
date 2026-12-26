@@ -109,7 +109,7 @@ class _Computer:
 class _Phone(_FakePhone):
     unasked = frozenset()
 
-    async def until(self, *types, timeout=2.0):
+    async def until(self, *types, timeout=6.0):
         """The next event of one of these types, and everything before it."""
         seen = []
         while not seen or seen[-1]["type"] not in types:

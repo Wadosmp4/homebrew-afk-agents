@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from . import account_state, login_identity
 from .account_state import AccountState
-from .agent_accounts import AGENTS, CLAUDE, FOLDER, OWN, AgentAccount
+from .agent_accounts import AGENTS, CLAUDE, FOLDER, OWN, SECRET, AgentAccount
 
 logger = logging.getLogger(__name__)
 
@@ -41,9 +41,13 @@ class AccountsView:
 
     # -- when it is sent -----------------------------------------------------------------------------------------------
 
-    async def send(self, ws: Any, *, watch: bool = False) -> None:
-        """For a phone that asks."""
+    async def send(self, ws: Any, *, watch: bool = False, usage: bool = False) -> None:
+        """For a phone that asks. `usage` also asks every account how much is used, which takes a moment: what is known
+        goes out at once and the answers after it."""
         await self._send(ws, always=True)
+        if usage:
+            await self._ask_for_usage()
+            self.changed()
         if watch:
             self._watch_until = monotonic() + WATCH_SECONDS
             if self._watching is None or self._watching.done():
@@ -55,6 +59,12 @@ class AccountsView:
             self._send_again = True
             return
         self._sending = asyncio.create_task(self._send_changes())
+
+    async def _ask_for_usage(self) -> None:
+        accounts = self._ctx.accounts
+        listed = [account for agent in AGENTS for account in await asyncio.to_thread(accounts.all, agent)]
+        usable = [account for account in listed if account.kind != SECRET and (await accounts.state_of(account)).usable]
+        await asyncio.gather(*(self._ctx.agent_limits.usage.ask(account) for account in usable))
 
     async def _send_changes(self) -> None:
         while True:
@@ -117,6 +127,8 @@ class AccountsView:
             "offer_at_limit": await asyncio.to_thread(accounts.offers_at_limit),
             # What a project starts with that has no choice of its own.
             "usual": {agent: accounts.usual(agent).id for agent in AGENTS},
+            # What each session that has a card can go on with.
+            "cards": await self._ctx.agent_limits.cards(),
         }
 
     async def _entry(self, account: AgentAccount) -> dict[str, Any]:
@@ -134,12 +146,27 @@ class AccountsView:
             "sign_in_command": None,
             # The added account that the computer's own login is.
             "same_as": None,
+            **await self._usage(account),
         }
         if account.kind == OWN:
             await self._describe_own(account, entry)
         elif account.kind == FOLDER:
             await self._describe_added(account, entry)
         return entry
+
+    async def _usage(self, account: AgentAccount) -> dict[str, Any]:
+        book = self._ctx.agent_limits.book
+        who = await asyncio.to_thread(self._ctx.accounts.who, account)
+        windows, read_at = book.windows(who), book.read_at(who)
+        limits = [
+            {"type": w.type, "used_percent": w.used_percent, "resets_at": _iso(w.resets_at)}
+            for w in windows
+            if w.used_percent is not None
+        ]
+        return {
+            "usage": {"read_at": _iso(read_at), "limits": limits} if limits else None,
+            "limited_until": _iso(book.free_at(who, None)),
+        }
 
     async def _describe_own(self, account: AgentAccount, entry: dict[str, Any]) -> None:
         if account.agent != CLAUDE:
@@ -165,6 +192,10 @@ class AccountsView:
             signed_in_until=state.ends_at,
             sign_in_command=await accounts.checks.sign_in_command(account),
         )
+
+
+def _iso(moment: Optional[float]) -> Optional[str]:
+    return datetime.fromtimestamp(moment, timezone.utc).isoformat() if moment is not None else None
 
 
 def _name_login(entry: dict[str, Any], login: login_identity.Login) -> None:

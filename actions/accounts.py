@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 async def on_list(ctx, ws, action: dict[str, Any]) -> None:
-    await ctx.accounts_view.send(ws, watch=action.get("watch") is True)
+    await ctx.accounts_view.send(ws, watch=action.get("watch") is True, usage=action.get("usage") is True)
 
 
 async def on_add(ctx, ws, action: dict[str, Any]) -> None:

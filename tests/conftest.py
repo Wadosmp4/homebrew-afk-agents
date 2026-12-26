@@ -13,7 +13,16 @@ import pytest
 
 import companion.config as config_module
 import companion.daemon as daemon_module
-from companion import account_folders, account_state, agent_accounts, login_identity, projects, secret_store
+from companion import (
+    account_folders,
+    account_state,
+    agent_accounts,
+    digest,
+    login_identity,
+    projects,
+    secret_store,
+    session_accounts,
+)
 from companion.adapters import observe_adapter
 from relay.settings import RelaySettings
 
@@ -60,6 +69,16 @@ def _no_real_accounts(tmp_path, monkeypatch):
     monkeypatch.setattr(account_folders, "USUAL_CODEX_DIR", str(tmp_path / "usual-codex"))
     monkeypatch.setattr(account_state.Programs, "claude", lambda self, configured, env: None)
     monkeypatch.setattr(account_state.Programs, "codex", lambda self: None)
+
+    def _no_claude(options):
+        raise RuntimeError("a test started the real claude")
+
+    monkeypatch.setattr(session_accounts.SessionAccounts, "_new_client", staticmethod(_no_claude))
+
+    def _no_summary(*, prompt, options):
+        raise RuntimeError("a test had the real claude write a summary")
+
+    monkeypatch.setattr(digest, "query", _no_summary)
 
 
 @pytest.fixture(autouse=True)

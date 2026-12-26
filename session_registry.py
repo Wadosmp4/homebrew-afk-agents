@@ -19,7 +19,10 @@ DEFAULT_SESSION_REGISTRY_PATH = os.path.expanduser("~/.config/afk-agents/session
 
 # Shared by the INSERT and every SELECT so a column can't drift between them and _row_to_record's positional
 # unpacking.
-_COLUMNS = "session_id, cwd, model, permission_mode, status, created_at, updated_at, has_messages, login, account"
+_COLUMNS = (
+    "session_id, cwd, model, permission_mode, status, created_at, updated_at, has_messages, login, account, agent, "
+    "sandbox, thread_id, origin"
+)
 
 
 @dataclass
@@ -39,6 +42,12 @@ class SessionRecord:
     login: Optional[str] = None
     # The id of the account it runs on (agent_accounts.py). None in a row from before there were several.
     account: Optional[str] = None
+    agent: str = "claude_code"
+    # Codex only: what the session may do, and the thread it goes on with.
+    sandbox: Optional[str] = None
+    thread_id: Optional[str] = None
+    # The session it was handed over from.
+    origin: Optional[str] = None
 
 
 def ensure_table_columns(conn: sqlite3.Connection, table: str, column_ddl_by_name: dict[str, str]) -> None:
@@ -74,12 +83,28 @@ def _connect(path: str) -> sqlite3.Connection:
     # CREATE TABLE IF NOT EXISTS does nothing to a table an older companion created, so columns added since are
     # added here. An old table's auto_approve/llm_judge columns stay, unused: SQLite's DROP COLUMN support varies
     # by version, and an old row's settings are not translated into a permission_mode.
-    ensure_table_columns(conn, "sessions", {"permission_mode": "TEXT", "has_messages": "INTEGER", "login": "TEXT", "account": "TEXT"})
+    ensure_table_columns(
+        conn,
+        "sessions",
+        {
+            "permission_mode": "TEXT",
+            "has_messages": "INTEGER",
+            "login": "TEXT",
+            "account": "TEXT",
+            "agent": "TEXT",
+            "sandbox": "TEXT",
+            "thread_id": "TEXT",
+            "origin": "TEXT",
+        },
+    )
     return conn
 
 
 def _row_to_record(row: tuple) -> SessionRecord:
-    session_id, cwd, model, permission_mode, status, created_at, updated_at, has_messages, login, account = row
+    (
+        session_id, cwd, model, permission_mode, status, created_at, updated_at, has_messages, login, account, agent,
+        sandbox, thread_id, origin,
+    ) = row
     return SessionRecord(
         session_id=session_id,
         cwd=cwd,
@@ -91,6 +116,10 @@ def _row_to_record(row: tuple) -> SessionRecord:
         has_messages=None if has_messages is None else bool(has_messages),
         login=login,
         account=account,
+        agent=agent or "claude_code",
+        sandbox=sandbox,
+        thread_id=thread_id,
+        origin=origin,
     )
 
 
@@ -103,12 +132,16 @@ def upsert_session(
     has_messages: Optional[bool] = None,
     login: Optional[str] = None,
     account: Optional[str] = None,
+    agent: Optional[str] = None,
+    sandbox: Optional[str] = None,
+    thread_id: Optional[str] = None,
+    origin: Optional[str] = None,
     path: Optional[str] = None,
 ) -> None:
     """Insert or update this session's row, always setting status='active', even over an 'ended' row: the daemon's
     resume path is what refuses to bring an ended session back; this only records settings. `created_at` is kept
-    across an update, `updated_at` bumps to now, and `has_messages`, `login` and `account` are kept
-    unless given."""
+    across an update, `updated_at` bumps to now, and what is not given of the rest, from
+    `has_messages` on, is kept."""
     path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
     now = datetime.now(timezone.utc).isoformat()
     # `with conn:` only commits or rolls back; contextlib.closing is what releases the connection.
@@ -126,7 +159,7 @@ def upsert_session(
         conn.execute(
             f"""
             INSERT INTO sessions ({_COLUMNS}{extra_columns})
-            VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?{extra_values})
+            VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?{extra_values})
             ON CONFLICT(session_id) DO UPDATE SET
                 cwd = excluded.cwd,
                 model = excluded.model,
@@ -135,7 +168,11 @@ def upsert_session(
                 updated_at = excluded.updated_at,
                 has_messages = COALESCE(excluded.has_messages, sessions.has_messages),
                 login = COALESCE(excluded.login, sessions.login),
-                account = COALESCE(excluded.account, sessions.account)
+                account = COALESCE(excluded.account, sessions.account),
+                agent = COALESCE(excluded.agent, sessions.agent),
+                sandbox = COALESCE(excluded.sandbox, sessions.sandbox),
+                thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
+                origin = COALESCE(excluded.origin, sessions.origin)
             """,
             (
                 session_id,
@@ -147,6 +184,10 @@ def upsert_session(
                 None if has_messages is None else int(has_messages),
                 login,
                 account,
+                agent,
+                sandbox,
+                thread_id,
+                origin,
             ),
         )
 
@@ -193,6 +234,13 @@ def move_to_account(old_accounts: list[str], account: str, path: Optional[str] =
     path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
     with contextlib.closing(_connect(path)) as conn, conn:
         conn.executemany("UPDATE sessions SET account = ? WHERE account = ?", [(account, old) for old in old_accounts])
+
+
+def clear_model(session_id: str, path: Optional[str] = None) -> None:
+    """The session goes on with the CLI's own default. No-op for an unknown session_id."""
+    path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
+    with contextlib.closing(_connect(path)) as conn, conn:
+        conn.execute("UPDATE sessions SET model = NULL WHERE session_id = ?", (session_id,))
 
 
 def set_account(session_id: str, account: str, path: Optional[str] = None) -> None:

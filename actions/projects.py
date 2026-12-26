@@ -134,10 +134,15 @@ async def handle_read_session_history(
     # reply says whether older events remain, and echoes `skip` so a phone can tell this computer pages that way.
     page = _page_limit(limit)
     skipped = _page_skip(skip)
+    # A chat that was handed over and not gone on with yet shows the conversation it was given.
+    given = await asyncio.to_thread(ctx.handovers.copy_of, session_id)
+    folder = {"projects_dir": str(given.parent.parent)} if given is not None else {}
     if page is not None:
-        events, partial = await asyncio.to_thread(history.read_history_page, session_id, limit=page, skip=skipped)
+        events, partial = await asyncio.to_thread(
+            history.read_history_page, session_id, limit=page, skip=skipped, **folder
+        )
     else:
-        events, partial = await asyncio.to_thread(history.read_session_history, session_id), False
+        events, partial = await asyncio.to_thread(history.read_session_history, session_id, **folder), False
         events = events[: max(0, len(events) - skipped)] if events else events
     events = events if events is not None else []
     # Sent straight over the websocket, not through the daemon's _send_event, so it needs its own redaction.

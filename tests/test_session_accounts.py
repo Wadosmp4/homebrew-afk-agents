@@ -160,7 +160,7 @@ async def test_what_an_older_phone_starts_is_on_the_account_it_can_show(phone, c
     # Starting without a choice of its own changed nothing for the project.
     assert computer.daemon.accounts.store.choice(os.path.realpath("/tmp/some-repo"), CLAUDE) == account.id
     assert (await _start(phone, "claude"))["data"]["account_id"] == "claude"
-    assert computer.daemon.accounts.store.choice(os.path.realpath("/tmp/some-repo"), CLAUDE) == "claude"
+    await _wait_until(lambda: computer.daemon.accounts.store.choice(os.path.realpath("/tmp/some-repo"), CLAUDE) == "claude")
 
 
 @pytest.mark.asyncio

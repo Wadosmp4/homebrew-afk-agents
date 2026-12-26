@@ -126,6 +126,10 @@ class LoginGate:
         """The account a session goes on with, None when it was removed."""
         return (await self._standing(session_id, saved)).account
 
+    async def owner(self, session_id: str) -> Optional[Login]:
+        """Whose this chat is, None when that is not known."""
+        return await self._owner(session_id, await self._saved(session_id))
+
     def asks(self, session_id: str, request_id: Any) -> bool:
         question = self._open.get(session_id)
         return question is not None and question.request_id == request_id

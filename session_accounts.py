@@ -6,9 +6,11 @@ out on another account than the one the session belongs to.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
@@ -188,6 +190,14 @@ class SessionAccounts:
         login = self.login(own)
         return own.id if login is not None and login.same_as(owner) else None
 
+    def who(self, account: AgentAccount) -> str:
+        """What tells one person's accounts apart, whichever entry they are reached by: the computer's login and an
+        added account can be one and the same, and then share their limits."""
+        login = self.login(account) if account.agent == CLAUDE else None
+        if login is None and account.kind == FOLDER:
+            login = account.login
+        return f"{login.account_id}/{login.organization_id}" if login is not None else account.id
+
     def with_login(self, login: Login, agent: str = CLAUDE) -> Optional[AgentAccount]:
         """The added account that belongs to this login."""
         return next((a for a in self.store.added(agent) if a.login is not None and a.login.same_as(login)), None)
@@ -232,6 +242,24 @@ class SessionAccounts:
         if state.usable and state.login is not None and state.login != account.login:
             await self._note_login(account, state.login)
         return state
+
+    async def state_of(self, account: AgentAccount) -> AccountState:
+        """The same for any account. The computer's own login is only looked at, never prepared or signed out."""
+        if account.kind == FOLDER:
+            return await self.state(account)
+        if account.kind == SECRET:
+            return AccountState(account_state.SIGNED_IN)
+        if account.agent == CODEX:
+            return await self.checks.look_at_own_codex()
+        login = await asyncio.to_thread(self.login, account)
+        return AccountState(account_state.SIGNED_IN, login) if login is not None else await self.checks.look_at_own_claude()
+
+    async def note_refused(self, account: AgentAccount) -> None:
+        """The service no longer takes this account's sign-in, whatever its program says. It counts as signed out until
+        there is a new one."""
+        state = await self.checks.look(account)
+        self.forget_state(account.id)
+        await asyncio.to_thread(self.store.note_refused, account.id, state.ends_at)
 
     def forget_state(self, account_id: str) -> None:
         self._states.pop(account_id, None)
@@ -311,12 +339,12 @@ class SessionAccounts:
 
     async def works(self, account: AgentAccount) -> bool:
         """Whether a session of it has something under way."""
-        return any(self._ctx.open_turns.is_open(session_id) for session_id in await self._open_sessions(account))
+        return any(self._ctx.open_turns.is_open(session_id) for session_id in await self.open_sessions(account))
 
     async def remove(self, account: AgentAccount) -> bool:
         """Signs an added account out and forgets it. Its sessions stay where they are. False when it could not be
         signed out: forgotten all the same, it would leave a login behind that nothing shows."""
-        for session_id in await self._open_sessions(account):
+        for session_id in await self.open_sessions(account):
             await self._ctx.sdk_adapter.let_go_if_idle(session_id)
         self.forget_state(account.id)
         if not await self.checks.sign_out(account):
@@ -325,7 +353,8 @@ class SessionAccounts:
         await asyncio.to_thread(account_folders.remove_tools, account)
         return True
 
-    async def _open_sessions(self, account: AgentAccount) -> list[str]:
+    async def open_sessions(self, account: AgentAccount) -> list[str]:
+        """Its sessions that have a process now."""
         async with self._ctx._session_registry_lock:
             rows = await asyncio.to_thread(
                 session_registry.list_known_sessions, status="active", path=self._ctx.session_registry_path
@@ -367,9 +396,26 @@ class SessionAccounts:
         """Starts Claude Code once without a message, so that it fetches the settings of the account's company and keeps
         them in the folder. They can say to delete conversations early, which has to be known before it is given the
         shared ones."""
+        try:
+            async with self.quiet_client(account):
+                state = await self.state(account)
+                if state.plan in _COMPANY_PLANS:
+                    await _wait_for(Path(account.folder or "") / "remote-settings.json", COMPANY_SETTINGS_SECONDS)
+        except Exception as exc:
+            logger.warning("claude did not start for %s (%s)", account.id, type(exc).__name__)
+            raise AccountUnusable(
+                f"Claude Code could not be started for \u201c{account.name}\u201d. Try again in a moment."
+            ) from None
+        self.forget_state(account.id)
+        await asyncio.to_thread(self.store.note_looked_at, account.id)
+
+    @contextlib.asynccontextmanager
+    async def quiet_client(self, account: AgentAccount) -> AsyncIterator[Any]:
+        """Claude Code started on this account to be asked something: without the person's hooks and tools, which belong
+        to sessions, and without leaving a conversation behind."""
         run = await self.run(account)
         options = ClaudeAgentOptions(
-            cwd=account.folder,
+            cwd=account.folder if account.folder is not None else os.path.expanduser("~"),
             cli_path=run.cli_path,
             env={**run.env, "ENABLE_CLAUDEAI_MCP_SERVERS": "false"},
             tools=[],
@@ -381,21 +427,12 @@ class SessionAccounts:
         client = self._new_client(options)
         try:
             await client.connect()
-            state = await self.state(account)
-            if state.plan in _COMPANY_PLANS:
-                await _wait_for(Path(account.folder or "") / "remote-settings.json", COMPANY_SETTINGS_SECONDS)
-        except Exception as exc:
-            logger.warning("claude did not start for %s (%s)", account.id, type(exc).__name__)
-            raise AccountUnusable(
-                f"Claude Code could not be started for \u201c{account.name}\u201d. Try again in a moment."
-            ) from None
+            yield client
         finally:
             try:
                 await client.disconnect()
             except Exception:
-                logger.debug("closing the first look at %s failed", account.id, exc_info=True)
-        self.forget_state(account.id)
-        await asyncio.to_thread(self.store.note_looked_at, account.id)
+                logger.debug("closing a quiet claude for %s failed", account.id, exc_info=True)
 
     # Replaced in tests.
     _new_client = staticmethod(lambda options: ClaudeSDKClient(options))

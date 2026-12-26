@@ -18,6 +18,7 @@ import functools
 import json
 import logging
 import os
+import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -350,6 +351,17 @@ class CodexAdapter(OwnSessions):
             session.interrupt_requested = True
         elif session.turn_is_running():
             await self._interrupt_turn(session)
+
+    async def come_to_rest(self, session_id: str, seconds: float) -> bool:
+        """Stops the turn under way and waits for its end. False when there was none."""
+        session = self._sessions.get(session_id)
+        if session is None or not (session.turn_starting or session.turn_is_running()):
+            return False
+        await self.interrupt(session_id)
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and (session.turn_starting or session.turn_is_running()):
+            await asyncio.sleep(0.05)
+        return True
 
     @staticmethod
     async def _interrupt_turn(session: "_CodexSession") -> None:

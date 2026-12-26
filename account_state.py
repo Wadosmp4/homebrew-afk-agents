@@ -20,7 +20,7 @@ from typing import Any, Optional
 from . import account_folders, login_identity
 from .account_folders import FolderProblem
 from .adapters.cli_support import MIN_ACCOUNTS_VERSION, NewestClaude
-from .agent_accounts import CODEX, AgentAccount
+from .agent_accounts import CLAUDE, CODEX, OWN, OWN_IDS, OWN_NAME, AgentAccount
 from .login_identity import Login
 
 logger = logging.getLogger(__name__)
@@ -183,8 +183,36 @@ class AccountChecks:
             return AccountState(OTHER_LOGIN, login, plan, ends_at)
         return AccountState(SIGNED_IN, login, plan, ends_at)
 
+    async def look_at_own_claude(self) -> AccountState:
+        """Whether `claude` can be used on this computer without a login of its own that says whose it is: with a key, or
+        with another provider."""
+        program = await self.program(CLAUDE)
+        if program.path is None:
+            return AccountState(PROGRAM_MISSING)
+        answer = await self._run([program.path, "auth", "status"], {}, os.path.expanduser("~"), both=False)
+        try:
+            said = json.loads(answer[1]) if answer is not None else None
+        except ValueError:
+            said = None
+        if not isinstance(said, dict) or not isinstance(said.get("loggedIn"), bool):
+            return AccountState(UNKNOWN)
+        return AccountState(SIGNED_IN if said["loggedIn"] else SIGNED_OUT)
+
+    async def look_at_own_codex(self) -> AccountState:
+        """Whether the computer's own Codex is signed in."""
+        program = await self.program(CODEX)
+        if program.path is None:
+            return AccountState(PROGRAM_MISSING)
+        return self._codex_said(
+            AgentAccount(OWN_IDS[CODEX], CODEX, OWN, OWN_NAME),
+            await self._run([program.path, "login", "status"], {}, os.path.expanduser("~"), both=True),
+        )
+
     async def _codex_state(self, account: AgentAccount, program: str) -> AccountState:
-        answer = await self._ask([program, "login", "status"], account)
+        return self._codex_said(account, await self._ask([program, "login", "status"], account))
+
+    @staticmethod
+    def _codex_said(account: AgentAccount, answer: Optional[tuple[int, str]]) -> AccountState:
         if answer is None:
             return AccountState(UNKNOWN)
         code, said = answer
@@ -223,23 +251,30 @@ class AccountChecks:
     async def _ask(self, command: list[str], account: AgentAccount) -> Optional[tuple[int, str]]:
         """(exit code, all it wrote), or None when it did not answer in time or could not be started. The folder is
         always set, so that none of this can reach the computer's own login."""
+        own = account.env()
+        if not own:
+            raise ValueError(f"{account.id} has no folder of its own")
+        # Not the companion's own folder: a program looks for project settings where it is started.
+        cwd = account.folder if account.folder and os.path.isdir(account.folder) else os.path.expanduser("~")
+        return await self._run(command, own, cwd, both=account.agent == CODEX)
+
+    async def _run(
+        self, command: list[str], own: Mapping[str, str], cwd: str, *, both: bool
+    ) -> Optional[tuple[int, str]]:
+        """`both` also takes what it writes beside its answer, where Codex says how things stand."""
         env: dict[str, Any] = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
         # Claude Code looks a login up in the Keychain under this name. Without it, it says that nobody is signed in.
         env.setdefault("USER", getpass.getuser())
         env.update(self._base_env())
-        own = account.env()
-        if not own:
-            raise ValueError(f"{account.id} has no folder of its own")
         env.update(own)
         try:
             process = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT if account.agent == CODEX else asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.STDOUT if both else asyncio.subprocess.DEVNULL,
                 env=env,
-                # Not the companion's own folder: a program looks for project settings where it is started.
-                cwd=account.folder if account.folder and os.path.isdir(account.folder) else None,
+                cwd=cwd,
             )
         except OSError as exc:
             logger.warning("could not start %s (%s)", os.path.basename(command[0]), type(exc).__name__)

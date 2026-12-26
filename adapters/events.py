@@ -93,16 +93,20 @@ EVENT_TYPES = frozenset(
         # The answer to write_session_file: {ok, reason} with the requested `path`. No content: the phone has what it
         # just sent.
         "write_session_file",
-        # The offer to go on with the other agent when this one is near or at a usage limit, made by
-        # agent_limit_coordinator.py from "rate_limit" readings: `rate_limit_type`, `status`, the source `agent` and
-        # the `offered_agent`. One per (agent, rate_limit_type): a harder status sends it again and replaces it.
+        # This session has a card, because its account is near or at a usage limit or signed out
+        # (agent_limit_coordinator.py): `stage`, `stop_id`, `account_id`, `rate_limit_type`, `status`, the source `agent`.
+        # What the card offers comes with the accounts (accounts_view.py). `offered_agent` is there when the other agent can
+        # take over, for a phone that knows only that. A harder status sends it again and replaces it.
         "agent_limit_offer",
         # That offer is over: `resolution` is "dismissed" or "accepted" by a phone, or "cleared" when the usage window
         # reset or went back to "allowed" before anyone answered.
         "agent_limit_offer_resolved",
-        # How an accepted offer went: `ok: true` with `new_session_id` and the destination `agent`, or `ok: false` with
-        # a `reason` to show.
+        # How a handover went: `ok: true` with `new_session_id`, `account_id` and the destination `agent`, or `ok: false`
+        # with a `reason` to show and a `code` for what can be done about it (handover.py).
         "agent_handoff_result",
+        # The first event of a session that another one was handed over to: `origin_session_id`, whose it was, and what
+        # it `takes` along ("conversation" or "summary").
+        "continued_from",
         # A file the agent sent to the phone (`send_to_phone`): {offer_id, name, mime, size, sha256, kind, caption}.
         # No bytes and no path; the phone downloads it with `fetch_file`. Stored, so it survives replay.
         "file_offer",

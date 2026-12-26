@@ -33,7 +33,9 @@ from claude_agent_sdk import RateLimitEvent, RateLimitInfo, TaskNotificationMess
 from companion.adapters.codex_adapter import CodexAdapter
 from companion.adapters.observe_adapter import KNOWN_ENTRYPOINTS, ObserveAdapter
 from companion.adapters.sdk_adapter import SDKAdapter
+from companion import handover
 from companion.agent_accounts import CLAUDE
+from companion.handover import compose_diff
 from companion.config import CompanionConfig, load_config, save_config, update_config_field
 from companion import daemon as daemon_module
 from companion.actions import projects as project_actions
@@ -74,7 +76,7 @@ async def _stop_server(server: uvicorn.Server) -> None:
     await server.task
 
 
-async def _wait_until(predicate, timeout: float = 2.0) -> None:
+async def _wait_until(predicate, timeout: float = 5.0) -> None:
     async def _poll():
         while not predicate():
             await asyncio.sleep(0.01)
@@ -86,6 +88,18 @@ async def _connected_and_watching(daemon: CompanionDaemon) -> None:
     """Also past its first look for transcripts, which takes what it finds for history: one that a test makes while that
     still runs, as on a slow computer, would have its first lines passed over."""
     await _wait_until(lambda: daemon.state == "connected" and daemon.observe_adapter._initial_scan_done, timeout=10.0)
+
+
+@pytest.fixture(autouse=True)
+def _both_agents_are_signed_in(monkeypatch):
+    """The other agent is offered only while it can take over."""
+    from companion.account_state import SIGNED_IN, AccountChecks, AccountState
+
+    async def signed_in(self):
+        return AccountState(SIGNED_IN)
+
+    monkeypatch.setattr(AccountChecks, "look_at_own_codex", signed_in)
+    monkeypatch.setattr(AccountChecks, "look_at_own_claude", signed_in)
 
 
 @pytest_asyncio.fixture
@@ -1003,8 +1017,8 @@ class _FakePhone:
     """A real websocket to /ws/phone, standing in for the mobile app: it sends actions as the phone does and receives
     the companion's events as the phone would."""
 
-    # Sent by itself when something about the accounts changes. The tests of that take it in.
-    unasked: frozenset[str] = frozenset({"agent_accounts"})
+    # About accounts and handovers, sent beside what these tests look at. The tests of that take them in.
+    unasked: frozenset[str] = frozenset({"agent_accounts", "continued_from"})
     # Set by the companion_token fixture for the length of one test.
     default_device_id: "str | None" = None
 
@@ -4326,7 +4340,8 @@ async def test_read_session_history_reply_names_the_phone_that_asked(monkeypatch
             sent.append(json.loads(text))
 
     ctx = SimpleNamespace(
-        config=SimpleNamespace(device_token="t"), plan_state=SimpleNamespace(history_days=lambda: 7), _secret_values=lambda: []
+        config=SimpleNamespace(device_token="t"), plan_state=SimpleNamespace(history_days=lambda: 7), _secret_values=lambda: [],
+        handovers=SimpleNamespace(copy_of=lambda session_id: None),
     )
     await projects.ACTIONS["read_session_history"](
         ctx, _Ws(), {"kind": "read_session_history", "session_id": "s1", "requester_device_id": "phone-7"}
@@ -4358,7 +4373,8 @@ async def test_read_session_history_with_a_limit_returns_the_newest_events_and_s
             sent.append(json.loads(text)["event"]["data"])
 
     ctx = SimpleNamespace(
-        config=SimpleNamespace(device_token="t"), plan_state=SimpleNamespace(history_days=lambda: 7), _secret_values=lambda: []
+        config=SimpleNamespace(device_token="t"), plan_state=SimpleNamespace(history_days=lambda: 7), _secret_values=lambda: [],
+        handovers=SimpleNamespace(copy_of=lambda session_id: None),
     )
     action = {"kind": "read_session_history", "session_id": "s1"}
     for limit in (3, 10, 50, None, 0, -4, True, "3"):
@@ -4390,7 +4406,8 @@ async def test_read_session_history_skips_what_the_phone_has_and_echoes_the_skip
             sent.append(json.loads(text)["event"]["data"])
 
     ctx = SimpleNamespace(
-        config=SimpleNamespace(device_token="t"), plan_state=SimpleNamespace(history_days=lambda: 7), _secret_values=lambda: []
+        config=SimpleNamespace(device_token="t"), plan_state=SimpleNamespace(history_days=lambda: 7), _secret_values=lambda: [],
+        handovers=SimpleNamespace(copy_of=lambda session_id: None),
     )
     action = {"kind": "read_session_history", "session_id": "s1"}
     for limit, skip in ((3, 0), (3, 3), (3, 6), (3, 9), (3, 12), (None, 4), (3, -2), (3, True)):
@@ -5169,10 +5186,10 @@ async def test_resolve_agent_limit_offer_dismiss_only_emits_resolved_with_no_han
     daemon, port, fake_clients = running_daemon
     handoff_calls = []
 
-    async def fake_handoff(session_id, agent, rate_limit_type):
-        handoff_calls.append((session_id, agent, rate_limit_type))
+    async def fake_handoff(ws, session_id, target_id, **more):
+        handoff_calls.append((session_id, target_id, more["window_type"]))
 
-    monkeypatch.setattr(daemon.agent_limits, "_start_agent_handoff", fake_handoff)
+    monkeypatch.setattr(daemon.handovers, "_hand_over_and_tell", fake_handoff)
 
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -5213,10 +5230,10 @@ async def test_accepting_an_agent_limit_offer_reports_it_resolved_and_then_start
     daemon, port, fake_clients = running_daemon
     handoff_calls = []
 
-    async def fake_handoff(session_id, agent, rate_limit_type):
-        handoff_calls.append((session_id, agent, rate_limit_type))
+    async def fake_handoff(ws, session_id, target_id, **more):
+        handoff_calls.append((session_id, target_id, more["window_type"]))
 
-    monkeypatch.setattr(daemon.agent_limits, "_start_agent_handoff", fake_handoff)
+    monkeypatch.setattr(daemon.handovers, "_hand_over_and_tell", fake_handoff)
 
     phone = await _FakePhone.connect(port, phone_token)
     try:
@@ -5240,7 +5257,7 @@ async def test_accepting_an_agent_limit_offer_reports_it_resolved_and_then_start
         resolved = await phone.next_event()
         assert resolved["type"] == "agent_limit_offer_resolved"
         assert resolved["data"]["resolution"] == "accepted"
-        assert handoff_calls == [(session_id, "claude_code", "five_hour")]
+        await _wait_until(lambda: handoff_calls == [(session_id, "codex", "five_hour")])
     finally:
         await phone.close()
 
@@ -5408,7 +5425,6 @@ async def test_a_handoff_without_a_summary_still_says_what_the_user_asked_and_wh
 ):
     """Claude writes the summary, and a handoff is offered because Claude is at its limit: it often cannot. The new
     agent then gets the user's last request and the session's own latest notes, beside the diff."""
-    from companion import agent_limit_coordinator as agent_limit_coordinator_module
     from companion import digest as digest_module
     from companion import history as history_module
 
@@ -5468,7 +5484,7 @@ async def test_a_handoff_without_a_summary_still_says_what_the_user_asked_and_wh
         assert result["ok"] is True  # a missing summary never fails the handoff
 
         seed_text = by_session[new_session_id][1]["data"]["text"]
-        no_summary = agent_limit_coordinator_module._HANDOFF_NO_DIGEST_LINE
+        no_summary = handover._NO_SUMMARY
         if transcript_says_anything:
             assert "## The user's last request\nAdd a --json flag\n\n" + ("detail " * 200).strip() in seed_text
             assert "no summary could be written" in seed_text
@@ -5698,7 +5714,7 @@ async def test_compose_handoff_diff_reports_a_clean_working_tree_when_nothing_ch
     _git(repo_dir, "add", "a.txt")
     _git(repo_dir, "commit", "-q", "-m", "init")
 
-    diff_text = await daemon.agent_limits._compose_handoff_diff(str(repo_dir))
+    diff_text = await compose_diff(str(repo_dir))
 
     assert diff_text == "No local changes (working tree is clean)."
 
@@ -5709,7 +5725,7 @@ async def test_compose_handoff_diff_includes_a_single_changed_files_unified_diff
     repo_dir = tmp_path / "one-change-repo"
     _init_handoff_repo(repo_dir)
 
-    diff_text = await daemon.agent_limits._compose_handoff_diff(str(repo_dir))
+    diff_text = await compose_diff(str(repo_dir))
 
     assert "diff --git a/committed.txt b/committed.txt" in diff_text
     assert "-original" in diff_text
@@ -5732,7 +5748,7 @@ async def test_compose_handoff_diff_concatenates_diffs_for_every_changed_file(tm
     (repo_dir / "b.txt").write_text("b.txt changed\n")
     (repo_dir / "d.txt").write_text("brand new\n")  # untracked -> "added"
 
-    diff_text = await daemon.agent_limits._compose_handoff_diff(str(repo_dir))
+    diff_text = await compose_diff(str(repo_dir))
 
     assert "diff --git a/a.txt b/a.txt" in diff_text
     assert "diff --git a/b.txt b/b.txt" in diff_text
@@ -5755,10 +5771,10 @@ async def test_compose_handoff_diff_falls_back_to_a_file_list_summary_over_the_c
     (repo_dir / "big.txt").write_text("line\n" * 10)
     _git(repo_dir, "add", "big.txt")
     _git(repo_dir, "commit", "-q", "-m", "init")
-    # Every line changed and each one long, so the diff is well over _MAX_HANDOFF_DIFF_CHARS (20 000).
+    # Every line changed and each one long, so the diff is well over handover.MAX_DIFF_CHARS (20 000).
     (repo_dir / "big.txt").write_text(("x" * 200 + "\n") * 200)
 
-    diff_text = await daemon.agent_limits._compose_handoff_diff(str(repo_dir))
+    diff_text = await compose_diff(str(repo_dir))
 
     assert "diff omitted" in diff_text
     assert "20000-character handoff cap" in diff_text

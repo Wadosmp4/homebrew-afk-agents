@@ -236,13 +236,16 @@ class SDKAdapter(OwnSessions):
         cli_env: Optional[dict[str, str]] = None,
         client_request_id: Optional[str] = None,
         read_context: bool = True,
+        fork: bool = False,
+        more_dirs: Sequence[Path] = (),
         settings: Optional[str] = None,
         allowed_tools: Sequence[str] = (),
         tools_file: Optional[str] = None,
         account: Optional[Mapping[str, str]] = None,
     ) -> None:
         """`account` goes out with session_started: what the phone calls the account the session runs on. `tools_file`
-        names MCP servers beside this app's own."""
+        names MCP servers beside this app's own. With `fork` the session begins as a copy of the conversation `resume`
+        names, which can also be a file, and goes on under its own id. `more_dirs` can be read without asking."""
         # One that crashed or ended may be started again under its id; only a live one stands in the way.
         existing = self._sessions.get(session_id)
         if existing is not None and not existing._ended:
@@ -272,7 +275,7 @@ class SDKAdapter(OwnSessions):
         # new one with `fork_session`.
         #
         # `cli_env` must be a dict, never None: the SDK unpacks `env` into the child's environment.
-        add_dirs: list[Path] = []
+        add_dirs: list[Path] = list(more_dirs)
         if self.session_attachments_dir is not None:
             try:
                 add_dirs.append(await asyncio.to_thread(self.session_attachments_dir, session_id))
@@ -304,9 +307,10 @@ class SDKAdapter(OwnSessions):
             permission_mode=permission_mode,
             can_use_tool=session.can_use_tool,
             resume=resume,
+            fork_session=fork,
             # Makes the CLI file its transcript under this id. Without it the CLI invents one, and history.py finds
-            # nothing under ours. Not together with `resume`, which the SDK forbids and which already keeps the id.
-            session_id=session_id if resume is None else None,
+            # nothing under ours. Not together with a plain `resume`, which the SDK forbids and which keeps the id.
+            session_id=session_id if resume is None or fork else None,
             cli_path=cli_path,
             env=cli_env,
             extra_args=extra_args,
@@ -545,6 +549,50 @@ class SDKAdapter(OwnSessions):
         if session.client is not None:
             await session.client.disconnect()
 
+    def client_of(self, session_id: str) -> Any:
+        """The connected client of a session, for a question that is not part of its conversation."""
+        session = self._sessions.get(session_id)
+        return None if session is None or session._ended or session.reader_task is None else session.client
+
+    def model_of(self, session_id: str) -> Optional[str]:
+        """The model that last answered in this session, as Claude names it."""
+        session = self._sessions.get(session_id)
+        return session.model_at_work if session is not None else None
+
+    async def offers_model(self, session_id: str, model: str) -> bool:
+        """Whether the account a session runs on has this model. True when Claude does not say which it has."""
+        client = self.client_of(session_id)
+        try:
+            info = await client.get_server_info() if client is not None else None
+        except Exception:
+            info = None
+        offered = [str(entry.get("value") or "").lower() for entry in (info or {}).get("models") or [] if isinstance(entry, dict)]
+        wanted = model.lower()
+        return not offered or any(name in wanted or wanted in name for name in offered if name and name != "default")
+
+    async def use_default_model(self, session_id: str) -> None:
+        client = self.client_of(session_id)
+        if client is not None:
+            await asyncio.wait_for(client.set_model(None), _LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS)
+
+    async def come_to_rest(self, session_id: str, seconds: float) -> bool:
+        """Stops the turn under way and everything it left running in the background, and waits for that. False when
+        there was nothing to stop."""
+        session = self._sessions.get(session_id)
+        if session is None or (session.turn_over and not session.active_tasks):
+            return False
+        if not session.turn_over:
+            await self.interrupt(session_id)
+        for task_id in list(session.active_tasks):
+            await self.stop_task(session_id, task_id)
+        deadline = monotonic() + seconds
+        while monotonic() < deadline and not (session.turn_over and not session.active_tasks) and not session._ended:
+            await asyncio.sleep(0.05)
+        # What did not end in time goes with the process.
+        session.turn_over = True
+        session.active_tasks.clear()
+        return True
+
     async def let_go_if_idle(self, session_id: str) -> None:
         """Ends the process of a session that has nothing to do, without ending the session: its next message resumes it
         in a new one, which reads the login and settings of that moment."""
@@ -629,6 +677,10 @@ def cli_too_old_message(text: Optional[str]) -> Optional[str]:
     )
 
 
+# What stopped a turn, for the reasons after which it can be gone on with: the error of Claude's last answer -> the
+# `code` of the event. A session that runs on paid extra usage is past its limit too, but nothing stops it.
+STOPPED_BY = {"rate_limit": "limit", "authentication_failed": "signed_out"}
+
 # How the CLI says that a turn ended because it was cancelled.
 _CANCELLED_REASONS = frozenset({"aborted_streaming", "aborted_tools"})
 # What the CLI notes about its own state beside the errors of a turn.
@@ -700,6 +752,10 @@ class _Session:
         # reports the dispatching turn as finished (ResultMessage) while such a subagent is still
         # running; "waiting for input" must not be announced until both are done.
         self.active_tasks: set[str] = set()
+        # Known from its answers. What was asked for can be "default" or a short name.
+        self.model_at_work: Optional[str] = None
+        # Why the API refused the last request, in the CLI's own word, until the turn ends.
+        self.refused_because: Optional[str] = None
         # The last lines the CLI wrote beside its messages: why it ended, when it did not start.
         self.said: deque[str] = deque(maxlen=20)
         # The subtype of a finished turn whose "waiting_for_input" is being held back, until nothing is left running and
@@ -1084,6 +1140,9 @@ class _Session:
             # takes a reply as proof that a question still waiting for the user was answered.
             is_claudes_own = message.parent_tool_use_id is None
             if is_claudes_own:
+                self.refused_because = message.error
+                if message.error is None and message.model:
+                    self.model_at_work = message.model
                 # A turn is running, whether or not the CLI said that it opened one.
                 self._drop_held_wait()
             for block in message.content:
@@ -1097,7 +1156,8 @@ class _Session:
                 elif isinstance(block, TextBlock):
                     # The raw refusal is also the failed turn's error, which says it in plain words.
                     if is_claudes_own and cli_too_old_message(block.text) is None:
-                        self.emit("assistant_message", text=block.text)
+                        # The refusal of a request is worded as an answer, and is none.
+                        self.emit("assistant_message", text=block.text, **({"refused": True} if message.error else {}))
                 elif isinstance(block, ToolUseBlock):
                     self.tool_started_at[block.id] = monotonic()
                     self.emit(
@@ -1125,7 +1185,8 @@ class _Session:
             if message.is_error and not cancelled:
                 self.turn_over = True
                 too_old = cli_too_old_message(message.result)
-                self.emit("error", message=too_old or _why_it_failed(message))
+                code = STOPPED_BY.get(self.refused_because or "")
+                self.emit("error", message=too_old or _why_it_failed(message), **({"code": code} if code else {}))
                 if too_old is not None and self.on_cli_too_old is not None:
                     self.on_cli_too_old()
             else:
