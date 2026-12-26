@@ -166,9 +166,10 @@ def _describe_action(action: dict[str, Any]) -> str:
 _PRECEDENCE_ENV_KEYS_TO_NEUTRALIZE_FOR_PERSONAL = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
 
-# Above the largest transfer message the relay forwards (1 MiB of base64 data plus its envelope). The library's 1 MiB
-# default would close the whole connection, every session with it, on one oversized chunk.
-RELAY_MESSAGE_MAX_BYTES = 2 * 1024 * 1024
+# The relay takes messages of up to 4 MiB (`--ws-max-size` in its Procfile) and passes a phone's on with a few short fields
+# of its own. The largest is a saved file: it carries the text before and after, sealed, which makes a file of 1 MB about
+# 3 MB. The library closes the whole connection on a message over its limit, so everything the relay takes has to fit.
+RELAY_MESSAGE_MAX_BYTES = 4 * 1024 * 1024 + 64 * 1024
 
 
 class _FolderOnly:

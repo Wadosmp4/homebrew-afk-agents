@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 import pytest
@@ -304,6 +305,38 @@ async def test_connect_and_serve_reports_its_own_version_in_the_hello_payload(tm
         await server.wait_closed()
 
     assert received[0]["version"] == COMPANION_VERSION
+
+
+@pytest.mark.asyncio
+async def test_the_largest_message_the_relay_takes_does_not_end_the_connection(tmp_path):
+    procfile = (Path(__file__).resolve().parents[2] / "Procfile").read_text()
+    most_the_relay_takes = int(re.search(r"--ws-max-size (\d+)", procfile).group(1))
+    answered = asyncio.Event()
+    port = _free_port()
+
+    async def handler(ws):
+        await ws.recv()
+        await ws.send(json.dumps({"type": "ack", "device_id": "stub"}))
+        action = {"kind": "list_permission_rules", "client_action_id": "x" * most_the_relay_takes}
+        await ws.send(json.dumps({"type": "action", "action": action}))
+        async for raw in ws:
+            if json.loads(raw).get("event", {}).get("type") == "permission_rules":
+                answered.set()
+
+    async with websockets.serve(handler, "127.0.0.1", port):
+        daemon = CompanionDaemon(
+            _fast_config(port, "irrelevant-token"),
+            observe_adapter=_test_observe_adapter(tmp_path),
+            recents_path=str(tmp_path / "recent_projects.json"),
+            config_path=str(tmp_path / "companion_config.json"),
+            session_registry_path=str(tmp_path / "session_registry.db"),
+        )
+        task = asyncio.create_task(daemon.run())
+        try:
+            await asyncio.wait_for(answered.wait(), timeout=5)
+            assert daemon.connect_attempts == 1
+        finally:
+            await _stop_daemon(daemon, task)
 
 
 # --- _companion_version()'s fallback chain ----------------------------------
