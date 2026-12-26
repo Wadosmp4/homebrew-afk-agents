@@ -211,7 +211,12 @@ class AgentLimitCoordinator:
         stage = await self._stage_of(stop, account, who, family)
         reached = self.book.reached(who, family) if stop.kind == LIMIT else []
         card = self._empty_card(stage, account, reached)
-        card.update(stop_id=stop.id, stopped_by=stop.kind, dismissed=stop.dismissed)
+        card.update(
+            stop_id=stop.id,
+            stopped_by=stop.kind,
+            dismissed=stop.dismissed,
+            waiting=await self._ctx.waiting.of_session(session_id),
+        )
         if stage == STOPPED and stop.kind == LIMIT:
             known = {w.type for w in reached}
             card["limits"] += [
@@ -268,6 +273,8 @@ class AgentLimitCoordinator:
             # Accounts to sign in to again.
             "signed_out": [],
             "handed_to": None,
+            # How it stands with going on by itself (waiting_sessions.py), None when that was not asked for.
+            "waiting": None,
         }
 
     async def _add_targets(
@@ -358,6 +365,7 @@ class AgentLimitCoordinator:
         await self._ctx.handovers.note_refused(session_id, kind)
         stop = await asyncio.to_thread(self.stops.note, session_id, kind, account.id, limits, model)
         self._told_over.discard(stop.id)
+        await self._ctx.waiting.note_stopped(session_id, stop)
         await self._tell_card(session_id, limits[-1].type if limits else None)
         self._ctx.accounts_view.changed()
         # How full the others are decides which of them comes first.
@@ -373,11 +381,13 @@ class AgentLimitCoordinator:
         return any(await asyncio.gather(*(self.usage.ask(a) for a in usable)))
 
     async def _note_answer(self, session_id: str) -> None:
+        await self._ctx.waiting.note_answer(session_id)
         accepted = await self._ctx.handovers.note_accepted(session_id)
         if await asyncio.to_thread(self.stops.close, session_id) or accepted:
             self._ctx.accounts_view.changed()
 
     async def _forget_stop(self, session_id: str) -> None:
+        await self._ctx.waiting.note_gone(session_id)
         if await asyncio.to_thread(self.stops.close, session_id):
             self._ctx.accounts_view.changed()
         self._accounts.pop(session_id, None)

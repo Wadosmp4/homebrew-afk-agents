@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ from companion.tests.test_daemon import (
 from companion.tests.test_limit_cards import cards
 from companion.tests.test_login_gate import _Computer, login_file, phone  # noqa: F401
 from companion.tests.test_session_accounts import _start
+from companion.waiting_sessions import AFTER_RESET
 from e2e.scripted_codex import ScriptedCodexFactory
 
 WORK, HOME = ("me@work.example", "business"), ("me@home.example", "plus")
@@ -229,6 +231,27 @@ async def test_a_session_at_its_limit_takes_the_conversation_to_the_other_accoun
     assert computer.codex.conversations["thread-1"] == ["remember fig", "stop at the limit"], "the old one is as it was"
     await _wait_until(lambda: computer.daemon.agent_limits.stops.of_session(session_id).accepted)
     assert computer.row(result["new_session_id"]).thread_id == client.threads[0].id
+
+
+@pytest.mark.asyncio
+async def test_a_codex_session_goes_on_by_itself_too(phone, computer, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("companion.daemon.LIMITS_CHECK_SECONDS", 3600)
+    session_id = await _codex(phone, sandbox="read_only")
+    await _say(phone, session_id, "stop at the limit")
+    stop_id = (await cards(computer))[session_id]["stop_id"]
+    await phone.send_action({"kind": "continue_at_reset", "session_id": session_id, "stop_id": stop_id})
+    assert (await phone.until("continue_at_reset"))[-1]["data"]["state"] == "waiting"
+    await computer.stop()
+    await computer.start()
+    computer.codex.limited.clear()
+    waiting, ahead = computer.daemon.waiting, 3 * 3600.0
+    for part in (waiting, computer.daemon.agent_limits, computer.daemon.agent_limits.book):
+        part._clock = lambda: time.time() + ahead
+    waiting._last_look = waiting._clock()
+    await waiting.tick()
+    await _wait_until(lambda: computer.prompts()[-1:] == [AFTER_RESET])
+    assert computer.codex.clients[-1].thread_start_kwargs[0]["resumed"] == "thread-1"
+    assert (await phone.until("continue_at_reset"))[-1]["data"]["state"] == "done"
 
 
 @pytest.mark.asyncio

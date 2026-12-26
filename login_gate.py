@@ -35,7 +35,7 @@ _TOOL = "AskUserQuestion"
 
 
 @dataclass(frozen=True)
-class _Standing:
+class Standing:
     """How a session's account and login stand at one moment."""
 
     # None when its account was removed.
@@ -120,8 +120,12 @@ class LoginGate:
 
     async def may_read(self, session_id: str) -> bool:
         """Whether the session's account may be given this chat without asking: for a summary, or to count its size."""
-        now = await self._standing(session_id, await self._saved(session_id))
+        now = await self.standing(session_id)
         return now.account is not None and not now.moves_unasked
+
+    async def standing(self, session_id: str) -> Standing:
+        """How this session's account and login stand now."""
+        return await self._standing(session_id, await self._saved(session_id))
 
     async def account_of(self, session_id: str, saved: Optional[SessionRecord]) -> Optional[AgentAccount]:
         """The account a session goes on with, None when it was removed."""
@@ -180,13 +184,13 @@ class LoginGate:
             logger.exception("could not read which account session %r runs on", session_id)
             return None
 
-    async def _standing(self, session_id: str, saved: Optional[SessionRecord]) -> _Standing:
+    async def _standing(self, session_id: str, saved: Optional[SessionRecord]) -> Standing:
         accounts = self._ctx.accounts
         account = await asyncio.to_thread(accounts.of_row, saved)
         owner = await self._owner(session_id, saved)
         if account is None:
-            return _Standing(None, owner, None)
-        now = _Standing(account, owner, await accounts.login_now(account))
+            return Standing(None, owner, None)
+        now = Standing(account, owner, await accounts.login_now(account))
         if account.kind != OWN or not now.moves_unasked or owner is None:
             return now
         # When the account the chat belongs to was added, it goes on there and there is nothing to ask, whoever the
@@ -194,7 +198,7 @@ class LoginGate:
         added = await asyncio.to_thread(accounts.with_login, owner, account.agent)
         if added is None or not (await accounts.state(added)).usable:
             return now
-        return _Standing(added, owner, await accounts.login_now(added))
+        return Standing(added, owner, await accounts.login_now(added))
 
     async def _owner(self, session_id: str, saved: Optional[SessionRecord]) -> Optional[Login]:
         if session_id in self._ran_on:
@@ -208,7 +212,7 @@ class LoginGate:
             self._ran_on[session_id] = owner
         return owner
 
-    async def _move_to(self, session_id: str, saved: Optional[SessionRecord], now: _Standing) -> _Standing:
+    async def _move_to(self, session_id: str, saved: Optional[SessionRecord], now: Standing) -> Standing:
         """Moves a session of the computer's login to the added account that `_standing` found for it. One at work
         cannot be moved: its process has the computer's new login already, so that is what counts."""
         if saved is None or now.account is None or now.account.kind != FOLDER or saved.account == now.account.id:
@@ -216,7 +220,7 @@ class LoginGate:
         await self._ctx.sdk_adapter.let_go_if_idle(session_id)
         if self._ctx.sdk_adapter.is_active(session_id):
             own = self._ctx.accounts.own(now.account.agent)
-            return _Standing(own, now.owner, await self._ctx.accounts.login_now(own))
+            return Standing(own, now.owner, await self._ctx.accounts.login_now(own))
         async with self._ctx._session_registry_lock:
             await asyncio.to_thread(
                 session_registry.set_account, session_id, now.account.id, self._ctx.session_registry_path
@@ -253,7 +257,7 @@ class LoginGate:
             lambda adapter: adapter.send_message(session_id, message.text, attachments=message.files, echo=False),
         )
 
-    async def _ask(self, ws: Any, session_id: str, now: _Standing) -> _Question:
+    async def _ask(self, ws: Any, session_id: str, now: Standing) -> _Question:
         assert now.owner is not None and now.login is not None
         question = self._open[session_id] = _Question(str(uuid4()), now.login)
         asked = {"questions": [_question(now.owner, now.login)]}

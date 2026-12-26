@@ -70,6 +70,7 @@ class _Asked:
         folder = options.env.get("CLAUDE_CONFIG_DIR")
         self._query = SimpleNamespace(_send_control_request=self._answer)
         self._used = computer.used.get(Path(folder).name if folder else "claude")
+        self._now = computer.now
         computer.asked.append(Path(folder).name if folder else "claude")
 
     async def connect(self):
@@ -82,18 +83,18 @@ class _Asked:
         assert request == {"subtype": "get_usage"}
         if self._used is None:
             return {"rate_limits_available": False, "rate_limits": None}
-        at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 5 * HOUR))
+        at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(self._now() + 5 * HOUR))
         return {"rate_limits": {name: {"utilization": used, "resets_at": at} for name, used in self._used.items()}}
 
 
 @pytest.fixture
 async def computer(_plain_computer, monkeypatch):  # noqa: F811
     it = _plain_computer
-    it.used, it.asked, it.refusing, it.codex = {}, [], {}, AccountState(SIGNED_OUT)
+    it.used, it.asked, it.refusing, it.codex, it.now = {}, [], {}, AccountState(SIGNED_OUT), time.time
     it.refuses = lambda claude: it.refusing.get(Path(claude.options.env.get("CLAUDE_CONFIG_DIR", "claude")).name)
 
     def reading(claude, window, status, used=None, resets_in=2 * HOUR):
-        info = {"status": status, "rateLimitType": window, "utilization": used, "resetsAt": int(time.time() + resets_in)}
+        info = {"status": status, "rateLimitType": window, "utilization": used, "resetsAt": int(it.now() + resets_in)}
         claude.push(RateLimitEvent(rate_limit_info=RateLimitInfo(
             status=status, resets_at=info["resetsAt"], rate_limit_type=window, utilization=used, raw=info,
         ), uuid="u", session_id="s"))

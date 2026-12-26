@@ -170,6 +170,8 @@ class Handovers:
         except Exception:
             logger.exception("handing over session %r failed", session_id)
             said.update(ok=False, reason="The handover did not work on the computer. Try again.", code=None)
+        if said["ok"]:
+            await self._ctx.waiting.note_gone(session_id)
         await self._ctx.tell_of_session(ws, session_id, "agent_handoff_result", **said)
         self._ctx.accounts_view.changed()
 

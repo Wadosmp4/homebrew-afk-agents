@@ -79,6 +79,7 @@ from .updater import PACKAGE_NAME
 from .plan_state import PlanState
 from .status_socket import StatusSocketServer
 from .stops import LIMIT, SIGNED_OUT
+from .waiting_sessions import WaitingSessions
 
 logger = logging.getLogger(__name__)
 
@@ -122,8 +123,16 @@ COMPANION_VERSION = _companion_version()
 # at most 2 MiB.
 # "agent_accounts": it takes the account of a new session and lists the accounts (accounts_view.py). One that does not say
 # so would ignore the account and start on its own login.
+# "continue_at_reset": a session can go on by itself once its limit has reset (waiting_sessions.py).
 COMPANION_CAPABILITIES = (
-    "permission_rules", "attachments", "find_folders", "plan", "e2ee", "large_messages", "agent_accounts"
+    "permission_rules",
+    "attachments",
+    "find_folders",
+    "plan",
+    "e2ee",
+    "large_messages",
+    "agent_accounts",
+    "continue_at_reset",
 )
 # How often to see whether the event key is due for renewal.
 KEY_ROTATION_CHECK_SECONDS = 60 * 60
@@ -387,6 +396,7 @@ class CompanionDaemon:
         # that has no `ws` at hand.
         self._active_ws: Optional["websockets.WebSocketClientProtocol"] = None
         self.agent_limits = AgentLimitCoordinator(self)
+        self.waiting = WaitingSessions(self)
         self.handovers = Handovers(self, pathlib.Path(self.attachments.root).parent / "handovers" / "chats")
 
     def stop(self) -> None:
@@ -457,6 +467,7 @@ class CompanionDaemon:
         finally:
             await cancel_and_wait(self._sweep_task)
             await cancel_and_wait(self._limits_task)
+            self.waiting.stop()
             if self.login_path is not None:
                 await self.login_path.stop()
             await self.observe_adapter.stop()
@@ -745,11 +756,16 @@ class CompanionDaemon:
 
     async def _watch_limits(self) -> None:
         """A usage limit resets by the clock, whether or not the relay can be reached."""
+        try:
+            await self.waiting.start()
+        except Exception:
+            logger.exception("could not see what became of the sessions that were going on by themselves")
         while not self._stop_event.is_set():
-            try:
-                await self.agent_limits.tick()
-            except Exception:
-                logger.exception("looking at the usage limits failed")
+            for look in (self.agent_limits.tick, self.waiting.tick):
+                try:
+                    await look()
+                except Exception:
+                    logger.exception("looking at the usage limits failed")
             await self._sleep_or_stop(LIMITS_CHECK_SECONDS)
 
     async def _sweep_attachments_loop(self) -> None:
@@ -1126,6 +1142,14 @@ class CompanionDaemon:
             # Not to the session itself: one at rest is handed over without waking it on its own account.
             await self.handovers.on_hand_over(ws, session_id, action)
             return
+        going_on = {
+            "continue_at_reset": self.waiting.on_continue_at_reset,
+            "cancel_continue": self.waiting.on_cancel,
+            "continue_now": self.waiting.on_continue_now,
+        }.get(kind or "")
+        if going_on is not None:
+            await going_on(ws, session_id, action)
+            return
         if kind == "end_session":
             await self.login_gate.forget(ws, session_id)
         folder = await self._folder_of_a_resting_session(kind, session_id)
@@ -1433,6 +1457,7 @@ class CompanionDaemon:
         authoritative. A forwarder that ObserveAdapter got in first is replaced, or the session's own events would never
         be sent."""
         await self._close_left_open(ws)
+        await self.waiting.tell_what_is_left()
         while True:
             await self._sleep_or_stop(self.config.observe_scan_interval)
             if self._stop_event.is_set():
@@ -1590,10 +1615,20 @@ class CompanionDaemon:
             self.agent_limits.handle_rate_limit_reading(session_id, agent, event.data)
         elif event.type == "error" and event.data.get("code") in (LIMIT, SIGNED_OUT):
             self.agent_limits.note_stopped(session_id, event.data["code"])
+        elif event.type == "error":
+            await self.waiting.note_failed(session_id)
         elif event.type in _ANSWERS and not event.data.get("refused"):
             self.agent_limits.note_answer(session_id)
         elif event.type == "session_ended" and event.data.get("reason") != "crashed":
             self.agent_limits.note_over(session_id)
+
+    async def change_model(self, session_id: str, model: str) -> bool:
+        """The session's next turn runs on this model. A resting one is brought back for it."""
+        adapter = await self._resolve_session_adapter("send_message", session_id)
+        if adapter is self.sdk_adapter and await self.sdk_adapter.set_session_model(session_id, model):
+            await self._persist_sdk_session_registry(session_id, model=model)
+            return True
+        return False
 
     async def use_default_model(self, session_id: str) -> None:
         await self.sdk_adapter.use_default_model(session_id)

@@ -104,6 +104,10 @@ EVENT_TYPES = frozenset(
         # How a handover went: `ok: true` with `new_session_id`, `account_id` and the destination `agent`, or `ok: false`
         # with a `reason` to show and a `code` for what can be done about it (handover.py).
         "agent_handoff_result",
+        # A session that waits for its limit to reset (waiting_sessions.py): `state` is "waiting" with `until`, "asks" when it
+        # is too late to go on unasked, "refused" or "failed" with a `reason`, or how it ended: "done", "cancelled" by the
+        # person, "dropped" because the session went on in another way.
+        "continue_at_reset",
         # The first event of a session that another one was handed over to: `origin_session_id`, whose it was, and what
         # it `takes` along ("conversation" or "summary").
         "continued_from",

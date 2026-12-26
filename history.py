@@ -99,6 +99,24 @@ def last_activity_at(session_id: str, projects_dir: Optional[str] = None) -> Opt
     return datetime.fromtimestamp(_last_activity(transcript), tz=timezone.utc)
 
 
+def asked_at(session_id: str, projects_dir: Optional[str] = None) -> Optional[float]:
+    """When the last message was put to the agent in this conversation, by whoever. None when none can be found near its
+    end."""
+    transcript = find_transcript(session_id, projects_dir)
+    for entry in _latest_entries(transcript) if transcript is not None else ():
+        content = (entry.get("message") or {}).get("content") if entry.get("type") == "user" else None
+        # A tool's result is filed as a message of the user's as well.
+        if content is None or entry.get("isSidechain") or (isinstance(content, list) and any(
+            isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+        )):
+            continue
+        try:
+            return parse_time(entry["timestamp"]).timestamp()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return None
+
+
 def answered_at(session_id: str, projects_dir: Optional[str] = None) -> Optional[float]:
     """When the agent last answered in this conversation, whoever asked: this companion, VS Code or a terminal. A refusal
     is written down like an answer and is none. None when there is no such conversation."""

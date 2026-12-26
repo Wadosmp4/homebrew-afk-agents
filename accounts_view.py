@@ -129,6 +129,8 @@ class AccountsView:
             "usual": {agent: accounts.usual(agent).id for agent in AGENTS},
             # What each session that has a card can go on with.
             "cards": await self._ctx.agent_limits.cards(),
+            # The sessions that go on by themselves, and when.
+            "waiting": await self._ctx.waiting.all(),
         }
 
     async def _entry(self, account: AgentAccount) -> dict[str, Any]:
