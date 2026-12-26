@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -194,21 +195,17 @@ def _last_activity(transcript: Path) -> float:
     return last_activity
 
 
-def _read_last_timestamp(transcript: Path) -> Optional[float]:
-    """The transcript's own last recorded activity time (epoch seconds),
-    scanned from the tail of the file rather than reading it in full - a
-    real transcript can run hundreds of MB, and this runs once per listed
-    session, not just once per read. Only the last _TAIL_SCAN_BYTES are
-    read; the first line found there may be a partial line cut off by the
-    seek point, hence scanning backwards and skipping anything that
-    doesn't parse instead of trusting the first line found."""
+def _latest_entries(transcript: Path) -> Iterator[dict]:
+    """The entries in the last _TAIL_SCAN_BYTES of the transcript, newest first. A transcript can run to hundreds of
+    MB, so it is not read whole; the first line of that part may be cut off, and is passed over like any other that
+    does not parse."""
     try:
         size = transcript.stat().st_size
         with open(transcript, "rb") as f:
             f.seek(max(0, size - _TAIL_SCAN_BYTES))
             tail = f.read()
     except OSError:
-        return None
+        return
 
     for raw_line in reversed(tail.split(b"\n")):
         line = raw_line.strip()
@@ -218,7 +215,14 @@ def _read_last_timestamp(transcript: Path) -> Optional[float]:
             entry = json.loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError):
             continue
-        timestamp = entry.get("timestamp") if isinstance(entry, dict) else None
+        if isinstance(entry, dict):
+            yield entry
+
+
+def _read_last_timestamp(transcript: Path) -> Optional[float]:
+    """The transcript's own last recorded activity time (epoch seconds)."""
+    for entry in _latest_entries(transcript):
+        timestamp = entry.get("timestamp")
         if not isinstance(timestamp, str):
             continue
         try:
@@ -226,6 +230,15 @@ def _read_last_timestamp(transcript: Path) -> Optional[float]:
         except ValueError:
             continue
     return None
+
+
+def last_cwd(transcript: Path) -> Optional[str]:
+    """The folder the session is in now, which can be another one than it began in. None when no line names one."""
+    for entry in _latest_entries(transcript):
+        cwd = entry.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            return cwd
+    return _read_cwd(transcript)
 
 
 # How text begins that Claude Code or an app puts into a transcript as a message of the user. It is not the person

@@ -1913,6 +1913,30 @@ def test_a_client_named_across_two_blocks_of_the_file_is_found(tmp_path):
         assert _entrypoint_verdict(transcript, frozenset({"claude-desktop"})) == "match"
 
 
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+async def test_a_session_that_was_there_before_the_companion_has_its_folder_at_once(tmp_path, agent):
+    """It may not write again for hours, and until then its files, changes and name would be missing on the phone."""
+    if agent == "claude":
+        transcript = tmp_path / "projects" / "repo" / "quiet.jsonl"
+        lines = [_said("hi", cwd="/repo"), _said("moved", cwd="/repo/worktree"), {"type": "last-prompt"}]
+        folder = "/repo/worktree"
+    else:
+        day, stamp = _today_codex_day_dir(tmp_path / "codex")
+        transcript = day / f"rollout-{stamp}-quiet.jsonl"
+        lines = [{"type": "session_meta", "payload": {"originator": "codex_cli", "cwd": "/codex-repo"}}, {"type": "event_msg"}]
+        folder = "/codex-repo"
+    transcript.parent.mkdir(parents=True)
+    for line in lines:
+        _write_line(transcript, line)
+    adapter = await _running_adapter(tmp_path, codex_sessions_dir=str(tmp_path / "codex"))
+    try:
+        await _wait_until(lambda: transcript.stem in adapter.discover_sessions())
+        assert adapter.get_cwd(transcript.stem) == folder
+        assert [(e.type, e.data["cwd"]) for e in _queued(adapter, transcript.stem)] == [("session_started", folder)]
+    finally:
+        await adapter.stop()
+
+
 async def test_a_folder_in_which_no_file_came_or_went_is_not_listed_again(tmp_path, monkeypatch):
     folder = tmp_path / "projects" / "repo"
     folder.mkdir(parents=True)
@@ -1963,5 +1987,6 @@ async def test_a_session_nobody_has_used_for_hours_is_no_longer_read_until_it_go
 
         await _wait_until(arrived)
         assert _texts(events) == ["half a line"]
+        assert [e.type for e in events].count("session_started") == 1
     finally:
         await adapter.stop()

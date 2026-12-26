@@ -32,7 +32,7 @@ from uuid import uuid4
 
 from .. import auto_approve as approval_policy
 from .. import permission_rules, private_files, session_registry
-from ..history import is_machine_text, parse_time
+from ..history import is_machine_text, last_cwd, parse_time
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
 from .events import (
@@ -86,17 +86,29 @@ _CODEX_FIRST_LINE_BYTES = 1024 * 1024
 _NOT_YET_KNOWN = "not yet known"
 
 
-def _is_own_codex_session(path: Path) -> Optional[bool]:
-    """Whether a Codex transcript was written by a session this companion runs, which codex_adapter.py already sends and
-    which has another id there. Its first line says so; None while that line is not complete."""
+def _codex_first_line(path: Path) -> Optional[dict]:
+    """What the first line of a Codex transcript says about the session: its folder and the client that started it.
+    None while that line is not complete, {} when it says nothing this knows."""
     with open(path, "rb") as f:
         line = f.readline(_CODEX_FIRST_LINE_BYTES)
     if not line.endswith(b"\n") and len(line) < _CODEX_FIRST_LINE_BYTES:
         return None
     try:
-        return json.loads(line)["payload"]["originator"] == _OWN_CODEX_ORIGINATOR
+        payload = json.loads(line)["payload"]
     except (ValueError, KeyError, TypeError):
-        return False
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _folder_in(path: Path, agent: str) -> Optional[str]:
+    """The folder a session works in, by what its transcript holds already. Blocking."""
+    if agent != "codex":
+        return last_cwd(path)
+    try:
+        cwd = (_codex_first_line(path) or {}).get("cwd")
+    except OSError:
+        return None
+    return cwd if isinstance(cwd, str) and cwd else None
 
 
 # What Claude Code writes as a message of the user when they stop a turn in the terminal.
@@ -402,7 +414,11 @@ class ObserveAdapter:
                     resume_at = self._resume_at.pop(path, None)
                     if skip_reason is not None:
                         continue
-                    self._start_watching_transcript(path, agent, skip_existing_content=existed, resume_at=resume_at)
+                    # What is read from its start names the folder by itself.
+                    cwd = await asyncio.to_thread(_folder_in, path, agent) if existed or resume_at is not None else None
+                    self._start_watching_transcript(
+                        path, agent, skip_existing_content=existed, resume_at=resume_at, cwd=cwd
+                    )
                 self._initial_scan_done = True
             except asyncio.CancelledError:
                 raise
@@ -512,17 +528,28 @@ class ObserveAdapter:
                 return "entrypoint-mismatch"  # not written by a client the user chose to see
         if agent == "codex":
             try:
-                own = _is_own_codex_session(path)
+                first = _codex_first_line(path)
             except OSError:
                 return "unreadable"
-            if own is not False:
-                return "own" if own else _NOT_YET_KNOWN
+            if first is None:
+                return _NOT_YET_KNOWN
+            if first.get("originator") == _OWN_CODEX_ORIGINATOR:
+                # codex_adapter.py already sends it, under another id.
+                return "own"
         return None
 
     def _start_watching_transcript(
-        self, path: Path, agent: str = "claude", *, skip_existing_content: bool, resume_at: Optional[int] = None
+        self,
+        path: Path,
+        agent: str = "claude",
+        *,
+        skip_existing_content: bool,
+        resume_at: Optional[int] = None,
+        cwd: Optional[str] = None,
     ) -> None:
         session = self._get_or_create(path.stem, agent=agent)
+        if session.cwd is None:
+            session.cwd = cwd
         session.start()
         size = 0
         with contextlib.suppress(OSError):
@@ -936,8 +963,8 @@ class _ObserveSession:
         self.opened = True
 
     def note_cwd_known(self) -> None:
-        """Announces the session again once its folder is known, which it is not when the file is found, so that the
-        list can show the project's name."""
+        """Announces the session with its folder, so that the list can show the project's name. For a new one that is a
+        second time: its folder is not known yet when the file is found."""
         if self._cwd_announced or self.cwd is None:
             return
         self._cwd_announced = True
@@ -954,6 +981,9 @@ class _ObserveSession:
         if self._started:
             return
         self._started = True
+        if self.cwd is not None:
+            self.note_cwd_known()
+            return
         self.emit(
             "session_started",
             mode="observe_only",
