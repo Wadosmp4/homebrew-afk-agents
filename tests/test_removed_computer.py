@@ -1,14 +1,18 @@
 """A computer that was removed from its account can be set up again, and the service that is already running carries on
-with the new login. Real relay, real daemon, real commands."""
+with the new login. One whose login another computer uses too leaves it to that one. Real relay, real daemon, real
+commands."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
 import socket
 import threading
 
 import pytest
 import uvicorn
+import websockets
 
 import companion.daemon as daemon_module
 from companion import cli
@@ -156,3 +160,43 @@ async def test_pairing_code_on_a_removed_computer_points_to_setup(relay, paired,
 
     out = capsys.readouterr().out
     assert "removed from its account" in out and "Run `afk-agents setup`" in out
+
+
+@contextlib.asynccontextmanager
+async def _copy_of(daemon):
+    """Another computer with this one's login."""
+    async with websockets.connect(daemon.config.relay_url, close_timeout=0.1) as ws:
+        await ws.send(json.dumps({"token": daemon.config.device_token, "version": daemon_module.COMPANION_VERSION}))
+        assert json.loads(await ws.recv())["type"] == "ack"
+        yield ws
+
+
+async def test_a_computer_leaves_a_login_that_another_one_uses_too_and_says_so(paired, monkeypatch, caplog):
+    daemon, _path, _computer_id, _phone_id = paired
+    with caplog.at_level(logging.WARNING, logger="companion.daemon"):
+        async with _copy_of(daemon) as other:
+            await _until(lambda: daemon.state == "login_shared")
+            attempts = daemon.connect_attempts
+            await asyncio.sleep(0.3)  # the ordinary pause is a hundredth of a second
+
+            assert (daemon.state, daemon.connect_attempts) == ("login_shared", attempts)
+            assert other.open
+    [told] = [r.getMessage() for r in caplog.records if "computer's login" in r.getMessage()]
+    assert "afk-agents setup" in told
+
+
+async def test_it_looks_again_after_a_while_and_less_often_each_time(paired):
+    daemon, _path, _computer_id, _phone_id = paired
+    daemon._shared_login_retry = 0.1
+    async with _copy_of(daemon):
+        await _until(lambda: daemon.state == "login_shared")
+        await _until(lambda: daemon.state == "connected")
+    assert daemon._shared_login_retry == 0.2
+
+
+async def test_a_connection_that_lasted_is_taken_back_at_once(paired, monkeypatch):
+    daemon, _path, _computer_id, _phone_id = paired
+    monkeypatch.setattr(daemon_module, "SHORT_CONNECTION_SECONDS", 0.0)
+    attempts = daemon.connect_attempts
+    async with _copy_of(daemon):
+        await _until(lambda: daemon.connect_attempts > attempts and daemon.state == "connected")

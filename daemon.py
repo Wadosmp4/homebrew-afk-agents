@@ -12,7 +12,8 @@ State (`CompanionDaemon.state`):
 
     connecting -> connected -> reconnecting -> connecting -> ... -> stopped
 
-or `login_refused` (until this computer has a new login) and `version_blocked` (until it is upgraded).
+or `login_refused` (until this computer has a new login), `login_shared` (while another computer uses the same one) and
+`version_blocked` (until it is upgraded).
 
 A failed or dropped connection never raises out of `run()`: it connects again, with exponential backoff that a
 successful connect resets. Losing the connection ends that connection's tasks, but the sessions go on; only forwarding
@@ -130,6 +131,22 @@ LOGIN_REFUSED_CLOSE_CODE = 4401
 # relay the refused one again, in case the relay was wrong (one restored from an older copy, say).
 NEW_LOGIN_POLL_SECONDS = 5.0
 REFUSED_LOGIN_RETRY_SECONDS = 15 * 60.0
+LOGIN_REFUSED = (
+    "This computer was removed from its account, so the relay no longer accepts it. Run `afk-agents setup` to "
+    "add it again; this service then connects by itself."
+)
+
+# The relay closed this connection for a newer one with the same login. Soon after it began, that is another computer
+# that connects as fast as this one, and connecting again would only close that one. So this computer leaves the login to
+# it and looks again after a while, less and less often.
+REPLACED_CLOSE_CODE = 4000
+SHORT_CONNECTION_SECONDS = 60.0
+SHARED_LOGIN_RETRY_SECONDS = 5 * 60.0
+MAX_SHARED_LOGIN_RETRY_SECONDS = 60 * 60.0
+LOGIN_SHARED = (
+    "Another computer uses this computer's login, probably because one was copied from the other, and only one of them "
+    "can be connected. To use both, remove this computer in the app's Settings, then run `afk-agents setup` on each."
+)
 
 # A second Unix socket, separate from ObserveAdapter's hooks.sock: it lets
 # `afk-agents precheck` (cli.py) ask a running daemon how many sessions it
@@ -292,6 +309,7 @@ class CompanionDaemon:
         self.event_outbox = EventOutbox()
         self.heartbeats_sent = 0
         self._stop_event = asyncio.Event()
+        self._shared_login_retry = SHARED_LOGIN_RETRY_SECONDS
         self._backoff = config.reconnect_initial_delay
         # The relay's close code on the last connection, and whether a restart may still get a quick retry: the
         # new relay is usually up within a second, so the first retry after a 1012 (or 1001 from an older relay)
@@ -371,6 +389,7 @@ class CompanionDaemon:
             while not self._stop_event.is_set():
                 self.state = "connecting"
                 self.connect_attempts += 1
+                began = time.monotonic()
                 try:
                     await self._connect_and_serve()
                 # asyncio's own timeout is an OSError only from Python 3.11 on.
@@ -400,7 +419,13 @@ class CompanionDaemon:
                 if self._stop_event.is_set():
                     break
                 if self._last_close_code == LOGIN_REFUSED_CLOSE_CODE:
-                    await self._wait_for_a_new_login()
+                    await self._wait_for_a_new_login("login_refused", LOGIN_REFUSED, REFUSED_LOGIN_RETRY_SECONDS)
+                    continue
+                if time.monotonic() - began >= SHORT_CONNECTION_SECONDS:
+                    self._shared_login_retry = SHARED_LOGIN_RETRY_SECONDS
+                elif self._last_close_code == REPLACED_CLOSE_CODE:
+                    await self._wait_for_a_new_login("login_shared", LOGIN_SHARED, self._shared_login_retry)
+                    self._shared_login_retry = min(self._shared_login_retry * 2, MAX_SHARED_LOGIN_RETRY_SECONDS)
                     continue
                 self.state = "reconnecting"
                 if self._last_close_code in RESTART_CLOSE_CODES and self._quick_retry_available:
@@ -420,15 +445,12 @@ class CompanionDaemon:
             await self.codex_adapter.disconnect_all()
         self.state = "stopped"
 
-    async def _wait_for_a_new_login(self) -> None:
-        """Until setup stores another login, or it is time to try the refused one again. The relay counts refused
+    async def _wait_for_a_new_login(self, state: str, why: str, seconds: float) -> None:
+        """Until setup stores another login, or it is time to try this one again. The relay counts refused
         logins against this address, which the owner's other devices share, so it is left alone meanwhile."""
-        self.state = "login_refused"
-        logger.warning(
-            "This computer was removed from its account, so the relay no longer accepts it. Run `afk-agents setup` to "
-            "add it again; this service then connects by itself."
-        )
-        retry_at = time.monotonic() + REFUSED_LOGIN_RETRY_SECONDS
+        self.state = state
+        logger.warning(why)
+        retry_at = time.monotonic() + seconds
         read_at: Optional[int] = None
         while not self._stop_event.is_set() and time.monotonic() < retry_at:
             # Only a file that changed is read: on a Mac each read runs the Keychain's tool several times.
