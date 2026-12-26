@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -1280,3 +1281,33 @@ def test_a_staged_file_in_a_repository_without_commits_has_a_diff(tmp_path):
     diff = get_diff(str(tmp_path), "first.txt").diff
 
     assert diff is not None and "+hello" in diff
+
+
+def test_a_switch_that_takes_too_long_leaves_the_repository_usable(repo, monkeypatch):
+    """A killed git leaves its lock behind, and then every later commit fails."""
+    (repo / ".gitattributes").write_text("*.big filter=slow\n")
+    for text, branch in (("one", None), ("two", "other")):
+        if branch:
+            _git(repo, "switch", "-q", "-c", branch)
+        for i in range(3):
+            (repo / f"{i}.big").write_text(text)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", text)
+    _git(repo, "switch", "-q", "-")
+    _git(repo, "config", "filter.slow.smudge", "sleep 1; cat")
+    monkeypatch.setattr(git_status, "SWITCH_TIMEOUT_SECONDS", 0.5)
+
+    result = switch_branch(str(repo), "other")
+
+    assert (result.ok, result.reason) == (False, "timed_out")
+    assert not (repo / ".git" / "index.lock").exists()
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "still works")
+
+
+def test_a_git_that_does_not_leave_when_asked_is_ended(repo, monkeypatch):
+    _git(repo, "config", "alias.stubborn", "!trap '' TERM; exec sleep 30")
+    monkeypatch.setattr(git_status, "_STOP_SECONDS", 0.2)
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        git_status._run_git(str(repo), "stubborn", timeout=0.2)
+    assert time.monotonic() - started < 5

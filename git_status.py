@@ -46,6 +46,10 @@ _NON_GIT_SKIPPED_NAMES = frozenset(
 )
 
 
+# How long git gets to leave after its time is up.
+_STOP_SECONDS = 5
+
+
 class GitFailed(OSError):
     """Git could not do what it was asked, so what it printed says nothing about the repository."""
 
@@ -53,20 +57,36 @@ class GitFailed(OSError):
 def _run_git(cwd: str, *args: str, timeout: float = 10) -> subprocess.CompletedProcess:
     """Runs git in `cwd`. Raises `subprocess.TimeoutExpired`, or `OSError` when the folder is gone.
 
+    When its time is up git is asked to stop, not killed: a killed git leaves its `index.lock` behind, and every later
+    commit in the repository fails on it until someone deletes the file.
+
     `status` and `diff` normally save what they learn about the files, which holds the index lock for a moment: a
     commit the agent or the user makes just then fails with "index.lock: File exists". The two settings keep these
     reads from taking it.
 
     Output is decoded with `errors="replace"`: a diff carries a file's own bytes, which need not be UTF-8."""
-    return subprocess.run(
+    with subprocess.Popen(
         ["git", "-c", "diff.autoRefreshIndex=false", *args],
         cwd=cwd,
         env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         errors="replace",
-        timeout=timeout,
-    )
+    ) as git:
+        try:
+            stdout, stderr = git.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            git.terminate()
+            try:
+                git.wait(timeout=_STOP_SECONDS)
+            except subprocess.TimeoutExpired:
+                git.kill()
+            raise
+        except BaseException:
+            git.kill()
+            raise
+    return subprocess.CompletedProcess(git.args, git.returncode, stdout, stderr)
 
 
 def _is_git_repo(cwd: str) -> bool:
