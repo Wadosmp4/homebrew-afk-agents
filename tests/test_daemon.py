@@ -858,6 +858,13 @@ async def test_count_active_sessions_counts_only_active_true_across_adapters(tmp
     assert await daemon._count_active_sessions() == 2
 
 
+def test_the_watcher_knows_which_sessions_this_daemon_has_run(tmp_path):
+    config = CompanionConfig(relay_url="ws://127.0.0.1:1/ws/companion", device_token="t")
+    daemon = CompanionDaemon(config, config_path=str(tmp_path / "session_registry.db"))
+
+    assert daemon.observe_adapter.session_registry_path == daemon.session_registry_path
+
+
 @pytest.mark.asyncio
 async def test_a_status_socket_start_failure_still_tears_down_observe_adapter(tmp_path, monkeypatch):
     """run() must reach its cleanup when the status socket cannot be opened (no permission, say, or a second daemon on

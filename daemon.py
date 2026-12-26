@@ -253,6 +253,7 @@ class CompanionDaemon:
             required_entrypoints=frozenset(config.observe_entrypoints),
             auto_approve=config.observe_auto_approve,
             permission_rules_path=self.permission_rules_path,
+            session_registry_path=session_registry_path or self.config_path,
         )
         self.codex_adapter = codex_adapter or CodexAdapter()
         # Lookups go through this list, in this order. The named attributes stay for what only one adapter can do.

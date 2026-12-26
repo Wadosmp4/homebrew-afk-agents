@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 import time
 from collections.abc import AsyncIterator, Sequence
@@ -30,7 +31,7 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from .. import auto_approve as approval_policy
-from .. import permission_rules, private_files
+from .. import permission_rules, private_files, session_registry
 from ..history import is_machine_text, parse_time
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
@@ -68,7 +69,8 @@ DEFAULT_STALE_AFTER_SECONDS = 6 * 3600  # only watch transcripts touched recentl
 # ~/.claude/projects is shared by every Claude Code client on the computer, so the user chooses which clients' sessions
 # they want to see. Each transcript line names the client that wrote it (`entrypoint`), and a session counts once one of
 # its lines names a chosen one. None chosen means no filter.
-KNOWN_ENTRYPOINTS = ("claude-desktop", "claude-vscode", "sdk-py", "sdk-ts")
+# "cli" is `claude` in a terminal.
+KNOWN_ENTRYPOINTS = ("claude-desktop", "claude-vscode", "cli", "sdk-py", "sdk-ts")
 # The client comes after the message in a line, so a first message with pictures puts it megabytes into the file.
 _ENTRYPOINT_SCAN_BYTES = 65536
 _ENTRYPOINT_SCAN_BLOCKS = 512
@@ -140,10 +142,13 @@ class ObserveAdapter:
         codex_sessions_dir: Optional[str] = None,
         permission_rules_path: Optional[str] = None,
         stale_check_interval: float = DEFAULT_STALE_CHECK_INTERVAL,
+        session_registry_path: Optional[str] = None,
     ):
         self.projects_dir = Path(projects_dir or DEFAULT_PROJECTS_DIR)
         # Where "always allow in this project" rules are kept; None turns rule matching off.
         self.permission_rules_path = permission_rules_path
+        # Which sessions this companion has run itself. Those are never watched; None knows of none.
+        self.session_registry_path = session_registry_path
         self.codex_sessions_dir = Path(codex_sessions_dir or DEFAULT_CODEX_SESSIONS_DIR)
         self.socket_path = socket_path or DEFAULT_SOCKET_PATH
         self._watch_poll_interval = watch_poll_interval
@@ -490,6 +495,14 @@ class ObserveAdapter:
 
     def _check_transcript_eligibility(self, path: Path, agent: str = "claude") -> Optional[str]:
         """None when this transcript is to be watched, else why not. Blocking."""
+        if agent == "claude" and self.session_registry_path is not None:
+            # Watched, it would show on the phone as a session of another app, which takes no messages, and a message
+            # from the phone is what brings it back after a restart.
+            try:
+                if session_registry.get_session(path.stem, self.session_registry_path) is not None:
+                    return "own"
+            except (sqlite3.Error, OSError):
+                return _NOT_YET_KNOWN
         # Only Claude Code names the client in its transcripts, so the filter leaves Codex alone.
         if agent == "claude" and self._required_entrypoints:
             verdict = _entrypoint_verdict(path, self._required_entrypoints)

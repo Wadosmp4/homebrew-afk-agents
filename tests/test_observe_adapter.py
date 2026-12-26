@@ -11,8 +11,10 @@ from datetime import datetime
 
 import pytest
 
+from companion import session_registry
 from companion.adapters.observe_adapter import (
     _ENTRYPOINT_SCAN_BYTES,
+    KNOWN_ENTRYPOINTS,
     ObserveAdapter,
     _entrypoint_verdict,
 )
@@ -1846,6 +1848,40 @@ async def test_the_log_says_once_that_sessions_are_left_out_and_names_no_old_one
             await adapter.stop()
     assert len([r for r in caplog.records if "not shown" in r.getMessage()]) == 1
     assert "old-" not in caplog.text
+
+
+@pytest.mark.parametrize("chosen", [frozenset(), frozenset({"sdk-py"})])
+async def test_a_session_this_companion_has_run_itself_is_never_watched(tmp_path, chosen):
+    """After a restart nothing but the registry tells that it is one. Watched, it would take no more messages from the
+    phone, and a message is what brings it back."""
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    registry = str(tmp_path / "registry.db")
+    session_registry.upsert_session("ours", cwd="/repo", model=None, permission_mode=None, path=registry)
+    for name in ("ours", "of-a-script"):
+        _write_line(folder / f"{name}.jsonl", _said("hi", entrypoint="sdk-py"))
+    adapter = await _running_adapter(tmp_path, required_entrypoints=chosen, session_registry_path=registry)
+    try:
+        await _wait_until(lambda: "of-a-script" in adapter.discover_sessions())
+        _write_line(folder / "ours.jsonl", _said("more", entrypoint="sdk-py"))
+        await asyncio.sleep(FAST_POLL * 10)
+        assert adapter.discover_sessions() == ["of-a-script"]
+    finally:
+        await adapter.stop()
+
+
+async def test_sessions_in_a_terminal_can_be_chosen_alone(tmp_path):
+    assert "cli" in KNOWN_ENTRYPOINTS
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    for client in ("cli", "claude-desktop"):
+        _write_line(folder / f"{client}.jsonl", _said("hi", entrypoint=client))
+    adapter = await _running_adapter(tmp_path, required_entrypoints=frozenset({"cli"}))
+    try:
+        await asyncio.sleep(FAST_POLL * 10)
+        assert adapter.discover_sessions() == ["cli"]
+    finally:
+        await adapter.stop()
 
 
 @pytest.mark.parametrize("client, watched", [("claude-desktop", True), ("claude-vscode", False)])
