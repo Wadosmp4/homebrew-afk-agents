@@ -19,6 +19,8 @@ ACTION_KINDS = {
     "read_session_history", "set_observe_entrypoints", "set_auto_approve_settings", "set_cli_settings",
     "set_active_account", "set_active_codex_account", "compose_digest", "get_sessions_activity",
     "set_personal_account_token", "set_personal_codex_account_token", "fetch_file",
+    "list_agent_accounts", "add_agent_account", "rename_agent_account", "remove_agent_account",
+    "set_offer_accounts_at_limit",
 }
 SESSION_ACTION_KINDS = {
     "send_message", "interrupt", "compact", "end_session", "respond_to_permission", "resolve_agent_limit_offer",

@@ -19,7 +19,6 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from . import history, login_identity, session_registry
-from .account_state import why_not
 from .actions.sessions import accept_message
 from .agent_accounts import CLAUDE, FOLDER, OWN, AgentAccount
 from .login_identity import Login
@@ -33,8 +32,6 @@ SENDING_KINDS = frozenset({"send_message", "compact"})
 GO_ON = "Go on"
 NOT_NOW = "Not now"
 _TOOL = "AskUserQuestion"
-
-ACCOUNT_REMOVED = "The account of this chat was removed from this computer. Add it again to go on."
 
 
 @dataclass(frozen=True)
@@ -90,9 +87,11 @@ class LoginGate:
         async with self._lock(session_id):
             saved = await self._saved(session_id)
             now = await self._standing(session_id, saved)
-            why = await self._why_not(now.account)
-            if why is not None:
-                await self._ctx.report_cannot_go_on(ws, session_id, action, why)
+            # Before every message, because Claude Code goes on in an open session with whoever the account's folder is
+            # signed in as at that moment.
+            refusal = await self._ctx.accounts.refusal(now.account)
+            if refusal is not None:
+                await self._ctx.report_cannot_go_on(ws, session_id, action, refusal)
                 return True
             now = await self._move_to(session_id, saved, now)
             question = self._open.get(session_id)
@@ -203,19 +202,6 @@ class LoginGate:
         if owner is not None:
             self._ran_on[session_id] = owner
         return owner
-
-    async def _why_not(self, account: Optional[AgentAccount]) -> Optional[str]:
-        """Why nothing can be sent on this account now. Asked before every message, because Claude Code goes on in an
-        open session with whoever the folder is signed in as at that moment."""
-        if account is None:
-            return ACCOUNT_REMOVED
-        if account.kind != FOLDER:
-            return None
-        accounts = self._ctx.accounts
-        login = await asyncio.to_thread(accounts.login, account)
-        if login is None or (account.login is not None and not account.login.same_as(login)):
-            accounts.forget_state(account.id)
-        return why_not(account, await accounts.state(account))
 
     async def _move_to(self, session_id: str, saved: Optional[SessionRecord], now: _Standing) -> _Standing:
         """Moves a session of the computer's login to the added account that `_standing` found for it. One at work

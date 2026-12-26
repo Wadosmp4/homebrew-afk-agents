@@ -8,6 +8,7 @@ Only ids, the address and the organization's name are read here, never a token.
 """
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -50,12 +51,16 @@ class Login:
         return (self.account_id, self.organization_id) == (other.account_id, other.organization_id)
 
     @property
+    def company(self) -> Optional[str]:
+        """The organization's name when it says something: the one of a private account only repeats its address."""
+        if self.organization and self.address and self.address in self.organization:
+            return None
+        return self.organization
+
+    @property
     def name(self) -> Optional[str]:
         """What a person knows it by, or None."""
-        # The organization of a private account is named after its address.
-        if self.address and self.organization and self.address not in self.organization:
-            return f"{self.address} ({self.organization})"
-        return self.address
+        return f"{self.address} ({self.company})" if self.address and self.company else self.address
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))
@@ -123,13 +128,15 @@ def current_login(session_env: Mapping[str, str]) -> Optional[Login]:
         return None
 
 
-def owner_of_chat(transcript: Union[str, Path]) -> Optional[Login]:
+def owner_of_chat(transcript: Union[str, Path], *, first_bytes: Optional[int] = None) -> Optional[Login]:
     """The account that started this chat, without its address. None when the transcript does not say, as one from an
-    older Claude Code. Reads the whole file: call it from a thread, and once for a chat."""
+    older Claude Code. Reads the whole file, unless only the start is asked for: call it from a thread, and once for a
+    chat."""
     owner: Optional[Login] = None
     try:
         with open(transcript, "rb") as f:
-            for line in f:
+            lines = f if first_bytes is None else io.BytesIO(f.read(first_bytes))
+            for line in lines:
                 # Parsed only when it can be one: a transcript can hold many megabytes of messages.
                 if b'"session-owner"' not in line:
                     continue

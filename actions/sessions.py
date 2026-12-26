@@ -18,7 +18,8 @@ from ..adapters.events import Event
 from ..agent_accounts import CLAUDE, AgentAccount
 from ..attachments import IncomingFile, message_echo
 
-from ..session_accounts import AccountUnusable, ClaudeRun, digest_args
+from .common import requester_of
+from ..session_accounts import GONE, AccountUnusable, ClaudeRun, digest_args
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,9 @@ async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action
         # Not the action itself: it names the user's folders.
         logger.exception("start_session failed for agent %r", agent)
         reason = await asyncio.to_thread(_start_failure_reason, exc, agent, action.get("cwd"))
-        await _report_start_failed(ctx, ws, action, request_id, reason)
+        await _report_start_failed(
+            ctx, ws, action, request_id, reason, code=exc.code if isinstance(exc, AccountUnusable) else None
+        )
 
 
 # Which account a session is to run on. A phone that knows accounts always sends it, with BY_PROJECT for a folder that was
@@ -85,7 +88,7 @@ async def _asked_account(ctx, agent: str, action: dict[str, Any]) -> AgentAccoun
         return await asyncio.to_thread(ctx.accounts.for_project, action.get("cwd"), agent)
     account = await asyncio.to_thread(ctx.accounts.get, asked) if isinstance(asked, str) else None
     if account is None or account.agent != agent:
-        raise AccountUnusable("That account is no longer on this computer.")
+        raise AccountUnusable("That account is no longer on this computer.", GONE)
     return account
 
 
@@ -108,7 +111,12 @@ def _start_failure_reason(exc: Exception, agent: str, cwd: Any) -> str:
 
 
 async def _report_start_failed(
-    ctx, ws: "websockets.WebSocketClientProtocol", action: dict[str, Any], request_id: Optional[str], reason: str
+    ctx,
+    ws: "websockets.WebSocketClientProtocol",
+    action: dict[str, Any],
+    request_id: Optional[str],
+    reason: str,
+    code: Optional[str] = None,
 ) -> None:
     """Tells the relay, which gives a free account its start back, and the phone that asked, which would otherwise wait
     for a session that is not coming. A start with no request id has nothing either of them could match."""
@@ -125,12 +133,9 @@ async def _report_start_failed(
         event_id=0,
         type="session_start_failed",
         timestamp=datetime.now(timezone.utc).isoformat(),
-        data={"client_request_id": request_id, "reason": reason},
+        data={"client_request_id": request_id, "reason": reason, **({"code": code} if code else {})},
     ).to_dict()
-    requester = action.get("requester_device_id")
-    if isinstance(requester, str) and requester:
-        # The relay takes this field off before delivering.
-        event["target_device_id"] = requester
+    event.update(requester_of(action))
     await ws.send(json.dumps({"token": token, "type": "event", "event": event}))
 
 

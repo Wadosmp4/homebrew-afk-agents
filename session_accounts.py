@@ -9,14 +9,14 @@ import asyncio
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
 from typing import Any, Optional
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, project_key_for_directory
 
-from . import account_folders, account_state, login_identity, session_registry
+from . import account_folders, account_state, history, login_identity, session_registry
 from .account_state import AccountChecks, AccountState
 from .agent_accounts import (
     CLAUDE,
@@ -33,10 +33,13 @@ from .agent_accounts import (
     agent_of,
 )
 from .login_identity import OTHER_LOGIN_KEYS, Login
+from .plan_state import PRO
 from .session_registry import SessionRecord
 
 logger = logging.getLogger(__name__)
 
+# Where a chat's owner stands: with the first message at the latest.
+_OWNER_BYTES = 256 * 1024
 # How long an answer about an account is good for before a start. The login itself is looked at before every message.
 STATE_SECONDS = 60.0
 # How long the first start of a company's account waits for the company's settings.
@@ -48,8 +51,22 @@ _COMPANY_PLANS = frozenset({"team", "enterprise"})
 _ASKED_ALREADY = {"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"}
 
 
+# Settings of agent_accounts.AccountStore.
+_PLAN = "plan"
+_OFFER_AT_LIMIT = "offer_at_limit"
+
+NEEDS_PRO = "pro"
+GONE = "removed"
+PRO_ONLY = "Several accounts are part of Pro."
+
+
 class AccountUnusable(Exception):
-    """A session cannot run on this account now. The text is for the person."""
+    """A session cannot run on this account now. The text is for the person; `code` lets the phone offer what helps:
+    NEEDS_PRO, GONE, or one of account_state's."""
+
+    def __init__(self, text: str, code: str = account_state.UNKNOWN) -> None:
+        super().__init__(text)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -137,6 +154,40 @@ class SessionAccounts:
             saved = await asyncio.to_thread(session_registry.get_session, session_id, self._ctx.session_registry_path)
         return await asyncio.to_thread(self.of_row, saved)
 
+    async def of_past_sessions(self, session_ids: list[str]) -> dict[str, str]:
+        """The account of each session that is known: by its row, or by who the chat says it belongs to. Nothing on a
+        computer without added accounts, where there is nothing to tell apart."""
+        if not session_ids or not await asyncio.to_thread(self.store.added):
+            return {}
+        async with self._ctx._session_registry_lock:
+            rows = await asyncio.to_thread(
+                session_registry.list_known_sessions, path=self._ctx.session_registry_path
+            )
+        known = {row.session_id: row.account for row in rows if row.account is not None}
+
+        def look() -> dict[str, str]:
+            found = {}
+            for session_id in session_ids:
+                account = known.get(session_id) or self._by_owner(session_id)
+                if account is not None:
+                    found[session_id] = account
+            return found
+
+        return await asyncio.to_thread(look)
+
+    def _by_owner(self, session_id: str) -> Optional[str]:
+        transcript = history.find_transcript(session_id, str(self._ctx.observe_adapter.projects_dir))
+        # Its first lines say so. Reading a list of long chats to the end would keep the phone waiting.
+        owner = login_identity.owner_of_chat(transcript, first_bytes=_OWNER_BYTES) if transcript is not None else None
+        if owner is None:
+            return None
+        added = self.with_login(owner)
+        if added is not None:
+            return added.id
+        own = self.own(CLAUDE)
+        login = self.login(own)
+        return own.id if login is not None and login.same_as(owner) else None
+
     def with_login(self, login: Login, agent: str = CLAUDE) -> Optional[AgentAccount]:
         """The added account that belongs to this login."""
         return next((a for a in self.store.added(agent) if a.login is not None and a.login.same_as(login)), None)
@@ -173,6 +224,9 @@ class SessionAccounts:
             return known[1]
         state = await self.checks.look(account)
         self._states.pop(account.id, None)
+        twin = await asyncio.to_thread(self._twin, account, state) if state.usable and not account.used else None
+        if twin is not None:
+            return replace(state, status=account_state.TWIN, twin=twin.name)
         if state.usable:
             self._states[account.id] = (monotonic(), state)
         if state.usable and state.login is not None and state.login != account.login:
@@ -181,6 +235,39 @@ class SessionAccounts:
 
     def forget_state(self, account_id: str) -> None:
         self._states.pop(account_id, None)
+
+    async def refusal(self, account: Optional[AgentAccount]) -> Optional[AccountUnusable]:
+        """Why nothing may run on this account now, None when it may. None for `account` is one that was removed."""
+        if account is None:
+            return AccountUnusable("The account of this chat was removed from this computer. Add it again to go on.", GONE)
+        if account.kind != FOLDER:
+            return None
+        if not await asyncio.to_thread(self.included):
+            return AccountUnusable(PRO_ONLY, NEEDS_PRO)
+        login = await asyncio.to_thread(self.login, account)
+        if login is None or (account.login is not None and not account.login.same_as(login)):
+            self.forget_state(account.id)
+        state = await self.state(account)
+        reason = account_state.why_not(account, state)
+        return AccountUnusable(reason, state.status) if reason is not None else None
+
+    # -- the plan, and whether the card at a limit offers other accounts ----------------------------------------------
+
+    def included(self) -> bool:
+        """Whether added accounts are part of the plan. The relay cannot tell which account an action is about, so this
+        is kept here. After a restart the last plan counts until the relay has said it again."""
+        return (self._ctx.plan_state.tier or self.store.setting(_PLAN)) == PRO
+
+    def note_plan(self) -> None:
+        tier = self._ctx.plan_state.tier
+        if tier is not None and tier != self.store.setting(_PLAN):
+            self.store.set_setting(_PLAN, tier)
+
+    def offers_at_limit(self) -> bool:
+        return self.store.setting(_OFFER_AT_LIMIT) == "on"
+
+    def set_offers_at_limit(self, on: bool) -> None:
+        self.store.set_setting(_OFFER_AT_LIMIT, "on" if on else "off")
 
     async def prepare(self, account: AgentAccount) -> None:
         """Makes sure a session can run on this account now, or raises AccountUnusable with the reason."""
@@ -199,7 +286,8 @@ class SessionAccounts:
         if problem is not None:
             self.forget_state(account.id)
             raise AccountUnusable(
-                account_state.why_not(account, AccountState(account_state.FOLDER, problem=problem))
+                account_state.why_not(account, AccountState(account_state.FOLDER, problem=problem)) or "",
+                account_state.FOLDER,
             )
 
     async def start(self, account: AgentAccount, session_id: str, cwd: Optional[str]) -> SessionStart:
@@ -218,6 +306,33 @@ class SessionAccounts:
             await asyncio.to_thread(account_folders.write_tools, account, session_id, cwd),
         )
 
+    async def make_folder(self, account: AgentAccount) -> None:
+        await asyncio.to_thread(account_folders.prepare, account)
+
+    async def works(self, account: AgentAccount) -> bool:
+        """Whether a session of it has something under way."""
+        return any(self._ctx.open_turns.is_open(session_id) for session_id in await self._open_sessions(account))
+
+    async def remove(self, account: AgentAccount) -> bool:
+        """Signs an added account out and forgets it. Its sessions stay where they are. False when it could not be
+        signed out: forgotten all the same, it would leave a login behind that nothing shows."""
+        for session_id in await self._open_sessions(account):
+            await self._ctx.sdk_adapter.let_go_if_idle(session_id)
+        self.forget_state(account.id)
+        if not await self.checks.sign_out(account):
+            return False
+        await asyncio.to_thread(self.store.remove, account.id)
+        await asyncio.to_thread(account_folders.remove_tools, account)
+        return True
+
+    async def _open_sessions(self, account: AgentAccount) -> list[str]:
+        async with self._ctx._session_registry_lock:
+            rows = await asyncio.to_thread(
+                session_registry.list_known_sessions, status="active", path=self._ctx.session_registry_path
+            )
+        open_now = set(self._ctx.sdk_adapter.discover_sessions())
+        return [row.session_id for row in rows if row.account == account.id and row.session_id in open_now]
+
     async def note_used(self, account: AgentAccount) -> None:
         """A session runs on it, so from now on it belongs to the login it has."""
         if account.kind == FOLDER and not account.used:
@@ -225,10 +340,20 @@ class SessionAccounts:
 
     # ------------------------------------------------------------------------------------------------------------------
 
+    def _twin(self, account: AgentAccount, state: AccountState) -> Optional[AgentAccount]:
+        """The account added before this one that it is signed in as. Most likely the browser was still signed in to
+        it."""
+        for other in self.store.added(account.agent):
+            if other.id == account.id:
+                return None
+            if state.login is not None and other.login is not None and other.login.same_as(state.login):
+                return other
+        return None
+
     async def _require(self, account: AgentAccount) -> None:
-        reason = account_state.why_not(account, await self.state(account))
-        if reason is not None:
-            raise AccountUnusable(reason)
+        refusal = await self.refusal(account)
+        if refusal is not None:
+            raise refusal
 
     async def _note_login(self, account: AgentAccount, login: Login) -> None:
         same = await asyncio.to_thread(self.store.note_login, account.id, login)

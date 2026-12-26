@@ -34,6 +34,8 @@ NEW = "new"
 SIGNED_OUT = "signed_out"
 # Signed in as somebody else than the account its sessions belong to.
 OTHER_LOGIN = "other_login"
+# Not used yet, and signed in as an account that was added before.
+TWIN = "twin"
 # A key set for the computer is used in place of the login.
 KEY = "key"
 # See FolderProblem.
@@ -54,6 +56,8 @@ class AccountState:
     # When this sign-in ends, as the program writes it.
     ends_at: Optional[str] = None
     problem: Optional[FolderProblem] = None
+    # The name of the account it is the same as.
+    twin: Optional[str] = None
 
     @property
     def usable(self) -> bool:
@@ -72,6 +76,8 @@ def why_not(account: AgentAccount, state: AccountState) -> Optional[str]:
         now = (state.login.name if state.login else None) or "somebody else"
         before = (account.login.name if account.login else None) or "the account it was added with"
         return f"{name} belongs to {before} but is signed in as {now}. Sign in to it again on your computer as {before}."
+    if state.status == TWIN:
+        return f"{name} is signed in as the same account as \u201c{state.twin}\u201d. Sign in with the other one, or remove it."
     if state.status == KEY:
         return f"{name} cannot be used: a key in {program}'s settings on your computer takes the place of its sign-in."
     if state.status == PROGRAM_MISSING:

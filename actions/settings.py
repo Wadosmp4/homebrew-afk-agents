@@ -201,6 +201,7 @@ async def handle_set_active_account(
     ctx.config.active_account = active_account
     await _save(ctx, "active_account")
     await handle_get_account_settings(ctx, ws)
+    ctx.accounts_view.changed()
 
 
 async def handle_clear_personal_account_token(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
@@ -211,6 +212,7 @@ async def handle_clear_personal_account_token(ctx, ws: "websockets.WebSocketClie
         ctx.config.active_account = "vscode"
     await _save(ctx, "personal_oauth_token", "active_account")
     await handle_get_account_settings(ctx, ws)
+    ctx.accounts_view.changed()
 
 
 async def handle_set_active_codex_account(
@@ -238,6 +240,7 @@ async def handle_set_active_codex_account(
     ctx.config.codex_active_account = codex_active_account
     await _save(ctx, "codex_active_account")
     await handle_get_account_settings(ctx, ws)
+    ctx.accounts_view.changed()
 
 
 async def handle_clear_personal_codex_account_token(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
@@ -247,6 +250,7 @@ async def handle_clear_personal_codex_account_token(ctx, ws: "websockets.WebSock
         ctx.config.codex_active_account = "vscode"
     await _save(ctx, "codex_personal_api_key", "codex_active_account")
     await handle_get_account_settings(ctx, ws)
+    ctx.accounts_view.changed()
 
 
 async def handle_list_permission_rules(ctx, ws: "websockets.WebSocketClientProtocol") -> None:

@@ -189,6 +189,23 @@ class AccountStore:
                 (project, agent, account_id),
             )
 
+    # -- what else has to outlive a restart, and a new pairing of this computer -----------------------------------
+
+    def setting(self, name: str) -> Optional[str]:
+        if not os.path.exists(self.path):
+            return None
+        with self._db() as conn:
+            row = conn.execute("SELECT value FROM agent_account_settings WHERE name = ?", (name,)).fetchone()
+        return row[0] if row is not None else None
+
+    def set_setting(self, name: str, value: str) -> None:
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO agent_account_settings VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+                (name, value),
+            )
+
     # ----------------------------------------------------------------------------------------------------------------
 
     def _account(self, row: tuple) -> Optional[AgentAccount]:
@@ -241,6 +258,9 @@ class AccountStore:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS agent_account_choices (project TEXT NOT NULL, agent TEXT NOT NULL, "
                 "account_id TEXT NOT NULL, PRIMARY KEY (project, agent))"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS agent_account_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
             # The statements above have begun a transaction of their own in older Pythons.
             conn.commit()

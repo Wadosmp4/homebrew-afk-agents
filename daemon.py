@@ -51,6 +51,7 @@ from .keyring import Keyring
 from .login_path import LoginPath
 from .open_turns import OpenTurn, OpenTurns
 from .sealed_link import SealedLink
+from .actions import accounts as account_actions
 from .actions import attachments as attachment_actions
 from .actions import files_git, merge_handlers
 from .actions import projects as project_actions
@@ -65,7 +66,8 @@ from .adapters.events import TRANSIENT_EVENT_TYPES, Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
 from .agent_accounts import CLAUDE, SECRET, AgentAccount
-from .login_gate import ACCOUNT_REMOVED, SENDING_KINDS, LoginGate
+from .login_gate import SENDING_KINDS, LoginGate
+from .accounts_view import AccountsView
 from .session_accounts import AccountUnusable, ClaudeRun, SessionAccounts
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
 from .event_outbox import EventOutbox
@@ -116,7 +118,11 @@ COMPANION_VERSION = _companion_version()
 # "plan": this companion applies the relay's plan to past-session history (plan_state.py).
 # "large_messages": it takes whatever the relay passes on (RELAY_MESSAGE_MAX_BYTES). To one that does not say so a phone sends
 # at most 2 MiB.
-COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "plan", "e2ee", "large_messages")
+# "agent_accounts": it takes the account of a new session and lists the accounts (accounts_view.py). One that does not say
+# so would ignore the account and start on its own login.
+COMPANION_CAPABILITIES = (
+    "permission_rules", "attachments", "find_folders", "plan", "e2ee", "large_messages", "agent_accounts"
+)
 # How often to see whether the event key is due for renewal.
 KEY_ROTATION_CHECK_SECONDS = 60 * 60
 
@@ -363,8 +369,9 @@ class CompanionDaemon:
         self._resume_locks: dict[str, asyncio.Lock] = {}
         self.accounts = SessionAccounts(self)
         self.login_gate = LoginGate(self)
-        # session_id -> why it cannot go on, as a sentence for the person, from the attempt to the answer to the phone.
-        self._cannot_go_on: dict[str, str] = {}
+        self.accounts_view = AccountsView(self)
+        # session_id -> why it cannot go on, from the attempt to the answer to the phone.
+        self._cannot_go_on: dict[str, AccountUnusable] = {}
         # The connection being served, or None between connections. AgentLimitCoordinator starts a session from a place
         # that has no `ws` at hand.
         self._active_ws: Optional["websockets.WebSocketClientProtocol"] = None
@@ -704,8 +711,10 @@ class CompanionDaemon:
                     logger.warning("the relay refused a message: %s", str(message.get("detail"))[:64])
                 elif kind == "plan":
                     # Applied here, in arrival order, so an action read after it already sees the new plan.
+                    before = self.plan_state.tier
                     if self.plan_state.update(message):
                         logger.info("plan from relay: %s", self.plan_state.describe())
+                    await self.accounts_view.note_plan(before)
         finally:
             await router.close()
             # The phone offers again after a reconnect; its offer finds the bytes already on disk. Downloads
@@ -754,7 +763,11 @@ class CompanionDaemon:
 
     def _build_action_handlers(self) -> dict[str, Callable[["websockets.WebSocketClientProtocol", dict], Awaitable[None]]]:
         handlers = merge_handlers(
-            session_actions.ACTIONS, settings_actions.ACTIONS, project_actions.ACTIONS, attachment_actions.ACTIONS
+            session_actions.ACTIONS,
+            settings_actions.ACTIONS,
+            project_actions.ACTIONS,
+            attachment_actions.ACTIONS,
+            account_actions.ACTIONS,
         )
         bound = {kind: functools.partial(handler, self) for kind, handler in handlers.items()}
         # Registered last so no module's entry can replace a refusal.
@@ -948,19 +961,23 @@ class CompanionDaemon:
         await self._send_direct_event(ws, session_id, "session_unavailable", transient=True)
 
     async def report_cannot_go_on(
-        self, ws: "websockets.WebSocketClientProtocol", session_id: str, action: dict[str, Any], why: str
+        self,
+        ws: "websockets.WebSocketClientProtocol",
+        session_id: str,
+        action: dict[str, Any],
+        why: AccountUnusable,
     ) -> None:
         """This session cannot go on now, for a reason the person can do something about. Its conversation is still
         there, so it is not reported as lost. A message is confirmed first, or the phone would send it again and
         again."""
-        told = why
+        told = str(why)
         if action.get("kind") == "send_message":
             message, _ = await session_actions.accept_message(self, session_id, action)
             if message is not None:
                 message.note_delivered(self)
                 await self.tell_of_session(ws, session_id, "user_message", **message.echo())
             told = f"Your message was not sent. {told}"
-        await self.tell_of_session(ws, session_id, "error", message=told)
+        await self.tell_of_session(ws, session_id, "error", message=told, code=why.code)
 
     def _connection_for(self, ws: Any) -> Any:
         """The connection to use now for something that began on `ws`: the one that replaced it, or None between two."""
@@ -1116,6 +1133,14 @@ class CompanionDaemon:
             for record in known
             if record.session_id not in live_sdk_session_ids
         )
+        try:
+            accounts = await self.accounts.of_past_sessions([session["session_id"] for session in sessions])
+        except (sqlite3.Error, OSError):
+            logger.exception("could not tell which accounts the sessions run on")
+            accounts = {}
+        for session in sessions:
+            if session["session_id"] in accounts:
+                session["account_id"] = accounts[session["session_id"]]
         return sessions
 
     async def _count_active_sessions(self) -> int:
@@ -1193,8 +1218,10 @@ class CompanionDaemon:
         if saved is not None and saved.status == "ended":
             return None
         account = await self.login_gate.account_of(session_id, saved)
-        if account is None:
-            self._cannot_go_on[session_id] = ACCOUNT_REMOVED
+        refusal = await self.accounts.refusal(account)
+        if account is None or refusal is not None:
+            if refusal is not None:
+                self._cannot_go_on[session_id] = refusal
             return None
         cwd = await asyncio.to_thread(
             history.find_transcript_cwd, session_id, str(self.observe_adapter.projects_dir)
@@ -1217,11 +1244,13 @@ class CompanionDaemon:
             )
         except AccountUnusable as exc:
             logger.info("the account of session %r cannot be used now", session_id)
-            self._cannot_go_on[session_id] = str(exc)
+            self._cannot_go_on[session_id] = exc
             return None
         except SessionStartError as exc:
             logger.error("claude would not go on with session %r", session_id)
-            self._cannot_go_on[session_id] = f"Claude Code would not go on with this chat: {exc.said}"
+            self._cannot_go_on[session_id] = AccountUnusable(
+                f"Claude Code would not go on with this chat: {exc.said}"
+            )
             return None
         except Exception:
             logger.exception("failed to resume SDK-owned session %r", session_id)

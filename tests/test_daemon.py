@@ -1003,6 +1003,8 @@ class _FakePhone:
     """A real websocket to /ws/phone, standing in for the mobile app: it sends actions as the phone does and receives
     the companion's events as the phone would."""
 
+    # Sent by itself when something about the accounts changes. The tests of that take it in.
+    unasked: frozenset[str] = frozenset({"agent_accounts"})
     # Set by the companion_token fixture for the length of one test.
     default_device_id: "str | None" = None
 
@@ -1030,7 +1032,7 @@ class _FakePhone:
         async def _read():
             while True:
                 message = json.loads(await self._ws.recv())
-                if message.get("type") == "event":
+                if message.get("type") == "event" and message["event"]["type"] not in self.unasked:
                     return message["event"]
 
         return await asyncio.wait_for(_read(), timeout=timeout)

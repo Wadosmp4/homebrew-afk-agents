@@ -67,6 +67,8 @@ async def computer(relay, companion_token, tmp_path, login_file, monkeypatch):  
     monkeypatch.setattr("companion.account_state.Programs.claude", lambda self, *a: (str(script), (2, 1, 357)))
     monkeypatch.setattr(_FirstLook, "company_settings", None)
     monkeypatch.setattr(SessionAccounts, "_new_client", staticmethod(_FirstLook))
+    # The plan has tests of its own (test_actions_accounts.py).
+    monkeypatch.setattr(SessionAccounts, "included", lambda self: True)
     _app, port, _db = relay
     it = _Computer(port, companion_token, tmp_path, login_file)
     it.script = str(script)

@@ -34,6 +34,11 @@ def _redact_secrets(value: Any, secrets: tuple[str, ...]) -> Any:
     return value
 
 
+def requester_of(action: dict[str, Any]) -> dict[str, str]:
+    """For an answer that only the phone that asked needs: the relay delivers it there and takes the field off."""
+    requester = action.get("requester_device_id")
+    return {"target_device_id": requester} if isinstance(requester, str) and requester else {}
+
 
 _VALID_ACCOUNTS = frozenset({"vscode", "personal"})
 # Codex's own account-mode allowlist. Deliberately a distinct frozenset from

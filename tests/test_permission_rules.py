@@ -456,6 +456,7 @@ async def test_the_hello_carries_the_capability_and_the_requests_still_pending(s
     )
     assert daemon._hello()["capabilities"] == [
         "permission_rules", "attachments", "find_folders", "plan", "e2ee", "large_messages",
+        "agent_accounts",
     ]
     assert daemon._hello()["pending_request_ids"] == []
 

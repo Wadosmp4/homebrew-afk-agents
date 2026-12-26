@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Optional
@@ -21,6 +22,12 @@ async def handle_list_projects(ctx, ws: "websockets.WebSocketClientProtocol") ->
     """The project picker's list. It is about no session, so it goes out on a sentinel session id rather than through an
     adapter, which would need a connected one."""
     result = await asyncio.to_thread(projects.list_projects, None, ctx.recents_path)
+    choices = await asyncio.to_thread(ctx.accounts.store.choices)
+    for project in result:
+        # The account last chosen for it, by agent. Without one a phone takes the usual account.
+        chosen = {agent: id_ for (path, agent), id_ in choices.items() if path == os.path.realpath(project["path"])}
+        if chosen:
+            project["accounts"] = chosen
     event = {
         "session_id": "_projects",
         "event_id": 0,
@@ -62,6 +69,7 @@ async def handle_list_project_sessions(
     result = await asyncio.to_thread(history.list_project_sessions, cwd)
     cutoff = ctx.plan_state.history_cutoff()
     shown = result if cutoff is None else [s for s in result if not _before(s.last_modified_at, cutoff)]
+    accounts = await ctx.accounts.of_past_sessions([s.session_id for s in shown])
     event = {
         "session_id": f"_history_list:{cwd}",
         "event_id": 0,
@@ -70,7 +78,10 @@ async def handle_list_project_sessions(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "data": {
             "cwd": cwd,
-            "sessions": [asdict(s) for s in shown],
+            "sessions": [
+                {**asdict(s), **({"account_id": accounts[s.session_id]} if s.session_id in accounts else {})}
+                for s in shown
+            ],
             "withheld": len(shown) < len(result),
             "history_days": ctx.plan_state.history_days(),
         },
