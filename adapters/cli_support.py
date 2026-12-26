@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 # option.
 MIN_THOUGHT_SUMMARY_VERSION = (2, 1, 226)
 
+# The first Claude Code with the rule that a chat of another account can only be taken over as a copy. Older ones could
+# also keep the logins of two folders in one Keychain entry.
+MIN_ACCOUNTS_VERSION = (2, 1, 341)
+
 # Current models return empty thinking unless the CLI is asked for summaries. Passed as a plain option because the
 # SDK's own `thinking` setting would also pick the model's thinking mode.
 THOUGHT_SUMMARY_ARGS: Mapping[str, Optional[str]] = {"thinking-display": "summarized"}
@@ -81,6 +85,44 @@ def _read_version(cli: str, env: Mapping[str, str], cwd: Optional[str]) -> Optio
     if result.returncode != 0 or match is None:
         return None
     return tuple(int(part) for part in match.groups())
+
+
+class NewestClaude:
+    """Finds the newest `claude` on this computer for the sessions of an added account, which need a recent one. Those of
+    the computer's own login go on using the one they always did. Blocking: call it from a thread."""
+
+    def __init__(self) -> None:
+        # By the real file and its modification time, as for ThoughtSummarySupport.
+        self._versions: dict[tuple[str, int], tuple[int, ...]] = {}
+
+    def __call__(self, configured: Optional[str], env: Mapping[str, str]) -> Optional[tuple[str, tuple[int, ...]]]:
+        """(path, version), or None when there is none whose version can be read. A configured one is the person's
+        choice and the only one looked at."""
+        full_env = {**{k: v for k, v in os.environ.items() if k != "CLAUDECODE"}, **env}
+        if configured is not None:
+            paths = [_resolve_configured_cli(configured, full_env, None)]
+        else:
+            paths = [shutil.which("claude"), *(str(p) for p in _fallback_locations()), str(_bundled_cli())]
+        found = [(version, path) for path in dict.fromkeys(paths) if path and (version := self._version(path, full_env))]
+        if not found:
+            return None
+        # The first of equal ones: it is the one a person's own commands start.
+        version, path = max(found, key=lambda entry: entry[0])
+        return path, version
+
+    def _version(self, path: str, env: Mapping[str, str]) -> Optional[tuple[int, ...]]:
+        try:
+            real_path = os.path.realpath(path)
+            key = (real_path, os.stat(real_path).st_mtime_ns)
+            if key not in self._versions:
+                version = _read_version(path, env, None)
+                if version is None or version < MIN_ACCOUNTS_VERSION:
+                    # Not remembered, for the reasons ThoughtSummarySupport gives.
+                    return version
+                self._versions[key] = version
+            return self._versions[key]
+        except (OSError, subprocess.SubprocessError):
+            return None
 
 
 class ThoughtSummarySupport:

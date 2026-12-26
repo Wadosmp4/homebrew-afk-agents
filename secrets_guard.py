@@ -3,15 +3,20 @@
 Best effort: an agent with unrestricted shell access runs as the same user and can work around any of this."""
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 from typing import Any, Optional
 
+from . import agent_accounts
 from .session_registry import DEFAULT_SESSION_REGISTRY_PATH
 
 # The files in the config folder that hold credentials, with their journals and recovery copies. The attachments
 # folder beside them stays readable: it is how files sent from the phone reach a session.
 _SECRET_FILE_PREFIXES = ("session_registry.db", "config.json")
+# In the folder of an added account: the logins of both programs, and the files that hold them beside other things or
+# hold the keys of the person's tools. Any session could otherwise read the login of an account it does not run on.
+_ACCOUNT_SECRETS = (".credentials.json", "auth.json", ".claude.json", "afk-tools-*.json")
 _KEYCHAIN_SUBCOMMANDS = (
     "find-generic-password", "find-internet-password", "delete-generic-password", "dump-keychain", "export"
 )
@@ -27,6 +32,11 @@ _COMMAND_PATTERNS = [
     # Entering the folder, or naming its files by wildcard, reaches them without spelling a name.
     re.compile(r"\bcd\s+\S*\.config/afk-agents/?[\"']?\s*($|[;&|)])"),
     re.compile(r"\.config/afk-agents/[^\s/]*[*?\[{]"),
+    # The same for the accounts: by name, by wildcard, and by naming the folder itself, as `cd` or a search does. A skill
+    # deeper in the folder can be run as anywhere else.
+    re.compile(r"afk-agents/accounts/[^\s/]*/[^\s/]*(\.credentials|auth\.json|\.claude\.json|afk-tools-|[*?\[{])"),
+    re.compile(r"afk-agents/accounts/[^\s/]*[*?\[{]"),
+    re.compile(r"afk-agents/accounts(/[^\s/]*)?/?[\"']?\s*($|[;&|)])"),
 ]
 
 
@@ -45,6 +55,10 @@ def deny_rules(config_path: str = DEFAULT_SESSION_REGISTRY_PATH) -> list[str]:
     folder = "/".join(config_dir.split(os.sep)[-2:])
     rules += [f"Bash(cd *{folder})", f"Bash(cd *{folder}/)"]
     rules += [f"Bash(*{folder}/{first}*)" for first in sorted({name[0] for name in names})]
+    # By pattern, so that an account added while this session runs is covered as well.
+    accounts = agent_accounts.DEFAULT_ACCOUNTS_DIR
+    rules += [f"{tool}(/{accounts}/*/{name})" for tool in ("Read", "Edit") for name in _ACCOUNT_SECRETS]
+    rules += [f"Bash(*afk-agents/accounts/*{name.partition('*')[0]}*)" for name in _ACCOUNT_SECRETS]
     return rules
 
 
@@ -63,7 +77,17 @@ def touches_secrets(tool_name: str, tool_input: Optional[dict[str, Any]], cwd: O
     path = os.path.expanduser(path)
     config_dir = os.path.realpath(os.path.dirname(DEFAULT_SESSION_REGISTRY_PATH))
     resolved = os.path.realpath(path if os.path.isabs(path) else os.path.join(cwd or os.getcwd(), path))
+    if _holds_an_accounts_secret(resolved, tool_name):
+        return True
     if resolved == config_dir:
         # A search of the folder reads every file in it.
         return tool_name != "Read"
     return os.path.dirname(resolved) == config_dir and os.path.basename(resolved).startswith(_SECRET_FILE_PREFIXES)
+
+
+def _holds_an_accounts_secret(path: str, tool_name: str) -> bool:
+    accounts = os.path.realpath(agent_accounts.DEFAULT_ACCOUNTS_DIR)
+    if tool_name != "Read" and (path == accounts or os.path.dirname(path) == accounts):
+        return True  # a search of an account's folder, or of all of them, reads these too
+    folder, name = os.path.split(path)
+    return os.path.dirname(folder) == accounts and any(fnmatch.fnmatch(name, secret) for secret in _ACCOUNT_SECRETS)

@@ -13,7 +13,7 @@ import pytest
 
 import companion.config as config_module
 import companion.daemon as daemon_module
-from companion import login_identity, projects, secret_store
+from companion import account_folders, account_state, agent_accounts, login_identity, projects, secret_store
 from companion.adapters import observe_adapter
 from relay.settings import RelaySettings
 
@@ -49,6 +49,17 @@ def _no_real_login(tmp_path, monkeypatch):
     """No test reads which account this machine is signed in to, nor asks because it changed."""
     monkeypatch.setattr(login_identity, "DEFAULT_LOGIN_FILE", str(tmp_path / "no-login.json"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_accounts(tmp_path, monkeypatch):
+    """No test links into the user's own set-up, makes an account's folder in their home, or asks the real programs who
+    is signed in."""
+    monkeypatch.setattr(agent_accounts, "DEFAULT_ACCOUNTS_DIR", str(tmp_path / "agent-accounts"))
+    monkeypatch.setattr(account_folders, "USUAL_CLAUDE_DIR", str(tmp_path / "usual-claude"))
+    monkeypatch.setattr(account_folders, "USUAL_CODEX_DIR", str(tmp_path / "usual-codex"))
+    monkeypatch.setattr(account_state.Programs, "claude", lambda self, configured, env: None)
+    monkeypatch.setattr(account_state.Programs, "codex", lambda self: None)
 
 
 @pytest.fixture(autouse=True)

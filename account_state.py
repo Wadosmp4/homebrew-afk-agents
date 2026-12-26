@@ -1,0 +1,219 @@
+"""What the agents' own programs say about an added account: whether it is signed in, and as whom.
+
+The companion never reads a stored login. It asks `claude auth status` and `codex login status`, which know where each
+folder keeps its own, and passes on the commands that sign in and out.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import shlex
+import shutil
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from . import account_folders, login_identity
+from .account_folders import FolderProblem
+from .adapters.cli_support import MIN_ACCOUNTS_VERSION, NewestClaude
+from .agent_accounts import CODEX, AgentAccount
+from .login_identity import Login
+
+logger = logging.getLogger(__name__)
+
+# Both answer from files in well under a second.
+ANSWER_SECONDS = 10.0
+
+SIGNED_IN = "signed_in"
+# Nobody has signed in yet.
+NEW = "new"
+SIGNED_OUT = "signed_out"
+# Signed in as somebody else than the account its sessions belong to.
+OTHER_LOGIN = "other_login"
+# A key set for the computer is used in place of the login.
+KEY = "key"
+# See FolderProblem.
+FOLDER = "folder"
+PROGRAM_MISSING = "program_missing"
+PROGRAM_TOO_OLD = "program_too_old"
+API_KEY_PLAN = "api_key"
+# The program did not answer. Nothing is known, which is not the same as signed out.
+UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class AccountState:
+    status: str
+    # Who is signed in now, also when that is somebody else.
+    login: Optional[Login] = None
+    plan: Optional[str] = None
+    # When this sign-in ends, as the program writes it.
+    ends_at: Optional[str] = None
+    problem: Optional[FolderProblem] = None
+
+    @property
+    def usable(self) -> bool:
+        return self.status == SIGNED_IN
+
+
+class Programs:
+    """Where the two programs are. Replaced in tests, which must not start the real ones."""
+
+    def __init__(self) -> None:
+        self._newest_claude = NewestClaude()
+
+    def claude(self, configured: Optional[str], env: Mapping[str, str]) -> Optional[tuple[str, tuple[int, ...]]]:
+        return self._newest_claude(configured, env)
+
+    def codex(self) -> Optional[str]:
+        """The one Codex sessions run, which comes with the companion's Codex extra."""
+        try:
+            from codex_cli_bin import bundled_codex_path
+
+            return str(bundled_codex_path())
+        except (ImportError, OSError):
+            return None
+
+
+@dataclass(frozen=True)
+class Program:
+    path: Optional[str]
+    # PROGRAM_MISSING or PROGRAM_TOO_OLD when accounts cannot be used with what is there.
+    problem: Optional[str] = None
+
+
+class AccountChecks:
+    def __init__(
+        self,
+        *,
+        cli_path: Callable[[], Optional[str]],
+        base_env: Callable[[], Mapping[str, str]],
+        programs: Optional[Programs] = None,
+    ) -> None:
+        # Asked each time: both can be changed while the companion runs.
+        self._cli_path = cli_path
+        self._base_env = base_env
+        self._programs = programs if programs is not None else Programs()
+
+    async def program(self, agent: str) -> Program:
+        if agent == CODEX:
+            path = await asyncio.to_thread(self._programs.codex)
+            return Program(path, None if path else PROGRAM_MISSING)
+        found = await asyncio.to_thread(self._programs.claude, self._cli_path(), self._base_env())
+        if found is None:
+            return Program(None, PROGRAM_MISSING)
+        path, version = found
+        return Program(path, None if version >= MIN_ACCOUNTS_VERSION else PROGRAM_TOO_OLD)
+
+    async def look(self, account: AgentAccount) -> AccountState:
+        """How things stand with an added account now."""
+        program = await self.program(account.agent)
+        if program.path is None or program.problem is not None:
+            return AccountState(program.problem or PROGRAM_MISSING)
+        problem = await asyncio.to_thread(account_folders.problem, account)
+        state = await (self._codex_state if account.agent == CODEX else self._claude_state)(account, program.path)
+        if problem is not None and state.status != SIGNED_OUT:
+            return AccountState(FOLDER, state.login, state.plan, state.ends_at, problem)
+        return state
+
+    async def _claude_state(self, account: AgentAccount, program: str) -> AccountState:
+        answer = await self._ask([program, "auth", "status"], account)
+        if answer is None:
+            return AccountState(UNKNOWN)
+        try:
+            said = json.loads(answer[1])
+        except ValueError:
+            said = None
+        if not isinstance(said, dict) or not isinstance(said.get("loggedIn"), bool):
+            return AccountState(UNKNOWN)
+        if not said["loggedIn"]:
+            return AccountState(NEW if account.login is None else SIGNED_OUT)
+        if said.get("authMethod") != "claude.ai":
+            return AccountState(KEY)
+        login = await asyncio.to_thread(login_identity.current_login, {**self._base_env(), **account.env()})
+        stored_for = said.get("storedLoginOrganizationUuid")
+        if login is None or (isinstance(stored_for, str) and stored_for != login.organization_id):
+            # The address on file and the login beside it are of different accounts. Only a new sign-in, which writes
+            # both, settles whose it is.
+            return AccountState(SIGNED_OUT)
+        ends_at = said.get("loginExpiresAt") if isinstance(said.get("loginExpiresAt"), str) else None
+        plan = said.get("subscriptionType") if isinstance(said.get("subscriptionType"), str) else None
+        if account.refused_sign_in is not None and account.refused_sign_in == (ends_at or ""):
+            return AccountState(SIGNED_OUT, login)
+        if account.used and account.login is not None and not account.login.same_as(login):
+            return AccountState(OTHER_LOGIN, login, plan, ends_at)
+        return AccountState(SIGNED_IN, login, plan, ends_at)
+
+    async def _codex_state(self, account: AgentAccount, program: str) -> AccountState:
+        answer = await self._ask([program, "login", "status"], account)
+        if answer is None:
+            return AccountState(UNKNOWN)
+        code, said = answer
+        if "Logged in using ChatGPT" in said:
+            return AccountState(SIGNED_IN, account.login)
+        if code == 0 and "Logged in" in said:
+            # A key kept in this folder is the account's own way of signing in. It has no usage limits to show.
+            return AccountState(SIGNED_IN, account.login, plan=API_KEY_PLAN)
+        if "Not logged in" in said:
+            return AccountState(NEW if account.login is None and not account.used else SIGNED_OUT)
+        return AccountState(UNKNOWN)
+
+    async def sign_in_command(self, account: AgentAccount) -> Optional[str]:
+        """What the person runs in a terminal on this computer. Made of the folder and the program alone, never of
+        anything typed on a phone. None when there is no program to run."""
+        program = await self.program(account.agent)
+        if program.path is None or account.folder is None:
+            return None
+        name = "codex" if account.agent == CODEX else "claude"
+        on_path = await asyncio.to_thread(shutil.which, name)
+        same = on_path is not None and os.path.realpath(on_path) == os.path.realpath(program.path)
+        command = name if same else shlex.quote(program.path)
+        if account.agent == CODEX:
+            return f"CODEX_HOME={shlex.quote(account.folder)} {command} login"
+        return f"CLAUDE_CONFIG_DIR={shlex.quote(account.folder)} {command} auth login"
+
+    async def sign_out(self, account: AgentAccount) -> bool:
+        """Deletes the login of an added account through its own program. False when it is still there."""
+        program = await self.program(account.agent)
+        if program.path is None:
+            return False
+        out = ["logout"] if account.agent == CODEX else ["auth", "logout"]
+        await self._ask([program.path, *out], account)
+        return (await self.look(account)).status in (NEW, SIGNED_OUT)
+
+    async def _ask(self, command: list[str], account: AgentAccount) -> Optional[tuple[int, str]]:
+        """(exit code, all it wrote), or None when it did not answer in time or could not be started. The folder is
+        always set, so that none of this can reach the computer's own login."""
+        env: dict[str, Any] = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        env.update(self._base_env())
+        own = account.env()
+        if not own:
+            raise ValueError(f"{account.id} has no folder of its own")
+        env.update(own)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT if account.agent == CODEX else asyncio.subprocess.DEVNULL,
+                env=env,
+                # Not the companion's own folder: a program looks for project settings where it is started.
+                cwd=account.folder if account.folder and os.path.isdir(account.folder) else None,
+            )
+        except OSError as exc:
+            logger.warning("could not start %s (%s)", os.path.basename(command[0]), type(exc).__name__)
+            return None
+        try:
+            said, _ = await asyncio.wait_for(process.communicate(), ANSWER_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning("%s %s did not answer", os.path.basename(command[0]), " ".join(command[1:]))
+            return None
+        finally:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+        return process.returncode or 0, said.decode("utf-8", "replace")
