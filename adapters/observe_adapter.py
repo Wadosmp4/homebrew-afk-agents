@@ -560,9 +560,13 @@ class ObserveAdapter:
         else:
             # Whatever a file held before the companion started is history, not something that happens now.
             offset = size if skip_existing_content else 0
-        session.tail_task = asyncio.create_task(self._tail_file(path, session, offset))
+        session.catching_up = offset < size
+        session.tail_task = asyncio.create_task(self._tail_file(path, session, offset, already_there=size))
 
-    async def _tail_file(self, path: Path, session: "_ObserveSession", offset: int = 0) -> None:
+    async def _tail_file(
+        self, path: Path, session: "_ObserveSession", offset: int = 0, *, already_there: int = 0
+    ) -> None:
+        """`already_there` is how much the file held when it was found."""
         pending = bytearray()
         try:
             while True:
@@ -571,6 +575,7 @@ class ObserveAdapter:
                     if size < offset:
                         # Someone wrote it anew. What it holds now was there before; what comes next is news.
                         offset = size
+                        already_there = min(already_there, size)
                         pending.clear()
                     f.seek(offset)
                     chunk = f.read(TAIL_READ_BYTES)
@@ -582,6 +587,8 @@ class ObserveAdapter:
                     for line in lines:
                         if line.strip():
                             self._normalize_line(session, line)
+                if session.catching_up and offset >= already_there:
+                    session.caught_up()
                 if len(chunk) == TAIL_READ_BYTES:
                     await asyncio.sleep(0)
                     continue
@@ -648,7 +655,7 @@ class ObserveAdapter:
             # reads it as working for ever. "max_tokens" is no end: Claude Code has Claude go on by itself.
             if entry.get("message", {}).get("stop_reason") == "end_turn" and session.turn_open:
                 session.close_turn()
-                session.emit("waiting_for_input", source="transcript")
+                session.emit_end_of_turn("waiting_for_input", source="transcript")
             elif entry.get("isApiErrorMessage") is True:
                 # The API refused, and Claude Code has given up on the turn.
                 self._turn_ended_otherwise(session)
@@ -689,9 +696,9 @@ class ObserveAdapter:
         if not session.opened:
             return
         if error is not None:
-            session.emit("error", message=error)
+            session.emit_end_of_turn("error", message=error)
         else:
-            session.emit("waiting_for_input", source="transcript")
+            session.emit_end_of_turn("waiting_for_input", source="transcript")
 
     def _normalize_codex_line(self, session: "_ObserveSession", entry: dict) -> None:
         """A line of a Codex transcript as events. The messages and the ends of turns were checked against files written
@@ -938,6 +945,11 @@ class _ObserveSession:
         # then says the Stop hook for that same turn, when one arrives, must not announce it a second time.
         self.turn_open = False
         self.announced_from_transcript = False
+        # True while what the file already held is read, which can be a whole earlier conversation (a forked session).
+        # The turns in it ended long ago, and each end is a notification, so only the last one is kept, and sent if no
+        # other turn follows it there.
+        self.catching_up = False
+        self._last_end: Optional[tuple[str, dict[str, Any]]] = None
         self._cwd_announced = False
         self._started = False
         self._ended = False
@@ -951,9 +963,23 @@ class _ObserveSession:
             self.events.put_nowait(event)
         return event
 
+    def emit_end_of_turn(self, type_: str, **data: Any) -> None:
+        if self.catching_up:
+            self._last_end = (type_, data)
+        else:
+            self.emit(type_, **data)
+
+    def caught_up(self) -> None:
+        self.catching_up = False
+        if self._last_end is not None:
+            type_, data = self._last_end
+            self._last_end = None
+            self.emit(type_, **data)
+
     def open_turn(self) -> None:
         self.turn_open = True
         self.announced_from_transcript = False
+        self._last_end = None
 
     def close_turn(self) -> None:
         self.turn_open = False

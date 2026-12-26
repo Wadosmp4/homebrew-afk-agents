@@ -1937,6 +1937,32 @@ async def test_a_session_that_was_there_before_the_companion_has_its_folder_at_o
         await adapter.stop()
 
 
+def _turn(n: int, ended: bool = True) -> list[dict]:
+    end = {"role": "assistant", "content": [{"type": "text", "text": f"answer {n}"}], "stop_reason": "end_turn" if ended else None}
+    return [{"type": "user", "cwd": "/repo", "message": {"role": "user", "content": f"question {n}"}}, {"type": "assistant", "message": end}]
+
+
+@pytest.mark.parametrize("last_turn_ended", [True, False])
+async def test_an_earlier_conversation_in_a_new_transcript_is_not_announced_turn_by_turn(adapter, tmp_path, last_turn_ended):
+    """A forked session begins with everything that was said before. Each end of a turn is a notification."""
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir()
+    adapter.open_session("fork")
+    whole = folder / "fork.tmp"
+    for n in range(5):
+        for line in _turn(n, ended=n < 4 or last_turn_ended):
+            _write_line(whole, line)
+    whole.rename(folder / "fork.jsonl")
+    await _wait_until(lambda: "fork" in adapter.discover_sessions() and not adapter._sessions["fork"].catching_up)
+    events = _queued(adapter, "fork")
+    assert _texts(events) == [f"answer {n}" for n in range(5)]  # for someone who has it open nothing is left out
+    assert [e.type for e in events].count("waiting_for_input") == int(last_turn_ended)
+
+    for line in _turn(5):
+        _write_line(folder / "fork.jsonl", line)
+    await _wait_until(lambda: "waiting_for_input" in [e.type for e in _queued(adapter, "fork")])
+
+
 async def test_a_folder_in_which_no_file_came_or_went_is_not_listed_again(tmp_path, monkeypatch):
     folder = tmp_path / "projects" / "repo"
     folder.mkdir(parents=True)
