@@ -1593,6 +1593,146 @@ async def test_resuming_a_stale_session_restores_its_previously_saved_settings(
         await phone.close()
 
 
+class _SlowStartingClient(FakeSDKClient):
+    async def connect(self, prompt=None) -> None:
+        await asyncio.sleep(0.05)
+        await super().connect(prompt)
+
+
+@pytest_asyncio.fixture
+async def resting_session(tmp_path):
+    """A daemon that has just started, with one session it knows from before and has not brought back."""
+    clients: list[FakeSDKClient] = []
+
+    def factory(options):
+        clients.append(_SlowStartingClient(options))
+        return clients[-1]
+
+    daemon = CompanionDaemon(
+        CompanionConfig(relay_url="ws://127.0.0.1:1/ws/companion", device_token="t0ken"),
+        sdk_adapter=SDKAdapter(client_factory=factory),
+        observe_adapter=_test_observe_adapter(tmp_path),
+        recents_path=str(tmp_path / "recent_projects.json"),
+        config_path=str(tmp_path / "companion_config.json"),
+        session_registry_path=str(tmp_path / "session_registry.db"),
+    )
+    folder = tmp_path / "repo"
+    folder.mkdir()
+    transcript = daemon.observe_adapter.projects_dir / "repo" / "s1.jsonl"
+    transcript.parent.mkdir()
+    transcript.write_text(json.dumps({"type": "user", "cwd": str(folder), "message": {"role": "user", "content": "hi"}}) + "\n")
+    session_registry.upsert_session(
+        "s1", cwd=str(folder), model=None, permission_mode=None, has_messages=True, path=daemon.session_registry_path
+    )
+    yield daemon, folder, clients
+    await daemon.sdk_adapter.disconnect_all()
+
+
+async def _run_together(daemon, *actions) -> list[dict]:
+    """The events sent straight to the phone in answer. As the receive loop does, each action is a task of its own,
+    started in the order it arrived."""
+    ws = _RecordingWs()
+    await asyncio.gather(*(daemon._handle_action(ws, {"session_id": "s1", **action}) for action in actions))
+    return [message["event"] for message in ws.sent]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", [0, 0.03], ids=["at once", "while it starts"])
+async def test_messages_sent_in_a_row_to_a_resting_session_reach_claude_in_order(resting_session, pause):
+    daemon, _folder, clients = resting_session
+    ws = _RecordingWs()
+    tasks = []
+    for text in ("first", "second", "third"):
+        action = {"kind": "send_message", "session_id": "s1", "text": text}
+        tasks.append(asyncio.create_task(daemon._handle_action(ws, action)))
+        await asyncio.sleep(pause)
+    await asyncio.gather(*tasks)
+
+    assert ws.sent == []  # no session_unavailable
+    (client,) = clients
+    prompts = client.connected_prompt
+    assert [(await prompts.__anext__())["message"]["content"] for _ in range(3)] == ["first", "second", "third"]
+
+
+@pytest.mark.asyncio
+async def test_two_other_actions_at_once_bring_a_resting_session_back_once(resting_session):
+    daemon, _folder, clients = resting_session
+
+    events = await _run_together(daemon, {"kind": "compact"}, {"kind": "set_session_model", "model": "opus"})
+
+    assert events == []
+    assert len(clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_while_it_is_being_brought_back_stays_ended(resting_session):
+    daemon, _folder, _clients = resting_session
+    ws = _RecordingWs()
+    message = asyncio.create_task(daemon._handle_action(ws, {"kind": "send_message", "session_id": "s1", "text": "hi"}))
+    await _wait_until(lambda: daemon.sdk_adapter.discover_sessions() == ["s1"])
+    await daemon._handle_action(ws, {"kind": "end_session", "session_id": "s1"})
+    await message
+
+    assert session_registry.get_session("s1", daemon.session_registry_path).status == "ended"
+
+
+@pytest.mark.asyncio
+async def test_looking_at_the_files_of_a_resting_session_starts_no_claude(resting_session):
+    """What the Files screen asks for as it opens, all at once. Only the folder is needed for it."""
+    daemon, folder, clients = resting_session
+    subprocess.run(["git", "init", "-q", "-b", "main", str(folder)], check=True)
+    (folder / "notes.txt").write_text("the token is t0ken\n")
+
+    events = await _run_together(
+        daemon,
+        {"kind": "git_status"},
+        {"kind": "list_project_files", "path": ""},
+        {"kind": "list_branches"},
+        {"kind": "git_diff", "path": "notes.txt"},
+        {"kind": "get_file_content", "path": "notes.txt", "client_action_id": "a1"},
+    )
+
+    assert clients == []
+    answers = {event["type"]: event for event in events}
+    assert set(answers) == {"git_status", "project_files", "branches", "git_diff", "file_content"}
+    assert all(event["session_id"] == "s1" and event["transient"] is True for event in events)
+    assert answers["git_status"]["data"]["added"] == ["notes.txt"]
+    assert [entry["name"] for entry in answers["project_files"]["data"]["entries"]] == ["notes.txt"]
+    # As on a session's own stream, the computer's login never goes out.
+    assert answers["file_content"]["data"]["content"] == "the token is [redacted]\n"
+    assert answers["file_content"]["data"]["client_action_id"] == "a1"
+
+
+@pytest.mark.asyncio
+async def test_saving_a_file_of_a_resting_session_keeps_its_checks(resting_session):
+    daemon, folder, clients = resting_session
+    (folder / "a.txt").write_text("old")
+    (folder.parent / "outside.txt").write_text("old")
+
+    def save(path, previous):
+        return {"kind": "write_session_file", "path": path, "previous_content": previous, "new_content": "new"}
+
+    events = []
+    for action in (save("a.txt", "old"), save("a.txt", "old"), save("../outside.txt", "old")):
+        events += await _run_together(daemon, action)
+
+    saved, changed_since, outside = [event["data"] for event in events]
+    assert (saved["ok"], changed_since["reason"], outside["reason"]) == (True, "conflict", "path_escape")
+    assert (folder / "a.txt").read_text() == "new" and (folder.parent / "outside.txt").read_text() == "old"
+    assert clients == []
+
+
+@pytest.mark.asyncio
+async def test_the_files_of_an_ended_session_are_still_refused(resting_session):
+    daemon, _folder, clients = resting_session
+    session_registry.mark_session_ended("s1", daemon.session_registry_path)
+
+    events = await _run_together(daemon, {"kind": "git_status"})
+
+    assert [event["type"] for event in events] == ["session_unavailable"]
+    assert clients == []
+
+
 @pytest.mark.asyncio
 async def test_resuming_a_session_with_no_saved_permission_mode_reconnects_with_the_sdk_default(
     running_daemon, phone_token

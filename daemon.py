@@ -136,6 +136,9 @@ DEFAULT_STATUS_SOCKET_PATH = os.path.expanduser("~/.config/afk-agents/status.soc
 # `claude` in someone's terminal is still writing.
 _RESUME_WORTHY_ACTION_KINDS = frozenset({"send_message", "respond_to_permission"})
 
+# The actions that need a session's folder and nothing of its process: looking at files and git, saving, branches.
+_FOLDER_ACTION_KINDS = frozenset(files_git.SESSION_ACTIONS)
+
 # What the phone is told about a session whose agent stopped because this companion did.
 RESTARTED = "AFK Agents restarted on your computer before this was finished."
 SEND_TO_GO_ON = "Send a message to go on."
@@ -160,6 +163,21 @@ _PRECEDENCE_ENV_KEYS_TO_NEUTRALIZE_FOR_PERSONAL = ("ANTHROPIC_API_KEY", "ANTHROP
 # Above the largest transfer message the relay forwards (1 MiB of base64 data plus its envelope). The library's 1 MiB
 # default would close the whole connection, every session with it, on one oversized chunk.
 RELAY_MESSAGE_MAX_BYTES = 2 * 1024 * 1024
+
+
+class _FolderOnly:
+    """What the file and git actions are given in place of an adapter for a session that is not running: its folder, and
+    a place for the answers, which have no session's stream to go out on."""
+
+    def __init__(self, cwd: str) -> None:
+        self.cwd = cwd
+        self.answers: list[tuple[str, dict[str, Any]]] = []
+
+    def get_cwd(self, session_id: str) -> str:
+        return self.cwd
+
+    def emit_custom(self, session_id: str, type_: str, **data: Any) -> None:
+        self.answers.append((type_, data))
 
 
 class CompanionDaemon:
@@ -304,6 +322,10 @@ class CompanionDaemon:
         # (session_id, path) -> lock, so that two saves of one file cannot both pass write_session_file's conflict check
         # against the same old content. Never removed: one small lock per file edited.
         self._write_session_file_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        # session_id -> lock, held while a session that is not running is looked up and brought back. Actions run side by
+        # side: a second one would try to bring it back as well and fail, or get its message in before the first. Never
+        # removed: one small lock per session.
+        self._resume_locks: dict[str, asyncio.Lock] = {}
         # The connection being served, or None between connections. AgentLimitCoordinator starts a session from a place
         # that has no `ws` at hand.
         self._active_ws: Optional["websockets.WebSocketClientProtocol"] = None
@@ -817,7 +839,15 @@ class CompanionDaemon:
 
         For the kinds that need a live client (`_RESUME_WORTHY_ACTION_KINDS`) an observed (read-only) session is
         not good enough, so a resume is tried before falling back to it; for the rest, resume is the fallback."""
-        if kind in _RESUME_WORTHY_ACTION_KINDS:
+        if kind not in _RESUME_WORTHY_ACTION_KINDS:
+            adapter = self._adapter_for(session_id)
+            if adapter is not None:
+                return adapter
+        # A message waits its turn here even when the session is there already: one that is still starting for an earlier
+        # message would take the later one first.
+        async with self._resume_locks.setdefault(session_id, asyncio.Lock()):
+            if kind not in _RESUME_WORTHY_ACTION_KINDS:
+                return self._adapter_for(session_id) or await self._try_resume_sdk_session(session_id)
             adapter = self._adapter_for(session_id, include_observed=False)
             if adapter is not None and adapter.is_active(session_id) is not False:
                 return adapter
@@ -826,10 +856,6 @@ class CompanionDaemon:
             if resumed is not None or adapter is not None:
                 return resumed
             return self._adapter_for(session_id)
-        adapter = self._adapter_for(session_id)
-        if adapter is None:
-            adapter = await self._try_resume_sdk_session(session_id)
-        return adapter
 
     async def _report_session_unavailable(self, ws: "websockets.WebSocketClientProtocol", session_id: str) -> None:
         """Tell the phone no adapter owns this session (e.g. after the computer rebooted mid-session), so a tap on
@@ -858,7 +884,7 @@ class CompanionDaemon:
             "event_id": 0,
             "type": type_,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": data,
+            "data": _redact_secrets(data, self._secret_values()),
         }
         if transient or type_ in TRANSIENT_EVENT_TYPES:
             event["transient"] = True
@@ -884,7 +910,8 @@ class CompanionDaemon:
         if not session_id:
             logger.warning("action missing session_id: %s", _describe_action(action))
             return
-        adapter = await self._resolve_session_adapter(kind, session_id)
+        folder = await self._folder_of_a_resting_session(kind, session_id)
+        adapter = folder if folder is not None else await self._resolve_session_adapter(kind, session_id)
         if adapter is None:
             logger.warning("action for unknown session_id: %s", _describe_action(action))
             await self._report_session_unavailable(ws, session_id)
@@ -897,6 +924,26 @@ class CompanionDaemon:
                 await handler(adapter, session_id, action)
         except Exception:
             logger.exception("action %r failed for session %r", kind, session_id)
+        if folder is not None:
+            for type_, data in folder.answers:
+                await self._send_direct_event(ws, session_id, type_, **data)
+
+    async def _folder_of_a_resting_session(self, kind: Optional[str], session_id: str) -> Optional[_FolderOnly]:
+        """The folder of a session that this computer knows and is not running, for an action that needs nothing else. It
+        keeps a look at the files of an old session from starting a Claude process that nobody asked for. None for every
+        other case, which goes on as usual; an ended session is one of them, because it has to be refused."""
+        if kind not in _FOLDER_ACTION_KINDS or self._adapter_for(session_id) is not None:
+            return None
+        try:
+            async with self._session_registry_lock:
+                saved = await asyncio.to_thread(session_registry.get_session, session_id, self.session_registry_path)
+        except Exception:
+            logger.exception("session_registry read failed while looking for the folder of %r", session_id)
+            return None
+        # Looked at again: the session may have been brought back meanwhile, and its answers then belong on its stream.
+        if saved is None or saved.status == "ended" or self._adapter_for(session_id) is not None:
+            return None
+        return _FolderOnly(saved.cwd)
 
     async def _gather_active_sessions(self) -> list[dict[str, Any]]:
         """Every session this computer knows of, for the phone's list and for `_count_active_sessions`: the live ones of
@@ -1039,6 +1086,8 @@ class CompanionDaemon:
         except Exception:
             logger.exception("failed to resume SDK-owned session %r", session_id)
             return None
+        if self.sdk_adapter.is_active(session_id) is None:
+            return None  # ended while it was starting; the note below would bring it back
         resolved_cwd = self.sdk_adapter.get_cwd(session_id) or cwd
         async with self._session_registry_lock:
             await asyncio.to_thread(
