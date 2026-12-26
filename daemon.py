@@ -109,7 +109,9 @@ COMPANION_VERSION = _companion_version()
 # What this companion supports beyond the base protocol, told to the relay in every hello and passed on to phones
 # in `companion_status`, so a phone shows a feature only for computers that have it.
 # "plan": this companion applies the relay's plan to past-session history (plan_state.py).
-COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "plan", "e2ee")
+# "large_messages": it takes whatever the relay passes on (RELAY_MESSAGE_MAX_BYTES). To one that does not say so a phone sends
+# at most 2 MiB.
+COMPANION_CAPABILITIES = ("permission_rules", "attachments", "find_folders", "plan", "e2ee", "large_messages")
 # How often to see whether the event key is due for renewal.
 KEY_ROTATION_CHECK_SECONDS = 60 * 60
 
