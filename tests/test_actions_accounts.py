@@ -268,6 +268,8 @@ async def test_a_phone_hears_when_the_plan_ends_and_not_what_it_was(phone, compu
 @pytest.mark.asyncio
 @pytest.mark.parametrize("last, included", [("pro", True), ("free", False), (None, False)])
 async def test_the_last_plan_counts_until_the_relay_has_said_it_again(phone, computer, plan, last, included):  # noqa: F811
+    # The table is there from the first write on, and nothing need have been written yet.
+    computer.daemon.accounts.store.set_setting("offer_at_limit", "off")
     with sqlite3.connect(computer.daemon.session_registry_path) as conn:
         conn.execute("DELETE FROM agent_account_settings")
     plan["tier"] = last

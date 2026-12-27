@@ -85,6 +85,8 @@ class _Computer:
             config_path=str(self.tmp_path / "companion_config.json"),
             session_registry_path=str(self.tmp_path / "session_registry.db"),
         )
+        # Without it the watcher can take the app's own chat for one of another program.
+        self.daemon.observe_adapter.session_registry_path = self.daemon.session_registry_path
         self.task = asyncio.create_task(self.daemon.run())
         await _wait_until(lambda: self.daemon.state == "connected")
 
