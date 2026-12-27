@@ -416,9 +416,10 @@ async def test_the_old_chat_goes_on_by_itself_when_it_is_written_to(phone, compu
     new_id = (await _hand_over(phone, session_id, stop_id=stop_id))["new_session_id"]
     await phone.say(session_id, "and here too")
     await _wait_until(lambda: "and here too" in computer.heard())
-    # Both chats answer, and which one the phone hears first is open, so the old chat's stop can still be there.
+    # Both chats answer, and which one the phone hears first is open, so the old chat's stop can still be there. That its
+    # account is near a limit may still be said.
     async def both_go_on():
-        while {session_id, new_id} & set(await cards(computer)):
+        while {session_id, new_id} & {of for of, card in (await cards(computer)).items() if card["stop_id"]}:
             await asyncio.sleep(0.005)
 
     await asyncio.wait_for(both_go_on(), timeout=2.0)
@@ -456,7 +457,7 @@ async def test_a_new_chat_that_never_answered_leaves_no_card_waiting(phone, comp
     card = (await cards(computer))[session_id]
     assert card["stage"] == stage
     if how == "ended":
-        assert card["handed_to"] is None and card["others_not_offered"], "it can be handed over again"
+        assert card["handed_to"] is None and [way["account_id"] for way in card["ways"]] == ["claude-2"], "it can be handed over again"
 
 
 @pytest.mark.asyncio

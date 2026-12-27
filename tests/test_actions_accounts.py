@@ -71,7 +71,7 @@ async def test_with_nothing_added_there_is_the_computers_login(phone, computer):
         "Computer's login", "me@work.example", "Orion", "signed_in",
     )
     assert snapshot["usual"] == {"claude_code": "claude", "codex": "codex"}
-    assert own["sign_in_command"] is None and snapshot["included"] is True and snapshot["offer_at_limit"] is False
+    assert own["sign_in_command"] is None and snapshot["included"] is True and snapshot["offer_at_limit"] is True
 
 
 @pytest.mark.asyncio
@@ -226,9 +226,10 @@ async def test_every_phone_hears_of_a_change(phone, computer, relay, companion_t
 
 @pytest.mark.asyncio
 async def test_whether_the_card_offers_other_accounts(phone, computer):  # noqa: F811
-    assert (await _ask(phone, "set_offer_accounts_at_limit", on=True))["offer_at_limit"] is True
-    assert (await _ask(phone, "set_offer_accounts_at_limit", on="yes"))["offer_at_limit"] is True
     assert (await _ask(phone, "set_offer_accounts_at_limit", on=False))["offer_at_limit"] is False
+    assert (await _ask(phone, "set_offer_accounts_at_limit", on="yes"))["offer_at_limit"] is False
+    assert (await _ask(phone))["offer_at_limit"] is False, "what the person chose stays"
+    assert (await _ask(phone, "set_offer_accounts_at_limit", on=True))["offer_at_limit"] is True
 
 
 @pytest.mark.asyncio

@@ -87,7 +87,7 @@ An account whose folder is signed in already, for example after the companion wa
 
 After that, **New session** asks which account to use and remembers it for each project. In a session, tap its name and then **Hand over to…** to go on with another account: a new chat opens there with the whole conversation, and the old one stays as it is.
 
-**When a session reaches its usage limit**, a card at the end of the chat shows how it can go on: with another account, with another model, or by itself when the limit resets. Turn on **Offer my other accounts at a limit** on the accounts page, or on the card, to have your other accounts offered there. The app never changes accounts by itself. Before you use this, check that the terms of your accounts allow it, and that a company account's conversations may go to another one.
+**When a session reaches its usage limit**, a card at the end of the chat shows how it can go on: with another account, with another model, or by itself when the limit resets. The app never changes accounts by itself: nothing moves until you tap. Before you use this, check that the terms of your accounts allow it, and that a company account's conversations may go to another one. If not, turn off **Offer my other accounts at a limit** on the accounts page.
 
 **Going on by itself** needs no phone: your computer sends a short message once the limit has reset. Leave it plugged in with the lid open. A computer that was asleep goes on when it wakes up, and after more than 12 hours it asks you first.
 
@@ -166,7 +166,7 @@ On Linux this is usually simpler than Homebrew: it needs only Python 3.10 or new
 
 ```bash
 python3 -m venv ~/.afk-agents
-~/.afk-agents/bin/pip install "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.10.2"
+~/.afk-agents/bin/pip install "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.10.3"
 ```
 
 Then add it as a user service, which keeps it running and starts it by itself. Do this before connecting the computer: your phone gets its encryption keys from the running companion, and the pairing code lives only a few minutes. Create `~/.config/systemd/user/afk-agents.service`:
@@ -200,7 +200,7 @@ It waits until the computer is connected. Do that now, exactly as in step 3 abov
 ~/.afk-agents/bin/afk-agents setup
 ```
 
-To update later: `~/.afk-agents/bin/afk-agents update` (version 0.3.1 and newer; it restarts the service for you). On 0.3.0, once by hand: `~/.afk-agents/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@<new version>"`, then `systemctl --user restart afk-agents`. To use Codex as well, add the extra: `pip install "afk-agents[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.10.2"`.
+To update later: `~/.afk-agents/bin/afk-agents update` (version 0.3.1 and newer; it restarts the service for you). On 0.3.0, once by hand: `~/.afk-agents/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@<new version>"`, then `systemctl --user restart afk-agents`. To use Codex as well, add the extra: `pip install "afk-agents[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.10.3"`.
 
 ## Other ways to run it
 
