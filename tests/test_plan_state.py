@@ -165,13 +165,12 @@ def _short_socket_path() -> str:
     return f"/tmp/rc-plan-{uuid.uuid4().hex[:8]}.sock"
 
 
-def _daemon(tmp_path, *, auto_approve=False) -> CompanionDaemon:
+def _daemon(tmp_path) -> CompanionDaemon:
     projects_dir = tmp_path / "observed"
     projects_dir.mkdir(exist_ok=True)
     observe = ObserveAdapter(
         projects_dir=str(projects_dir),
         socket_path=_short_socket_path(),
-        auto_approve=auto_approve,
     )
     return CompanionDaemon(
         CompanionConfig(relay_url="ws://127.0.0.1:1/ws/companion", device_token="dev-token"),

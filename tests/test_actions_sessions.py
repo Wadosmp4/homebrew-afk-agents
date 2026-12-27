@@ -10,9 +10,10 @@ import pytest
 
 from claude_agent_sdk import CLINotFoundError
 
-from companion.actions.sessions import ACTIONS, DELIVERED_SENDS_KEPT, SESSION_ACTIONS
-from companion.adapters.codex_adapter import CodexLoginError
+from companion.actions.sessions import ACTIONS, SESSION_ACTIONS
+from companion.adapters.codex_adapter import CodexCannotAsk, CodexLoginError
 from companion.attachments import AttachmentStore
+from companion.delivered import KEPT, DeliveredMessages
 
 
 class _RecordingAdapter:
@@ -44,7 +45,7 @@ def _finished(store: AttachmentStore, session_id: str, transfer_id: str, name: s
 
 
 def _ctx(store):
-    return SimpleNamespace(attachments=store, delivered_sends=OrderedDict())
+    return SimpleNamespace(attachments=store, delivered_sends=DeliveredMessages())
 
 
 async def _send(store, adapter, action, ctx=None):
@@ -211,11 +212,11 @@ async def test_only_the_newest_delivered_action_ids_are_kept(store):
     _finished(store, "s1", "t1", "shot.jpg", "image/jpeg", "embed")
     adapter = _RecordingAdapter()
     ctx = _ctx(store)
-    for i in range(DELIVERED_SENDS_KEPT + 5):
+    for i in range(KEPT + 5):
         await _send(
             store, adapter, {"kind": "send_message", "text": "", "attachments": ["t1"], "client_action_id": f"c{i}"}, ctx
         )
-    assert len(ctx.delivered_sends) == DELIVERED_SENDS_KEPT
+    assert len(ctx.delivered_sends) == KEPT
     assert ("s1", "c0") not in ctx.delivered_sends
 
 
@@ -283,6 +284,7 @@ async def test_a_failed_start_is_reported_on_the_connection_that_replaced_the_on
         (RuntimeError("secret output"), {"agent": "codex"}, "Codex couldn't be started on this computer."),
         (ModuleNotFoundError("openai_codex"), {"agent": "codex"}, "Codex isn't set up on this computer."),
         (CodexLoginError("Update Codex to use your key."), {"agent": "codex"}, "Update Codex to use your key."),
+        (CodexCannotAsk("Nobody looked at it."), {"agent": "codex"}, "Nobody looked at it."),
         (RuntimeError("secret output"), {"cwd": "/no/such/folder"}, "That folder isn't on this computer."),
         (None, {"agent": "gemini"}, "This computer can't start that agent. Update its companion."),
     ],

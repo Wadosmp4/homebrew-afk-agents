@@ -56,6 +56,9 @@ class _Daemon:
     async def run(self):
         _Daemon.started.append(single_instance.is_running(self.config_path))
 
+    def stop(self):
+        pass
+
 
 @pytest.fixture
 def run_main(monkeypatch, config_path):

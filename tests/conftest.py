@@ -11,6 +11,7 @@ import tempfile
 
 import pytest
 
+import companion.cli as cli_module
 import companion.config as config_module
 import companion.daemon as daemon_module
 from companion import (
@@ -33,6 +34,12 @@ def _isolate_default_config_path(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(tmp_path / "unused-legacy-config.json"))
 
 
+@pytest.fixture(autouse=True)
+def _no_real_relay_address(monkeypatch):
+    """AFK_RELAY_URL may be set on this machine, and then a test that gives no address would make an account there."""
+    monkeypatch.setattr(cli_module, "DEFAULT_RELAY_URL", None)
+
+
 REAL_FOLDER = os.path.expanduser("~/.config/afk-agents")
 
 
@@ -52,6 +59,12 @@ def _nothing_in_the_real_folder(monkeypatch):
         monkeypatch.setattr(module, name, os.path.join(folder, os.path.basename(getattr(module, name))))
     yield
     shutil.rmtree(folder, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _questions_reach_the_phone_at_once(monkeypatch):
+    """In use the person at the computer gets a few seconds first."""
+    monkeypatch.setattr(observe_adapter, "DEFAULT_TELL_AFTER_SECONDS", 0.0)
 
 
 @pytest.fixture(autouse=True)

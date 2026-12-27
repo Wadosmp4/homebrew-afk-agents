@@ -36,6 +36,7 @@ import os
 import pathlib
 import random
 import re
+import signal
 import sqlite3
 import sys
 import time
@@ -45,10 +46,11 @@ from uuid import uuid4
 
 import websockets
 
-from . import attachments, history, projects, session_registry, single_instance
+from . import attachments, history, link_watch, projects, session_registry, single_instance
 from .invite import check_ws_url
 from .keyring import Keyring
 from .login_path import LoginPath
+from .login_requests import connect
 from .open_turns import OpenTurn, OpenTurns
 from .sealed_link import SealedLink
 from .actions import accounts as account_actions
@@ -59,9 +61,9 @@ from .actions import sessions as session_actions
 from .actions import settings as settings_actions
 from .actions.common import _redact_secrets
 from .agent_limit_coordinator import AgentLimitCoordinator
-from .adapters.base import AdapterProtocol, cancel_and_wait
+from .adapters.base import AdapterProtocol, OwnSessions, cancel_and_wait
 from .adapters.cli_support import SessionStartError
-from .adapters.codex_adapter import CodexAdapter, CodexThreadGone
+from .adapters.codex_adapter import CodexAdapter, CodexCannotAsk, CodexThreadGone
 from .adapters.events import TRANSIENT_EVENT_TYPES, Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
@@ -69,7 +71,10 @@ from .agent_accounts import CLAUDE, CODEX, FOLDER, SECRET, AgentAccount
 from .login_gate import SENDING_KINDS, LoginGate
 from .accounts_view import AccountsView
 from .session_accounts import AccountUnusable, ClaudeRun, SessionAccounts
+from .codex_models import CodexModels
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
+from .continue_session import ContinuedSessions
+from .delivered import DeliveredMessages
 from .event_outbox import EventOutbox
 from .handover import STOPPING_SECONDS, HandedOver, Handovers
 from .secret_store import SecretStoreError
@@ -77,6 +82,7 @@ from .token_rotation import CHECK_SECONDS as TOKEN_CHECK_SECONDS
 from .token_rotation import request_next_token
 from .updater import PACKAGE_NAME
 from .plan_state import PlanState
+from .question_hook import QuestionSwitch
 from .status_socket import StatusSocketServer
 from .stops import LIMIT, SIGNED_OUT
 from .waiting_sessions import WaitingSessions
@@ -124,6 +130,9 @@ COMPANION_VERSION = _companion_version()
 # "agent_accounts": it takes the account of a new session and lists the accounts (accounts_view.py). One that does not say
 # so would ignore the account and start on its own login.
 # "continue_at_reset": a session can go on by itself once its limit has reset (waiting_sessions.py).
+# "continue_sessions": it goes on with a copy of a chat from another program (continue_session.py).
+# "codex_approvals": a Codex session can ask the phone (`permission_mode`). One without it runs every Codex session under
+# Codex's own reviewer, whatever is chosen, so the phone must not offer the choice.
 COMPANION_CAPABILITIES = (
     "permission_rules",
     "attachments",
@@ -133,9 +142,18 @@ COMPANION_CAPABILITIES = (
     "large_messages",
     "agent_accounts",
     "continue_at_reset",
+    "continue_sessions",
+    "codex_approvals",
 )
 # How often to see whether the event key is due for renewal.
 KEY_ROTATION_CHECK_SECONDS = 60 * 60
+
+# How often to look for events that the relay has not confirmed since the last look, and write them down.
+SAVE_UNSENT_SECONDS = 0.5
+# How many may wait there without a connection before the rest stays with its session: the relay keeps 500 of each.
+MAX_KEPT_UNSENT = 2000
+# How long a connection may take to close when the companion stops. Two seconds of it are the library's.
+CLOSING_SECONDS = 3.0
 
 # How often to see whether a usage limit has reset.
 LIMITS_CHECK_SECONDS = 20.0
@@ -151,8 +169,18 @@ HEARTBEAT_SEND_SECONDS = 30.0
 RESTART_CLOSE_CODES = frozenset({1001, 1012})
 RESTART_RETRY_JITTER_S = 1.0
 
+# The longest pause between two tries. Someone may be waiting at the phone for the network to come back at this end, and
+# one try costs next to nothing. Every stored config has a longer one from before.
+MAX_RECONNECT_SECONDS = 10.0
+# How long a connection that has slept with the computer may take to answer before it counts as dead.
+LINK_ANSWER_SECONDS = 3.0
+
 # The relay does not know this computer's login: it was removed from its account, or the account is gone.
 LOGIN_REFUSED_CLOSE_CODE = 4401
+# A question that waits at the computer while the companion restarts comes again within this time (hook_bridge.py asks
+# twice a second). The first message of a connection says what still waits, and the phone closes for good what it leaves
+# out.
+QUESTIONS_RETURN_SECONDS = 1.0
 # After that, how often to look on this computer for a login from a new `afk-agents setup`, and how often to offer the
 # relay the refused one again, in case the relay was wrong (one restored from an older copy, say).
 NEW_LOGIN_POLL_SECONDS = 5.0
@@ -278,13 +306,14 @@ class CompanionDaemon:
         )
         # Messages with files already handed to an agent, by (session id, client action id). The phone sends one
         # again when it missed the echo across a reconnect; the agent must not get it twice.
-        self.delivered_sends: "OrderedDict[tuple[str, str], None]" = OrderedDict()
+        self.delivered_sends = DeliveredMessages(self.config_path)
         # The sending side of computer-to-phone transfers, started by the phone's `fetch_file`.
         self.outgoing_transfers: Optional[attachments.OutgoingTransferHandler] = attachments.OutgoingTransfers(
             self.attachments
         )
         self._sweep_task: Optional[asyncio.Task] = None
         self._limits_task: Optional[asyncio.Task] = None
+        self._unsent_task: Optional[asyncio.Task] = None
         self.sdk_adapter = sdk_adapter or SDKAdapter(permission_rules_path=self.permission_rules_path)
         # An injected adapter (tests, the e2e stack) gets this daemon's folder too, unless it brought its own or
         # is a stand-in without the setting.
@@ -298,11 +327,18 @@ class CompanionDaemon:
         self.plan_state = PlanState()
         self.observe_adapter = observe_adapter or ObserveAdapter(
             required_entrypoints=frozenset(config.observe_entrypoints),
-            auto_approve=config.observe_auto_approve,
-            permission_rules_path=self.permission_rules_path,
+            done_alerts=config.observe_done_alerts,
             session_registry_path=session_registry_path or self.config_path,
         )
-        self.codex_adapter = codex_adapter or CodexAdapter()
+        self.question_switch = QuestionSwitch.of_this_computer(self.observe_adapter.socket_path)
+        self._hello_not_before = 0.0
+        self.codex_adapter = codex_adapter or CodexAdapter(
+            permission_rules_path=self.permission_rules_path,
+            servers_start_in=os.path.join(os.path.dirname(os.path.abspath(self.permission_rules_path)), "mcp-start"),
+        )
+        self.codex_adapter.on_new_thread = lambda session_id: self._background(
+            self.save_codex_settings(session_id, thread_id=self.codex_adapter.thread_of(session_id))
+        )
         # Lookups go through this list, in this order. The named attributes stay for what only one adapter can do.
         self.adapters: list[AdapterProtocol] = [self.sdk_adapter, self.observe_adapter, self.codex_adapter]
         # One entry per agent a phone can start a session with. A new agent is a new `_connect_*` method and an entry
@@ -333,10 +369,16 @@ class CompanionDaemon:
         # _count_active_sessions.
         self.status_socket_path = status_socket_path or DEFAULT_STATUS_SOCKET_PATH
         # Looked up at call time, so a test can replace `_count_active_sessions` afterwards.
-        self.status_server = StatusSocketServer(self.status_socket_path, lambda: self._count_active_sessions())
-        self.state = "connecting"
+        self.status_server = StatusSocketServer(
+            self.status_socket_path, lambda: self._count_active_sessions(), self.describe_link
+        )
+        self._state = "connecting"
+        # When the connection was made or lost, and when the relay last said anything, for `afk-agents status`.
+        self._link_since = time.time()
+        self._heard_at: Optional[float] = None
+        self.link_watch = link_watch.LinkWatch()
         self.connect_attempts = 0
-        self.event_outbox = EventOutbox()
+        self.event_outbox = EventOutbox(self.config_path)
         self.heartbeats_sent = 0
         self._stop_event = asyncio.Event()
         self._shared_login_retry = SHARED_LOGIN_RETRY_SECONDS
@@ -393,6 +435,7 @@ class CompanionDaemon:
         self.accounts = SessionAccounts(self)
         self.login_gate = LoginGate(self)
         self.accounts_view = AccountsView(self)
+        self.codex_models = CodexModels(self, self.session_registry_path)
         # session_id -> why it cannot go on, from the attempt to the answer to the phone.
         self._cannot_go_on: dict[str, AccountUnusable] = {}
         # The connection being served, or None between connections. AgentLimitCoordinator starts a session from a place
@@ -401,6 +444,20 @@ class CompanionDaemon:
         self.agent_limits = AgentLimitCoordinator(self)
         self.waiting = WaitingSessions(self)
         self.handovers = Handovers(self, pathlib.Path(self.attachments.root).parent / "handovers" / "chats")
+        self.continued = ContinuedSessions(self)
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @state.setter
+    def state(self, state: str) -> None:
+        if (state == "connected") != (self._state == "connected"):
+            self._link_since = time.time()
+        self._state = state
+
+    def describe_link(self) -> dict[str, Any]:
+        return {"state": self.state, "since": self._link_since, "heard": self._heard_at}
 
     def stop(self) -> None:
         """Request a graceful stop. `run()` returns once the current
@@ -414,12 +471,17 @@ class CompanionDaemon:
             self.login_path.begin()
         await self.observe_adapter.start()
         try:
+            with contextlib.suppress(OSError):
+                if await asyncio.to_thread(self.question_switch.renew):
+                    self._hello_not_before = time.monotonic() + QUESTIONS_RETURN_SECONDS
             # Inside the try, so a failure here still stops the observe adapter. Before the connect loop, because
             # `precheck` must be answered while this daemon is offline too.
             await self.status_server.start()
             # Started before connecting: retention must hold even while the relay is unreachable.
             self._sweep_task = asyncio.create_task(self._sweep_attachments_loop())
             self._limits_task = asyncio.create_task(self._watch_limits())
+            await self.event_outbox.load()
+            self._unsent_task = asyncio.create_task(self._save_unsent_loop())
             self._left_open = await self._read_left_open()
             self._background(self._settle_accounts())
             while not self._stop_event.is_set():
@@ -427,7 +489,7 @@ class CompanionDaemon:
                 self.connect_attempts += 1
                 began = time.monotonic()
                 try:
-                    await self._connect_and_serve()
+                    await self._until_stopped(self._connect_and_serve())
                 # asyncio's own timeout is an OSError only from Python 3.11 on.
                 except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException) as exc:
                     # This version is below the relay's floor, so connecting again would only be refused again. It
@@ -468,11 +530,13 @@ class CompanionDaemon:
                     self._quick_retry_available = False
                     await self._sleep_or_stop(random.uniform(0, RESTART_RETRY_JITTER_S))
                     continue
-                await self._sleep_or_stop(self._backoff)
-                self._backoff = min(self._backoff * 2, self.config.reconnect_max_delay)
+                await self._pause_before_connecting(self._backoff * random.uniform(0.8, 1.2))
         finally:
             await cancel_and_wait(self._sweep_task)
             await cancel_and_wait(self._limits_task)
+            await cancel_and_wait(self._unsent_task)
+            # First of what takes a while: the service manager gives up on a companion that is slow to go.
+            await self._keep_what_was_not_sent()
             await self.accounts_view.stop()
             for task in list(self._background_tasks):
                 await cancel_and_wait(task)
@@ -487,6 +551,87 @@ class CompanionDaemon:
             await self.sdk_adapter.disconnect_all()
             await self.codex_adapter.disconnect_all()
         self.state = "stopped"
+
+    def _next_backoff(self) -> float:
+        return min(self._backoff * 2, self.config.reconnect_max_delay, MAX_RECONNECT_SECONDS)
+
+    async def _pause_before_connecting(self, seconds: float) -> None:
+        """Ends early when this computer gets a network or wakes up: what failed before is worth a try again now."""
+        self._backoff = self._next_backoff()
+        clock = asyncio.get_running_loop().time
+        until = clock() + seconds
+        while not self._stop_event.is_set() and (left := until - clock()) > 0:
+            await self._sleep_or_stop(min(left, link_watch.LOOK_SECONDS))
+            if self.link_watch.look() is not None:
+                self._backoff = self.config.reconnect_initial_delay
+                return
+
+    async def _watch_link_loop(self, ws: Any) -> None:
+        while not self._stop_event.is_set():
+            await self._sleep_or_stop(link_watch.LOOK_SECONDS)
+            news = self.link_watch.look()
+            if news == "moved":
+                # The connection belongs to an address this computer no longer has.
+                raise websockets.exceptions.WebSocketException("this computer is on another network")
+            if news == "slept":
+                try:
+                    await asyncio.wait_for(await ws.ping(), LINK_ANSWER_SECONDS)
+                except asyncio.TimeoutError:
+                    raise websockets.exceptions.WebSocketException("the connection did not survive sleep") from None
+
+    async def _until_stopped(self, serving: Any) -> None:
+        """Serves the connection until it ends. A stop ends it too, also while it is still being made: that can take ten
+        seconds when nothing answers."""
+        task, stopping = asyncio.ensure_future(serving), asyncio.ensure_future(self._stop_event.wait())
+        try:
+            await asyncio.wait({task, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            if not task.done():
+                await asyncio.wait({task}, timeout=CLOSING_SECONDS if self.state == "connected" else 0)
+            if task.done():
+                task.result()
+        finally:
+            await cancel_and_wait(stopping)
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _save_unsent_loop(self) -> None:
+        while not self._stop_event.is_set():
+            await self._sleep_or_stop(SAVE_UNSENT_SECONDS)
+            if self._active_ws is None:
+                await self._collect_unsent()
+            await self.event_outbox.save_what_lasts()
+
+    async def _collect_unsent(self) -> None:
+        """Takes in what the agents said since the connection ended, for as long as there is none. Until then it is only in
+        the sessions' own queues, which are gone with this process."""
+        if self.keyring is None and self.config.computer_id:
+            self.keyring = Keyring(self.config, self.config_path)
+        if self.keyring is None or self.keyring.computer_id is None:
+            return  # never connected: no phone knows of anything here
+        link: Optional[SealedLink] = None
+        taken: list[tuple[Any, str, Event]] = []
+        # Without a pause until all of it is in the outbox: a connection made meanwhile sends only what it finds there.
+        for adapter in (self.sdk_adapter, self.codex_adapter):
+            if not isinstance(adapter, OwnSessions):
+                continue
+            for session_id in [*adapter.discover_sessions(), *adapter.leaving_sessions()]:
+                if session_id in self._starting or len(self.event_outbox) >= MAX_KEPT_UNSENT:
+                    continue
+                for event in adapter.take_waiting(session_id):
+                    link = link or SealedLink(None, self.keyring, self.event_outbox)
+                    link.keep(self._wire_event(event))
+                    taken.append((adapter, session_id, event))
+        for adapter, session_id, event in taken:
+            await self._note_forwarded(adapter, session_id, event)
+
+    async def _keep_what_was_not_sent(self) -> None:
+        """The last thing before the agents are ended: what this run still has goes with the next one's first connection."""
+        try:
+            await self._collect_unsent()
+            await self.event_outbox.save()
+        except Exception:
+            logger.exception("could not keep what was not sent yet")
 
     async def _wait_for_a_new_login(self, state: str, why: str, seconds: float) -> None:
         """Until setup stores another login, or it is time to try this one again. The relay counts refused
@@ -524,8 +669,8 @@ class CompanionDaemon:
         # Field by field, because other parts of the daemon hold this same object.
         for config_field in dataclasses.fields(stored):
             setattr(self.config, config_field.name, getattr(stored, config_field.name))
+        self.observe_adapter.done_alerts = self.config.observe_done_alerts
         self.observe_adapter.set_required_entrypoints(frozenset(self.config.observe_entrypoints))
-        self.observe_adapter.set_auto_approve(self.config.observe_auto_approve)
         # The keys and trusted phones of the account before. The next connection makes one from the new login, and no
         # phone it meets could open what was sealed with the old one.
         self.keyring = None
@@ -536,13 +681,13 @@ class CompanionDaemon:
 
     async def _connect_and_serve(self) -> None:
         self._last_close_code = None
-        # A connection that went quiet without closing (the Mac woke from sleep, a network change) is noticed within about
-        # twenty seconds, not forty, so events are not sent into it for long.
+        # A connection that went quiet without closing is noticed within fifteen seconds, so events are not sent into it for
+        # long. The usual reasons for one, sleep and another network, are noticed sooner: see `_watch_link_loop`.
         # `close_timeout` is waited out twice on such a connection, for an answer that cannot come.
-        async with websockets.connect(
+        async with connect(
             self.config.relay_url,
             max_size=RELAY_MESSAGE_MAX_BYTES,
-            ping_interval=10,
+            ping_interval=5,
             ping_timeout=10,
             close_timeout=1,
         ) as ws:
@@ -552,6 +697,7 @@ class CompanionDaemon:
                 self._last_close_code = ws.close_code
 
     async def _authenticate_and_serve(self, ws) -> None:
+        await self._sleep_or_stop(self._hello_not_before - time.monotonic())
         # The relay decides which versions work together; this only reports its own.
         await ws.send(json.dumps(self._hello()))
         reply = json.loads(await ws.recv())
@@ -613,6 +759,7 @@ class CompanionDaemon:
             asyncio.create_task(self._rotate_token_loop()),
             asyncio.create_task(self._rotate_keys_loop(ws)),
             asyncio.create_task(self._receive_loop(ws)),
+            asyncio.create_task(self._watch_link_loop(ws)),
             asyncio.create_task(self._watch_active_sessions(ws)),
             asyncio.create_task(self._stop_event.wait()),
         ]
@@ -701,6 +848,7 @@ class CompanionDaemon:
         )
         try:
             async for raw in ws:
+                self._heard_at = time.time()
                 try:
                     message = json.loads(raw)
                 except (json.JSONDecodeError, TypeError):
@@ -941,14 +1089,13 @@ class CompanionDaemon:
         client_request_id,
         handed_over: Optional[HandedOver] = None,
     ) -> AdapterProtocol:
-        # No permission_mode: Codex has no interactive per-tool-call approval (it runs under its own auto-review
-        # mode).
         begins_from = handed_over.thread_id if handed_over is not None else None
         await self._start_codex(
             session_id,
             account,
             cwd=cwd,
             model=model,
+            permission_mode=permission_mode,
             sandbox=sandbox,
             client_request_id=client_request_id,
             thread_id=begins_from,
@@ -980,6 +1127,8 @@ class CompanionDaemon:
             account=_account_fields(account),
             **how,
         )
+        # Nothing waits for it: it is for the next time a phone offers a choice.
+        self._background(self.codex_models.learn(account, self.codex_adapter.client_of(session_id)))
 
     async def _start_session_for_agent(
         self,
@@ -1016,6 +1165,8 @@ class CompanionDaemon:
                 handed_over=handed_over,
             )
             self.agent_limits.note_session(session_id, account)
+            if adapter is self.codex_adapter:
+                model = self.codex_adapter.model_of(session_id)  # not one that Codex does not have
             resolved_cwd = adapter.get_cwd(session_id)
             if resolved_cwd:
                 try:
@@ -1139,7 +1290,7 @@ class CompanionDaemon:
         if action.get("kind") == "send_message":
             message, _ = await session_actions.accept_message(self, session_id, action)
             if message is not None:
-                message.note_delivered(self)
+                await message.note_delivered(self)
                 await self.tell_of_session(ws, session_id, "user_message", **message.echo())
             told = f"Your message was not sent. {told}"
         await self.tell_of_session(ws, session_id, "error", message=told, code=why.code)
@@ -1206,7 +1357,13 @@ class CompanionDaemon:
         if kind == "respond_to_permission" and self.login_gate.asks(session_id, action.get("request_id")):
             await self.login_gate.answer(ws, session_id, action)
             return
+        # Before the question about the account: there is nothing to agree to when the message cannot be sent at all.
+        if kind in SENDING_KINDS and await self.continued.refuses(ws, session_id, action):
+            return
         if kind in SENDING_KINDS and await self.login_gate.holds(ws, session_id, action):
+            return
+        if kind == "continue_session":
+            await self.continued.on_continue(ws, session_id, action)
             return
         if kind == "hand_over":
             # Not to the session itself: one at rest is handed over without waking it on its own account.
@@ -1371,8 +1528,8 @@ class CompanionDaemon:
             )
 
     async def save_codex_settings(self, session_id: str, **changed: Optional[str]) -> None:
-        """The same for a Codex session's model or sandbox. A resume without the sandbox the person chose would give a
-        read-only session more access."""
+        """The same for a Codex session's model, sandbox or permission mode. A resume without the sandbox the person chose
+        would give a read-only session more access, and one without the mode would stop asking them."""
         async with self._session_registry_lock:
             await asyncio.to_thread(session_registry.set_codex_settings, session_id, changed, self.session_registry_path)
 
@@ -1407,6 +1564,9 @@ class CompanionDaemon:
                 )
         except Exception:
             logger.exception("session_registry read failed while resuming %r - refusing to resume", session_id)
+            return None
+        # A resume writes to the transcript, and another program may be writing to this one.
+        if saved is None and await self.continued.belongs_elsewhere(session_id):
             return None
         if saved is not None and saved.status == "ended":
             return None
@@ -1486,10 +1646,19 @@ class CompanionDaemon:
             return None
         try:
             await self._start_codex(
-                session_id, account, cwd=saved.cwd, model=saved.model, sandbox=saved.sandbox, **begin
+                session_id,
+                account,
+                cwd=saved.cwd,
+                model=saved.model,
+                sandbox=saved.sandbox,
+                permission_mode=saved.permission_mode,
+                **begin,
             )
         except AccountUnusable as exc:
             self._cannot_go_on[session_id] = exc
+            return None
+        except CodexCannotAsk as exc:
+            self._cannot_go_on[session_id] = AccountUnusable(str(exc))
             return None
         except CodexThreadGone:
             self._cannot_go_on[session_id] = AccountUnusable(
@@ -1506,7 +1675,7 @@ class CompanionDaemon:
                 session_registry.upsert_session,
                 session_id,
                 cwd=saved.cwd,
-                model=saved.model,
+                model=self.codex_adapter.model_of(session_id),
                 permission_mode=saved.permission_mode,
                 account=account.id,
                 thread_id=self.codex_adapter.thread_of(session_id),
@@ -1607,7 +1776,9 @@ class CompanionDaemon:
         if agent is None or not self.open_turns.note(session_id, agent, type_, data):
             return
         try:
-            await asyncio.to_thread(self.open_turns.save, session_id)
+            # Shielded: a companion that is stopped while this waits for a thread would drop it, and call a turn interrupted
+            # after its next start that had ended.
+            await asyncio.shield(asyncio.get_running_loop().run_in_executor(None, self.open_turns.save, session_id))
         except (sqlite3.Error, OSError):
             logger.exception("could not record where session %r stands", session_id)
 
@@ -1667,6 +1838,9 @@ class CompanionDaemon:
                 await asyncio.to_thread(
                     session_registry.mark_session_ended, session_id, self.session_registry_path
                 )
+        # Claude changes its mode by itself too, and a resume starts it in the saved one.
+        if adapter is self.sdk_adapter and event.type == "session_permission_mode":
+            await self._persist_sdk_session_registry(session_id, permission_mode=event.data["permission_mode"])
         # Every message reaches the agent echoed as user_message, whether the phone sent it or a handoff
         # seeded it, so this is where the registry learns the session has a conversation to resume.
         if (
@@ -1762,10 +1936,13 @@ class CompanionDaemon:
             if value
         )
 
-    async def _send_event(self, ws: "websockets.WebSocketClientProtocol", event: Event) -> None:
+    def _wire_event(self, event: Event) -> dict[str, Any]:
         wire = event.to_dict()
         wire["data"] = _redact_secrets(wire["data"], self._secret_values())
-        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": wire}))
+        return wire
+
+    async def _send_event(self, ws: "websockets.WebSocketClientProtocol", event: Event) -> None:
+        await ws.send(json.dumps({"token": self.config.device_token, "type": "event", "event": self._wire_event(event)}))
 
     async def _sleep_or_stop(self, delay: float) -> None:
         """Sleep for `delay` seconds, but wake immediately if `stop()` is called."""
@@ -1813,6 +1990,17 @@ ALREADY_RUNNING = (
 )
 
 
+async def run_until_stopped(daemon: Any) -> None:
+    """Runs until the service manager ends it (an update, a restart, the computer shutting down). It sends SIGTERM, which
+    without this ends the process on the spot, and with it what has not been written down."""
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, daemon.stop)
+    try:
+        await daemon.run()
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
 def main(config_path: Optional[str] = None, status_socket_path: Optional[str] = None) -> None:
     # The service manager writes these lines to a file as they are, so the time has to be in them.
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s:%(name)s:%(message)s")
@@ -1840,7 +2028,7 @@ def main(config_path: Optional[str] = None, status_socket_path: Optional[str] = 
         login_path=None if at_a_terminal else LoginPath(),
     )
     try:
-        asyncio.run(daemon.run())
+        asyncio.run(run_until_stopped(daemon))
     except KeyboardInterrupt:
         daemon.stop()
 

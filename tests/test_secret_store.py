@@ -131,7 +131,7 @@ def test_saving_an_unchanged_snapshot_does_not_overwrite_a_token_set_since(keych
     daemon_snapshot = load_config(path, confirm_secrets=True)
 
     keychain.items["personal_oauth_token"] = "set-from-the-terminal"
-    daemon_snapshot.observe_auto_approve = True
+    daemon_snapshot.digest_use_api = True
     save_config(path, daemon_snapshot)
 
     assert keychain.items["personal_oauth_token"] == "set-from-the-terminal"

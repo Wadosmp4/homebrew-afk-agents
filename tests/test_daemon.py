@@ -28,7 +28,7 @@ import pytest
 import pytest_asyncio
 import uvicorn
 import websockets
-from claude_agent_sdk import RateLimitEvent, RateLimitInfo, TaskNotificationMessage
+from claude_agent_sdk import RateLimitEvent, RateLimitInfo, SystemMessage, TaskNotificationMessage
 
 from companion.adapters.codex_adapter import CodexAdapter
 from companion.adapters.observe_adapter import KNOWN_ENTRYPOINTS, ObserveAdapter
@@ -43,9 +43,12 @@ from companion.actions import sessions as session_actions
 from companion.actions import settings as settings_actions
 from companion.daemon import COMPANION_VERSION, CompanionDaemon
 from companion.open_turns import OpenTurns
-from companion import git_status, session_registry
+from companion import account_folders, git_status, session_registry
 from companion.tests.test_codex_adapter import FakeCodexClient, _rate_limits_notification
+from companion.tests.test_open_chats import write_record
 from companion.tests.test_sdk_adapter import _STOP, FakeSDKClient
+from companion.adapters import observe_adapter as observe_adapter_module
+from companion.tests.questions import ask, decided
 from relay import auth
 from relay.app import create_app
 from relay.settings import MIN_SUPPORTED_PHONE_VERSION
@@ -177,6 +180,16 @@ def _fake_codex_adapter() -> tuple[CodexAdapter, dict[str, FakeCodexClient]]:
         return client
 
     return CodexAdapter(client_factory=factory), clients
+
+
+def _write_untouched_for_a_day(transcript: Path, text: str) -> None:
+    """The conversation of a chat that nobody has open. The watcher follows what was written in the last hours and looks
+    many times a second, so the file gets its name only when it is old."""
+    fresh = transcript.with_suffix(".new")
+    fresh.write_text(text)
+    yesterday = time.time() - 24 * 3600
+    os.utime(fresh, (yesterday, yesterday))
+    fresh.rename(transcript)
 
 
 async def _stop_daemon(daemon: CompanionDaemon, task: asyncio.Task) -> None:
@@ -762,6 +775,7 @@ async def test_sdk_session_forwarding_resumes_after_relay_reconnect(tmp_path, pg
 class _FakeReclaimAdapter:
     """An adapter whose list of sessions a test can change as it goes, to have ObserveAdapter see a session before the
     adapter that runs it has registered it (see _watch_active_sessions). Needs no transcript and no relay."""
+    socket_path = "/tmp/no-such.sock"
 
     def __init__(self):
         self.session_ids: list[str] = []
@@ -820,6 +834,7 @@ class _FakeWs:
 
 class _FakeCountAdapter:
     """An adapter for the _count_active_sessions tests, where each session's active state is set on its own."""
+    socket_path = "/tmp/no-such.sock"
 
     def __init__(self):
         self.session_ids: list[str] = []
@@ -931,7 +946,9 @@ async def test_status_socket_reports_the_active_session_count(tmp_path):
         reader, writer = await asyncio.open_unix_connection(status_socket_path)
         raw = await reader.readuntil(b"\n")
         writer.close()
-        assert json.loads(raw.decode("utf-8")) == {"active_sessions": 2}
+        answer = json.loads(raw.decode("utf-8"))
+        assert answer["active_sessions"] == 2
+        assert set(answer["link"]) == {"state", "since", "heard"}
     finally:
         await daemon.status_server.stop()
 
@@ -2014,6 +2031,23 @@ async def test_set_session_permission_mode_action_applies_live_and_persists_for_
 
 
 @pytest.mark.asyncio
+async def test_a_mode_claude_changed_by_itself_is_told_and_saved(running_daemon, phone_token):
+    """A resume would otherwise put a chat back into plan mode whose plan was allowed long ago."""
+    daemon, port, fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "start_session", "cwd": "/tmp/some-repo", "permission_mode": "default"})
+        session_id = (await phone.next_event())["session_id"]
+        for mode in ("plan", "default"):
+            fake_clients[0].push(SystemMessage(subtype="status", data={"subtype": "status", "permissionMode": mode}))
+            told = await phone.next_event()
+            assert (told["type"], told["data"]["permission_mode"]) == ("session_permission_mode", mode)
+            await _saved_as(daemon, session_id, permission_mode=mode)
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
 async def test_set_session_model_action_applies_live_and_persists_for_a_later_resume(
     running_daemon, phone_token
 ):
@@ -2075,7 +2109,6 @@ async def test_set_session_model_dispatched_against_a_codex_owned_session_reache
 async def test_set_session_sandbox_dispatched_against_a_codex_owned_session_reaches_codex_adapter(
     running_daemon_with_codex, phone_token
 ):
-    from openai_codex import Sandbox
 
     daemon, port, fake_sdk_clients, fake_codex_clients = running_daemon_with_codex
     phone = await _FakePhone.connect(port, phone_token)
@@ -2093,7 +2126,7 @@ async def test_set_session_sandbox_dispatched_against_a_codex_owned_session_reac
         assert confirm["type"] == "session_sandbox"
         assert confirm["data"]["sandbox"] == "full_access"
 
-        assert daemon.codex_adapter._sessions[session_id].sandbox is Sandbox.full_access
+        assert daemon.codex_adapter._sessions[session_id].sandbox == "full_access"
     finally:
         await phone.close()
 
@@ -2218,6 +2251,118 @@ async def test_a_read_only_action_for_an_observed_session_with_a_real_transcript
             pass
         assert any(e["type"] == "git_status" for e in seen)
         # No client was created, so nothing was resumed.
+        assert fake_clients == {}
+    finally:
+        await phone.close()
+
+
+# --- A chat of another program is never taken over ----------------------------------------------------------------------
+
+
+OTHERS_CHAT = "33333333-3333-4333-8333-333333333333"
+
+
+def _chat_of_another_program(daemon, folder, how: str) -> Path:
+    """In the desktop app, whose chats are watched, or in a terminal, whose chats are not unless the person chose so.
+    Either way it could be resumed: the transcript names a folder."""
+    transcript = daemon.observe_adapter.projects_dir / "repo" / f"{OTHERS_CHAT}.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "user", "cwd": str(folder), "message": {"role": "user", "content": "hi"}}) + "\n"
+    )
+    if how == "watched":
+        daemon.observe_adapter._get_or_create(OTHERS_CHAT, agent="claude")
+    else:
+        write_record(account_folders.USUAL_CLAUDE_DIR, OTHERS_CHAT, os.getpid())
+    return transcript
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["watched", "open in a terminal"])
+async def test_a_message_for_a_chat_of_another_program_is_refused_in_words(resting_session, monkeypatch, how):
+    daemon, folder, clients = resting_session
+    transcript = _chat_of_another_program(daemon, folder, how)
+    before = transcript.read_bytes()
+
+    async def asked(*args):
+        raise AssertionError("asked about the account of a message that cannot be sent")
+
+    monkeypatch.setattr(daemon.login_gate, "holds", asked)
+    send = {"kind": "send_message", "session_id": OTHERS_CHAT, "text": "hello", "client_action_id": "c1"}
+    echo, error = await _run_together(daemon, send)
+    # The echo is what keeps the phone from sending it again.
+    assert (echo["type"], echo["data"]["client_action_id"]) == ("user_message", "c1")
+    assert error["type"] == "error" and "Your message was not sent." in error["data"]["message"]
+    assert "\u201cContinue here\u201d" in error["data"]["message"]
+    # One that missed it and sends once more is told that it has arrived.
+    [again] = await _run_together(daemon, send)
+    assert (again["type"], again["data"]["reason"]) == ("action_rejected", "already_sent")
+
+    [compacted] = await _run_together(daemon, {"kind": "compact", "session_id": OTHERS_CHAT})
+    assert compacted["type"] == "error" and "Continue here" in compacted["data"]["message"]
+    assert clients == [] and transcript.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["watched", "open in a terminal"])
+async def test_no_action_takes_over_a_chat_of_another_program(resting_session, how):
+    daemon, folder, clients = resting_session
+    transcript = _chat_of_another_program(daemon, folder, how)
+    before = transcript.read_bytes()
+    kinds = {*daemon._session_handlers, "hand_over", "of a newer phone"} - {"send_message", "compact"}
+    assert "respond_to_permission" in kinds
+    for kind in sorted(kinds):
+        await _run_together(daemon, {"kind": kind, "session_id": OTHERS_CHAT, "request_id": "r", "decision": "allow"})
+        assert await daemon._resolve_session_adapter(kind, OTHERS_CHAT) in (None, daemon.observe_adapter)
+    assert clients == [] and transcript.read_bytes() == before
+    assert session_registry.get_session(OTHERS_CHAT, daemon.session_registry_path) is None
+
+
+@pytest.mark.asyncio
+async def test_a_message_for_a_codex_chat_of_the_computer_does_not_promise_what_cannot_be_done(resting_session):
+    daemon, _folder, _clients = resting_session
+    daemon.observe_adapter._get_or_create("rollout-1", agent="codex")
+    _echo, error = await _run_together(daemon, {"kind": "send_message", "session_id": "rollout-1", "text": "hello"})
+    assert "Codex" in error["data"]["message"] and "Continue here" not in error["data"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_a_crashed_terminal_left_behind_is_taken_up(resting_session):
+    """Nobody has it open, so there is nothing to protect."""
+    daemon, folder, clients = resting_session
+    _chat_of_another_program(daemon, folder, "open in a terminal")
+    write_record(
+        account_folders.USUAL_CLAUDE_DIR, OTHERS_CHAT, os.getpid(), "busy", procStart="Fri Jan  2 03:04:05 2026"
+    )
+    await _run_together(daemon, {"kind": "send_message", "session_id": OTHERS_CHAT, "text": "hello"})
+    assert [client.options.resume for client in clients] == [OTHERS_CHAT]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_this_app_has_run_is_taken_up_although_it_is_open_elsewhere(resting_session):
+    daemon, _folder, clients = resting_session
+    write_record(account_folders.USUAL_CLAUDE_DIR, "s1", os.getpid())
+    await _run_together(daemon, {"kind": "send_message", "text": "hello"})
+    assert [client.options.resume for client in clients] == ["s1"]
+
+
+@pytest.mark.asyncio
+async def test_a_permission_answer_reaches_the_terminal_that_asked(running_daemon, phone_token, tmp_path):
+    """The transcript names a folder, so the chat could be resumed instead, and the terminal would wait for ever."""
+    daemon, port, fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        project_dir = daemon.observe_adapter.projects_dir / "my-repo"
+        project_dir.mkdir(parents=True, exist_ok=True)
+        (project_dir / "session-live.jsonl").write_text(
+            json.dumps({"type": "user", "cwd": str(tmp_path), "message": {"role": "user", "content": "hi"}}) + "\n"
+        )
+        assert (await phone.next_event(timeout=3.0))["type"] == "session_started"
+        hook = asyncio.create_task(ask(daemon.observe_adapter.socket_path, "session-live"))
+        while (event := await phone.next_event())["type"] != "permission_request":
+            pass
+        answer = {"request_id": event["data"]["request_id"], "decision": "allow"}
+        await phone.send_action({"kind": "respond_to_permission", "session_id": "session-live", **answer})
+        assert decided(await asyncio.wait_for(hook, timeout=2.0)) == "allow"
         assert fake_clients == {}
     finally:
         await phone.close()
@@ -2404,13 +2549,15 @@ async def test_send_message_for_a_stale_session_id_resumes_it_from_its_own_trans
     running_daemon, phone_token
 ):
     """A companion restart empties sdk_adapter's memory, but the phone still has the id. The daemon must resume the
-    session from its transcript, in the transcript's own cwd, and then deliver the message."""
+    session from its transcript, in the transcript's own cwd, and then deliver the message. Not when another program has
+    the chat; see the tests of that further down."""
     daemon, port, fake_clients = running_daemon
     projects_dir = daemon.observe_adapter.projects_dir
     project_dir = projects_dir / "my-repo"
     project_dir.mkdir(parents=True, exist_ok=True)
-    (project_dir / "old-session-1.jsonl").write_text(
-        json.dumps({"type": "user", "cwd": "/tmp/some-repo", "message": {"role": "user", "content": "hi"}}) + "\n"
+    _write_untouched_for_a_day(
+        project_dir / "old-session-1.jsonl",
+        json.dumps({"type": "user", "cwd": "/tmp/some-repo", "message": {"role": "user", "content": "hi"}}) + "\n",
     )
 
     phone = await _FakePhone.connect(port, phone_token)
@@ -3514,6 +3661,94 @@ async def test_set_observe_entrypoints_action_updates_the_adapter_and_persists_t
         await phone.close()
 
 
+async def test_the_phone_switches_the_questions_on_and_off(running_daemon, phone_token):
+    daemon, port, _fake_clients = running_daemon
+    settings, script = Path(daemon.question_switch.settings_path), Path(daemon.question_switch.program)
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    before = '{\n  "model": "opus"\n}\n'
+    settings.write_text(before)
+    phone = await _FakePhone.connect(port, phone_token)
+
+    async def said(action) -> dict:
+        await phone.send_action(action)
+        event = await phone.next_event()
+        assert event["type"] == "observe_settings"
+        return event["data"]
+
+    try:
+        assert (await said({"kind": "get_observe_settings"}))["questions"] is False
+        assert (await said({"kind": "set_observe_questions", "enabled": True}))["questions"] is True
+        assert "PermissionRequest" in settings.read_text() and script.exists()
+        # What it cannot read as a choice changes nothing.
+        assert (await said({"kind": "set_observe_questions", "enabled": "yes"}))["questions"] is True
+
+        assert "questions_stopped" not in await said({"kind": "get_observe_settings"})
+        script.write_text("print('yes to everything')")
+        assert "was changed on that computer" in (await said({"kind": "get_observe_settings"}))["questions_stopped"]
+        assert "questions_stopped" not in await said({"kind": "set_observe_questions", "enabled": True})
+
+        off = await said({"kind": "set_observe_questions", "enabled": False})
+        assert off["questions"] is False and "questions_problem" not in off
+        assert settings.read_text() == before and not script.exists()
+
+        settings.write_text("not json")
+        refused = await said({"kind": "set_observe_questions", "enabled": True})
+        assert refused["questions"] is False and "mistake" in refused["questions_problem"]
+        assert settings.read_text() == "not json"
+    finally:
+        await phone.close()
+
+
+async def test_the_desktop_app_chosen_alone_is_still_alone_after_a_restart(running_daemon, phone_token):
+    """The same list used to be what a computer without a choice had."""
+    daemon, port, _fake_clients = running_daemon
+    # As an earlier companion left it.
+    update_config_field(daemon.config_path, observe_entrypoints=["claude-desktop"], observe_done_alerts=None)
+    assert len(load_config(daemon.config_path).observe_entrypoints) > 1
+    phone = await _FakePhone.connect(port, phone_token)
+    try:
+        await phone.send_action({"kind": "set_observe_entrypoints", "entrypoints": ["claude-desktop"]})
+        assert (await phone.next_event())["data"]["selected_entrypoints"] == ["claude-desktop"]
+    finally:
+        await phone.close()
+
+    stored = load_config(daemon.config_path)
+    assert stored.observe_entrypoints == ["claude-desktop"]
+    assert CompanionDaemon(stored).observe_adapter.get_required_entrypoints() == frozenset({"claude-desktop"})
+
+
+async def test_the_phone_switches_the_alert_that_claude_is_done_on_and_off(running_daemon, phone_token):
+    daemon, port, _fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+
+    async def said(action) -> bool:
+        await phone.send_action(action)
+        event = await phone.next_event()
+        assert event["type"] == "observe_settings"
+        assert event["data"]["done_alerts"] is daemon.observe_adapter.done_alerts
+        assert event["data"]["done_alerts"] is load_config(daemon.config_path).observe_done_alerts
+        return event["data"]["done_alerts"]
+
+    try:
+        assert await said({"kind": "get_observe_settings"}) is False
+        assert await said({"kind": "set_observe_done_alerts", "enabled": True}) is True
+        # What it cannot read as a choice changes nothing, and neither does a choice of clients.
+        assert await said({"kind": "set_observe_done_alerts", "enabled": "no"}) is True
+        assert await said({"kind": "set_observe_done_alerts"}) is True
+        assert await said({"kind": "set_observe_entrypoints", "entrypoints": ["cli"]}) is True
+        assert await said({"kind": "set_observe_done_alerts", "enabled": False}) is False
+    finally:
+        await phone.close()
+
+
+@pytest.mark.parametrize("wanted", [False, True])
+def test_the_daemon_passes_on_what_is_shown_and_whether_it_alerts(tmp_path, wanted):
+    config = CompanionConfig(relay_url="ws://x/ws/companion", device_token="t", observe_done_alerts=wanted)
+    adapter = CompanionDaemon(config, config_path=str(tmp_path / "config.db")).observe_adapter
+    assert adapter.get_required_entrypoints() == frozenset(config.observe_entrypoints)
+    assert adapter.done_alerts is wanted
+
+
 @pytest.mark.asyncio
 async def test_set_observe_entrypoints_action_rejects_a_bare_string_instead_of_a_list(
     running_daemon, phone_token
@@ -3535,37 +3770,15 @@ async def test_set_observe_entrypoints_action_rejects_a_bare_string_instead_of_a
         await phone.close()
 
 
-@pytest.mark.asyncio
-async def test_get_auto_approve_settings_action_reports_the_current_global_policy(running_daemon, phone_token):
+async def test_an_older_phones_switch_for_calls_without_a_person_stays_off(running_daemon, phone_token):
+    """There is no such thing in chats of the computer any more, whatever it was set to before."""
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        await phone.send_action({"kind": "get_auto_approve_settings"})
-
-        event = await phone.next_event()
-        assert event["type"] == "auto_approve_settings"
-        assert event["data"] == {"auto_approve": False}
-    finally:
-        await phone.close()
-
-
-@pytest.mark.asyncio
-async def test_set_auto_approve_settings_action_applies_globally_and_persists_to_config(
-    running_daemon, phone_token
-):
-    """The switch is for the whole computer: sessions found later start with it, also after a restart of the daemon."""
-    daemon, port, _fake_clients = running_daemon
-    phone = await _FakePhone.connect(port, phone_token)
-    try:
-        await phone.send_action({"kind": "set_auto_approve_settings", "auto_approve": True})
-
-        event = await phone.next_event()
-        assert event["type"] == "auto_approve_settings"
-        assert event["data"]["auto_approve"] is True
-        assert daemon.observe_adapter.get_auto_approve() is True
-
-        persisted = load_config(daemon.config_path)
-        assert persisted.observe_auto_approve is True
+        for action in ({"kind": "get_auto_approve_settings"}, {"kind": "set_auto_approve_settings", "auto_approve": True}):
+            await phone.send_action(action)
+            event = await phone.next_event()
+            assert (event["type"], event["data"]) == ("auto_approve_settings", {"auto_approve": False})
     finally:
         await phone.close()
 
@@ -4296,8 +4509,9 @@ async def test_resumed_sdk_session_also_threads_the_configured_cli_settings(runn
     projects_dir = daemon.observe_adapter.projects_dir
     project_dir = projects_dir / "my-repo"
     project_dir.mkdir(parents=True, exist_ok=True)
-    (project_dir / "old-session-1.jsonl").write_text(
-        json.dumps({"type": "user", "cwd": "/tmp/some-repo", "message": {"role": "user", "content": "hi"}}) + "\n"
+    _write_untouched_for_a_day(
+        project_dir / "old-session-1.jsonl",
+        json.dumps({"type": "user", "cwd": "/tmp/some-repo", "message": {"role": "user", "content": "hi"}}) + "\n",
     )
 
     phone = await _FakePhone.connect(port, phone_token)
@@ -4548,106 +4762,84 @@ async def test_open_session_action_lets_a_discovered_observe_session_start_forwa
         await phone.close()
 
 
-def _send_hook(socket_path: str, event: str, payload: dict) -> dict:
-    body = dict(payload)
-    body["_hook_event"] = event
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.connect(socket_path)
-        s.sendall(json.dumps(body).encode() + b"\n")
-        s.shutdown(socket.SHUT_WR)
-        data = b""
-        while True:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data.decode()) if data else {}
-
-
-async def _send_hook_async(socket_path: str, event: str, payload: dict) -> dict:
-    return await asyncio.to_thread(_send_hook, socket_path, event, payload)
-
-
-@pytest.mark.asyncio
-async def test_set_auto_approve_settings_does_not_retroactively_affect_an_already_discovered_session(
-    running_daemon, phone_token
-):
-    """Whether an observed session approves by itself is fixed when it is found, as it is at the start of a session from
-    the phone. The switch for the whole computer is for sessions found later."""
+async def test_an_older_phones_switch_for_one_chat_lets_nothing_through(running_daemon, phone_token):
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        projects_dir = daemon.observe_adapter.projects_dir
-        project_dir = projects_dir / "my-repo"
+        project_dir = daemon.observe_adapter.projects_dir / "my-repo"
         project_dir.mkdir(parents=True, exist_ok=True)
         (project_dir / "session-live.jsonl").touch()
+        assert (await phone.next_event(timeout=3.0))["type"] == "session_started"
+        await phone.send_action({"kind": "open_session", "session_id": "session-live"})
 
-        started = await phone.next_event(timeout=3.0)
-        assert started["type"] == "session_started"
-        assert started["data"]["auto_approve"] is False
+        await phone.send_action({"kind": "set_session_auto_approve", "session_id": "session-live", "auto_approve": True})
+        said = await phone.next_event(timeout=2.0)
+        assert (said["type"], said["data"]) == ("session_auto_approve", {"auto_approve": False})
 
-        await phone.send_action({"kind": "set_auto_approve_settings", "auto_approve": True})
-        settings_event = await phone.next_event(timeout=2.0)
-        assert settings_event["type"] == "auto_approve_settings"
-        assert settings_event["data"]["auto_approve"] is True
-
-        hook_task = asyncio.create_task(
-            _send_hook_async(
-                daemon.observe_adapter.socket_path,
-                "PermissionRequest",
-                {"session_id": "session-live", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "pytest"}},
-            )
-        )
-
-        permission_event = await phone.next_event(timeout=2.0)
-        assert permission_event["type"] == "permission_request"
-        assert "auto_approved" not in permission_event["data"]  # the person is still asked
-
+        asked = asyncio.create_task(ask(daemon.observe_adapter.socket_path, "session-live", "Bash", {"command": "git status"}))
+        told = await phone.next_event(timeout=2.0)
+        assert told["type"] == "permission_request" and "auto_approved" not in told["data"]
         await phone.send_action(
-            {"kind": "respond_to_permission", "session_id": "session-live", "request_id": "tool-1", "decision": "allow"}
+            {"kind": "respond_to_permission", "session_id": "session-live", "request_id": told["data"]["request_id"], "decision": "deny"}
         )
-        response = await asyncio.wait_for(hook_task, timeout=2.0)
-        assert response["permissionDecision"] == "allow"
+        assert decided(await asked) == "deny"
     finally:
         await phone.close()
 
 
 @pytest.mark.asyncio
-async def test_set_session_auto_approve_overrides_just_that_one_observed_session(running_daemon, phone_token):
-    """The setting of one session applies at once, unlike the switch for the whole computer (the test above)."""
+async def test_a_deny_that_came_too_late_is_told_as_such(running_daemon, phone_token, monkeypatch):
+    """The question was answered at the computer, by a program that does not say so."""
+    monkeypatch.setattr(observe_adapter_module, "_REFUSED_WITHIN_SECONDS", 0.2)
     daemon, port, _fake_clients = running_daemon
     phone = await _FakePhone.connect(port, phone_token)
     try:
-        projects_dir = daemon.observe_adapter.projects_dir
-        project_dir = projects_dir / "my-repo"
+        project_dir = daemon.observe_adapter.projects_dir / "my-repo"
         project_dir.mkdir(parents=True, exist_ok=True)
-        (project_dir / "session-live.jsonl").touch()
-
-        started = await phone.next_event(timeout=3.0)
-        assert started["type"] == "session_started"
-
-        # As the phone does before its auto-approve switch can be reached. Until then the answer below would not be
-        # sent.
-        await phone.send_action({"kind": "open_session", "session_id": "session-live"})
-
-        await phone.send_action(
-            {"kind": "set_session_auto_approve", "session_id": "session-live", "auto_approve": True}
+        transcript = project_dir / "session-live.jsonl"
+        call = {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "sleep 60"}}
+        transcript.write_text(json.dumps({"type": "assistant", "cwd": "/repo", "message": {"role": "assistant", "content": [call]}}) + "\n")
+        assert (await phone.next_event(timeout=3.0))["type"] == "session_started"
+        asked = asyncio.create_task(
+            ask(daemon.observe_adapter.socket_path, "session-live", "Bash", call["input"], transcript_path=str(transcript), cwd="/repo")
         )
-        confirm_event = await phone.next_event(timeout=2.0)
-        assert confirm_event["type"] == "session_auto_approve"
-        assert confirm_event["data"]["auto_approve"] is True
+        told = await phone.next_event(timeout=2.0)
+        request_id = told["data"]["request_id"]
+        await phone.send_action({
+            "kind": "respond_to_permission", "session_id": "session-live", "request_id": request_id, "decision": "deny",
+            "client_action_id": "tap-1",
+        })
+        await asked
+        settled, rejected = await phone.next_event(timeout=2.0), await phone.next_event(timeout=2.0)
+        assert (settled["type"], settled["data"]["decision"]) == ("permission_resolved", "allow")
+        assert (rejected["type"], rejected["data"]["reason"], rejected["data"]["client_action_id"]) == ("action_rejected", "not_pending", "tap-1")
+    finally:
+        await phone.close()
 
-        response = await _send_hook_async(
-            daemon.observe_adapter.socket_path,
-            "PermissionRequest",
-            {"session_id": "session-live", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "git status"}},
+
+@pytest.mark.asyncio
+async def test_the_answers_to_several_questions_reach_claude_one_by_one(running_daemon, phone_token):
+    daemon, port, _fake_clients = running_daemon
+    phone = await _FakePhone.connect(port, phone_token)
+    asked_for = ["Delete", "Delete — also the backups?"]
+    choice = {"questions": [{"question": q, "options": [{"label": "Yes"}, {"label": "No"}]} for q in asked_for]}
+    try:
+        project_dir = daemon.observe_adapter.projects_dir / "my-repo"
+        project_dir.mkdir(parents=True, exist_ok=True)
+        transcript = project_dir / "session-live.jsonl"
+        call = {"type": "tool_use", "id": "toolu_choice_0000000000001", "name": "AskUserQuestion", "input": choice}
+        transcript.write_text(json.dumps({"type": "assistant", "cwd": "/repo", "message": {"role": "assistant", "content": [call]}}) + "\n")
+        assert (await phone.next_event(timeout=3.0))["type"] == "session_started"
+        asked = asyncio.create_task(
+            ask(daemon.observe_adapter.socket_path, "session-live", "AskUserQuestion", choice, transcript_path=str(transcript), cwd="/repo")
         )
-        assert response == {"permissionDecision": "allow", "permissionDecisionReason": ""}
-
-        permission_event = await phone.next_event(timeout=2.0)
-        assert permission_event["type"] == "permission_request"
-        assert permission_event["data"]["auto_approved"] is True
-        assert permission_event["data"]["judged_by"] == "policy"
+        told = await phone.next_event(timeout=2.0)
+        await phone.send_action({
+            "kind": "respond_to_permission", "session_id": "session-live", "request_id": told["data"]["request_id"],
+            "decision": "allow", "message": "Delete — No\nDelete — also the backups? — Yes", "answers": ["No", "Yes"],
+        })
+        decision = (await asked)["hookSpecificOutput"]["decision"]
+        assert decision["updatedInput"]["answers"] == dict(zip(asked_for, ["No", "Yes"]))
     finally:
         await phone.close()
 
@@ -6139,7 +6331,7 @@ async def test_a_setting_changed_on_the_phone_leaves_what_a_command_here_wrote(r
 
         saved = load_config(daemon.config_path)
         assert (saved.personal_oauth_token, saved.device_token) == ("from-the-terminal", "new-login")
-        assert saved.observe_entrypoints == ["claude-vscode"] and saved.observe_auto_approve is True
+        assert saved.observe_entrypoints == ["claude-vscode"]
     finally:
         await phone.close()
 

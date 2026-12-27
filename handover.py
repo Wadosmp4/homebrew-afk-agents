@@ -25,7 +25,7 @@ from typing import Any, Optional
 
 from . import digest, git_status, history, private_files, session_registry
 from .adapters.cli_support import SessionStartError
-from .adapters.codex_adapter import CodexThreadGone
+from .adapters.codex_adapter import CodexCannotAsk, CodexThreadGone
 from .agent_accounts import CLAUDE, CODEX, SECRET, AgentAccount
 from .attachments import is_valid_id
 from .limit_book import family_of
@@ -103,6 +103,16 @@ class _Source:
     thread_id: Optional[str]
     # Nobody has written to it yet, so there is nothing to take along.
     is_empty: bool = False
+
+
+# The permission modes of Claude in which nobody is asked. Any other one, also one that is new, counts as asking.
+_NOBODY_IS_ASKED = frozenset({"auto", "bypassPermissions"})
+
+
+def _asks_as_before(source: _Source) -> Optional[str]:
+    """The permission mode for the other agent. Someone who is asked by Claude is asked by Codex too: without a word Codex
+    decides for itself. Claude asks when it is told nothing."""
+    return "default" if source.agent == CLAUDE and source.permission_mode not in _NOBODY_IS_ASKED else None
 
 
 class Handovers:
@@ -217,7 +227,7 @@ class Handovers:
             try:
                 new_id = await self._start(ws, source, target, stop, takes_all)
             except SessionStartError as exc:
-                await self._note_refusal(source, exc.said)
+                await self.note_refusal(await self._owner(source.session_id), exc.said)
                 raise HandoverRefused(f"Claude Code did not take the conversation: {exc.said}", OFFER_SUMMARY) from None
             if request_id:
                 self._done[(session_id, request_id)] = new_id
@@ -335,7 +345,7 @@ class Handovers:
                 cwd=source.cwd,
                 account=target,
                 model=source.model if same else None,
-                permission_mode=source.permission_mode if same else None,
+                permission_mode=source.permission_mode if same else _asks_as_before(source),
                 sandbox=source.sandbox if same else None,
                 handed_over=HandedOver(source.session_id, copy, thread_id),
             )
@@ -343,6 +353,8 @@ class Handovers:
             raise
         except CodexThreadGone:
             raise _conversation_gone(source) from None
+        except CodexCannotAsk as exc:
+            raise HandoverRefused(str(exc)) from None
         except Exception:
             logger.exception("handing over session %r started nothing", source.session_id)
             raise HandoverRefused(f"Could not start a new {AGENT_NAMES[target.agent]} session.") from None
@@ -485,7 +497,9 @@ class Handovers:
 
     async def stays_in_company(self, session_id: str) -> bool:
         """Whether Claude has said for this chat's company that its conversations may not leave."""
-        owner = await self._owner(session_id)
+        return await self.keeps_its_chats(await self._owner(session_id))
+
+    async def keeps_its_chats(self, owner: Optional[Login]) -> bool:
         if owner is None:
             return False
         return await asyncio.to_thread(self._ctx.accounts.store.setting, _stays(owner)) is not None
@@ -495,9 +509,8 @@ class Handovers:
         login = await self._ctx.accounts.login_now(target) if target.kind != SECRET else None
         return owner is not None and login is not None and login.organization_id == owner.organization_id
 
-    async def _note_refusal(self, source: _Source, said: str) -> None:
+    async def note_refusal(self, owner: Optional[Login], said: str) -> None:
         """Remembers a refusal that names the company or its rules. Any other is only shown."""
-        owner = await self._owner(source.session_id)
         words = said.lower()
         if owner is not None and any(word in words for word in ("organization", "organisation", "admin", "policy")):
             await asyncio.to_thread(self._ctx.accounts.store.set_setting, _stays(owner), "refused")

@@ -131,6 +131,15 @@ def test_a_command_is_opened_and_stamped_with_what_the_relay_says(link):
     "message",
     [
         {"type": "action", "action": {"kind": "send_message", "requester_device_id": PHONE_ID}},
+        # Nor can the relay say yes to Claude, or have the settings of Claude Code changed.
+        {
+            "type": "action",
+            "action": {
+                "kind": "respond_to_permission", "session_id": "s1", "request_id": "r1", "decision": "allow",
+                "requester_device_id": PHONE_ID,
+            },
+        },
+        {"type": "action", "action": {"kind": "set_observe_questions", "enabled": True, "requester_device_id": PHONE_ID}},
         {"type": "action", "action": None},
         {"type": "transfer", "from_device_id": PHONE_ID, "transfer": {"kind": "offer", "transfer_id": "t"}},
         {"type": "transfer", "from_device_id": "stranger", "transfer": {"kind": "offer"}},

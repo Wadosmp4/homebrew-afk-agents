@@ -32,8 +32,16 @@ logger = logging.getLogger(__name__)
 # Where an early version kept the config. Read by name at call time, so that a test can point it elsewhere.
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.config/afk-agents/config.json")
 
-# What `setup` and `pair` use when --relay-url is not given. May be unset: the address then has to be given.
+# What `setup` and `pair` use when --relay-url is not given. May be unset: `setup` then needs a code that carries the
+# address, or one it saved. The public service's own address is not written anywhere in this public code, so that it is
+# not handed to people who would attack it. The app gives it to the computer inside that code (invite.py).
 DEFAULT_RELAY_URL = os.environ.get("AFK_RELAY_URL")
+
+# The clients in which a person starts a chat by hand. A script's sessions (the SDKs, `claude -p`) are not among them:
+# there can be hundreds, and nobody looks for them on a phone.
+OBSERVED_BY_DEFAULT = ("claude-desktop", "claude-vscode", "cli")
+# What a config written without `observe_done_alerts` holds when its owner has not chosen any clients, by its age.
+_OBSERVED_WITHOUT_A_CHOICE = (["claude-desktop"], list(OBSERVED_BY_DEFAULT))
 
 
 @dataclass
@@ -45,13 +53,13 @@ class CompanionConfig:
     reconnect_max_delay: float = 30.0
     # How often the daemon looks for sessions it does not forward yet: ObserveAdapter has no "new session" callback.
     observe_scan_interval: float = 1.0
-    # Which Claude Code clients' sessions are watched. ~/.claude/projects is shared by every client and project on the
-    # computer, so without this an unrelated repo opened elsewhere would show on the phone too. The phone changes it
-    # with set_observe_entrypoints.
-    observe_entrypoints: list[str] = field(default_factory=lambda: ["claude-desktop"])
-    # Whether watched sessions use the rule-based auto-approve (companion/auto_approve.py). The phone changes it with
-    # set_auto_approve_settings.
-    observe_auto_approve: bool = False
+    # Which Claude Code clients' sessions are watched. ~/.claude/projects is shared by every client on the computer. None
+    # chosen means every client. The phone changes it with set_observe_entrypoints.
+    observe_entrypoints: list[str] = field(default_factory=lambda: list(OBSERVED_BY_DEFAULT))
+    # Whether the phone is alerted when a turn ends in one of them and nobody is at the computer. Off unless asked for: a
+    # person at work there ends one every few minutes. The phone changes it with set_observe_done_alerts. See
+    # `_settle_observed` for a config stored without it.
+    observe_done_alerts: bool = False
     # Which Claude Code program new sessions run, and with what environment. cli_env is never None: the SDK takes a dict.
     cli_path: Optional[str] = None
     cli_env: dict[str, str] = field(default_factory=dict)
@@ -79,15 +87,20 @@ class CompanionConfig:
     e2ee_epochs: Optional[str] = None
     e2ee_phones: dict[str, str] = field(default_factory=dict)
     computer_id: Optional[str] = None
+    # The number of the last move of the relay this computer followed (companion/actions/relay_move.py). 0 for none.
+    relay_move: int = 0
 
 
 # --- SQLite-backed storage ---
 
 # The fields not stored as plain text. Kept by hand: with postponed annotations the dataclass's types are only strings
 # at run time.
-_JSON_FIELDS = frozenset({"observe_entrypoints", "cli_env", "e2ee_phones"})
-_BOOL_FIELDS = frozenset({"observe_auto_approve", "digest_use_api"})
+# `observe_done_alerts` is among the JSON ones because there a column added since the row was written can be
+# told from one that says no.
+_JSON_FIELDS = frozenset({"observe_entrypoints", "observe_done_alerts", "cli_env", "e2ee_phones"})
+_BOOL_FIELDS = frozenset({"digest_use_api"})
 _FLOAT_FIELDS = frozenset({"heartbeat_interval", "reconnect_initial_delay", "reconnect_max_delay", "observe_scan_interval"})
+_INT_FIELDS = frozenset({"relay_move"})
 
 # Used by CREATE TABLE, INSERT and SELECT alike, so a new field cannot be missing from one of them.
 _CONFIG_FIELDS: list[str] = [f.name for f in dataclasses.fields(CompanionConfig)]
@@ -97,7 +110,7 @@ _CONFIG_UPDATE_SET = ", ".join(f"{name} = excluded.{name}" for name in _CONFIG_F
 
 
 def _column_type(name: str) -> str:
-    if name in _BOOL_FIELDS:
+    if name in _BOOL_FIELDS or name in _INT_FIELDS:
         return "INTEGER"
     if name in _FLOAT_FIELDS:
         return "REAL"
@@ -120,11 +133,29 @@ def _from_column_value(name: str, value: Any) -> Any:
         # A column added since the row was written reads NULL; every switch defaults off, and None would fail
         # the next save's int().
         return bool(value) if value is not None else False
+    if name in _INT_FIELDS:
+        return value if value is not None else 0
     return value
+
+
+def _settle_observed(data: dict[str, Any]) -> None:
+    """Fills in `observe_done_alerts` for a config stored without it. Whoever chose clients keeps them, with the alerts
+    they have had. The list as it is without a choice becomes the present default. Someone who went through the switches
+    and ended on that same list cannot be told apart, and gets the default as well; a choice made from now on is stored
+    with `observe_done_alerts` and stays."""
+    if data.get("observe_done_alerts") is not None:
+        return
+    chosen = data.get("observe_entrypoints")
+    if chosen is None or chosen in _OBSERVED_WITHOUT_A_CHOICE:
+        data["observe_entrypoints"] = list(OBSERVED_BY_DEFAULT)
+        data["observe_done_alerts"] = False
+    else:
+        data["observe_done_alerts"] = True
 
 
 def _row_to_config(row: tuple) -> CompanionConfig:
     data = {name: _from_column_value(name, value) for name, value in zip(_CONFIG_FIELDS, row)}
+    _settle_observed(data)
     # Nothing may set environment variables for the Claude process, so entries stored by an earlier version are
     # never applied, and the next save clears them.
     data["cli_env"] = {}
@@ -307,6 +338,17 @@ def update_config_field(path: str, **fields: Any) -> None:
         _copy_to_store(path, store, secrets)
 
 
+def load_stored_row(path: str) -> CompanionConfig:
+    """The database's row without a look in the Keychain, so without the secrets that live there. For a computer whose
+    login is gone from it: the address it used and the phones it knew are still in the row. Raises FileNotFoundError
+    when there is none."""
+    with contextlib.closing(_connect(path)) as conn:
+        row = conn.execute(f"SELECT {_CONFIG_COLUMNS} FROM config WHERE id = 1").fetchone()
+    if row is None:
+        raise FileNotFoundError(f"No companion config found in {path!r}")
+    return _row_to_config(row)
+
+
 def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH, confirm_secrets: bool = False) -> CompanionConfig:
     """The stored config. With no row yet, it imports the JSON file of an early version. Looking for the row, reading
     the file and inserting are one BEGIN IMMEDIATE transaction, so two processes doing this at once cannot both insert.
@@ -337,7 +379,9 @@ def load_config(path: str = DEFAULT_SESSION_REGISTRY_PATH, confirm_secrets: bool
         with open(DEFAULT_CONFIG_PATH) as f:
             legacy_data = json.load(f)
         # A key from a setting that no longer exists is dropped rather than failing the whole import.
-        config = CompanionConfig(**{k: v for k, v in legacy_data.items() if k in _CONFIG_FIELDS and k != "cli_env"})
+        known = {k: v for k, v in legacy_data.items() if k in _CONFIG_FIELDS and k != "cli_env"}
+        _settle_observed(known)
+        config = CompanionConfig(**known)
         data = asdict(config)
         values = tuple(_to_column_value(name, data[name]) for name in _CONFIG_FIELDS)
         conn.execute(

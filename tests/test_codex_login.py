@@ -99,14 +99,16 @@ async def test_a_login_the_users_own_codex_renews_meanwhile_is_kept(codex_home):
 
 
 def test_only_a_session_on_the_key_gets_the_setting(monkeypatch):
-    import openai_codex
+    from companion.adapters import codex_engine, codex_features
 
     configs = []
-    monkeypatch.setattr(openai_codex, "AsyncCodex", lambda config=None: configs.append(config))
+    monkeypatch.setattr(codex_engine, "Codex", configs.append)
     codex_adapter_module.new_client()
     codex_adapter_module.new_client(key_in_memory=True)
     codex_adapter_module.new_client({"CODEX_HOME": "/an/account"})
 
-    assert configs[0].config_overrides == () and configs[0].env is None
-    assert configs[1].config_overrides == ('cli_auth_credentials_store="ephemeral"',)
-    assert configs[2].env == {"CODEX_HOME": "/an/account"} and configs[2].config_overrides == ()
+    always = codex_features.overrides()
+    assert "features.goals=false" in always and "features.unified_exec=false" in always
+    assert configs[0].config_overrides == always and configs[0].env is None
+    assert configs[1].config_overrides == (*always, 'cli_auth_credentials_store="ephemeral"')
+    assert configs[2].env == {"CODEX_HOME": "/an/account"} and configs[2].config_overrides == always

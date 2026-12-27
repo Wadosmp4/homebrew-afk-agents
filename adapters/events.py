@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from ..shown_calls import unlike_a_question
+
 EVENT_TYPES = frozenset(
     {
         # The answer to a phone action the companion can't carry out (a permission answer for a request that is
@@ -33,6 +35,9 @@ EVENT_TYPES = frozenset(
         "session_ended",
         "waiting_for_input",
         "error",
+        # The notification that a turn ended in a session started on the computer, some time after the end itself:
+        # `ended_as` is "waiting_for_input" or "error". It says nothing else, and the phone shows nothing for it.
+        "turn_over_alert",
         # The answers to a phone's git_status/git_diff request. They ride the session's own stream like everything else,
         # so there is no second request/response protocol.
         "git_status",
@@ -60,6 +65,11 @@ EVENT_TYPES = frozenset(
         "session_model",
         # The same for the sandbox. Codex only: Claude has no counterpart.
         "session_sandbox",
+        # What a Codex session runs without, because it lies in the project, where Codex may change it unasked: the names of
+        # MCP `servers`, the events of `hooks`, and the `plugins` for which all plugins are off. Only those there are. With
+        # `cut_off` when work was ended for it. Or `not_started`: MCP servers that did not start in the folder outside the
+        # project where they are started instead.
+        "session_left_out",
         # How full the context window is, as the CLI's own /context shows it: read when a session connects and after
         # each finished turn. SDK-owned only, as it is asked of a client of our own.
         "context_usage",
@@ -255,6 +265,8 @@ class EventSequencer:
     def emit(self, type_: str, **data: Any) -> Event:
         if type_ not in EVENT_TYPES:
             raise ValueError(f"unknown event type: {type_!r}")
+        if type_ in ("tool_call", "permission_request") and "input" in data:
+            data["input"] = unlike_a_question(data.get("tool"), data["input"])
         event = Event(
             session_id=self.session_id,
             event_id=self._next_id,

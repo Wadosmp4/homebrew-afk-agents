@@ -80,6 +80,15 @@ class OwnSessions:
             self._leaving[session_id] = session
         return session
 
+    def take_waiting(self, session_id: str) -> list[Event]:
+        """What nobody has taken yet of this session's events."""
+        session = self._sessions.get(session_id) or self._leaving.get(session_id)
+        taken: list[Event] = []
+        while session is not None and not session.events.empty():
+            if (event := session.events.get_nowait()) is not None:
+                taken.append(event)
+        return taken
+
     async def subscribe(self, session_id: str) -> AsyncIterator[Event]:
         """This session's events as they occur, until it ends."""
         session = self._sessions.get(session_id) or self._leaving.get(session_id)

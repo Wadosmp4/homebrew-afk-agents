@@ -14,7 +14,7 @@ import websockets
 from claude_agent_sdk import CLINotFoundError
 
 from .. import digest, history, permission_rules, session_registry
-from ..adapters.codex_adapter import CodexLoginError
+from ..adapters.codex_adapter import CodexCannotAsk, CodexLoginError
 from ..adapters.events import Event
 from ..agent_accounts import CLAUDE, AgentAccount
 from ..attachments import IncomingFile, message_echo
@@ -109,7 +109,7 @@ def _start_failure_reason(exc: Exception, agent: str, cwd: Any) -> str:
     if isinstance(exc, AccountUnusable):
         return str(exc)
     if agent == "codex":
-        if isinstance(exc, CodexLoginError):
+        if isinstance(exc, (CodexLoginError, CodexCannotAsk)):
             return str(exc)
         if isinstance(exc, ImportError):
             return "Codex isn't set up on this computer."
@@ -167,32 +167,33 @@ async def on_end_session(ctx, adapter: Any, session_id: str, action: dict[str, A
 
 
 async def on_set_session_auto_approve(ctx, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
-    # Only the observed-session adapter still has its own auto-approve; sessions this companion starts use
-    # permission mode and model instead. Guarded explicitly rather than relying on adapters sharing a name.
+    # An older phone's switch for one chat of this computer. In those every call is asked about.
     if adapter is ctx.observe_adapter:
-        adapter.set_session_auto_approve(session_id, action.get("auto_approve"))
+        adapter.emit_custom(session_id, "session_auto_approve", auto_approve=False)
 
 
 async def on_set_session_permission_mode(ctx, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
-    # Live, no-reconnect change, Claude sessions only (an observed session has no client of ours to send a
+    # Live, no-reconnect change, for sessions of our own (an observed session has no client of ours to send a
     # control request to). Persisted only when the adapter reports success, so a later restart-resume picks
     # up the live change; persisting is not what applies it.
+    mode = action.get("permission_mode")
     if adapter is ctx.sdk_adapter:
-        mode = action.get("permission_mode")
         if await adapter.set_session_permission_mode(session_id, mode):
             await ctx._persist_sdk_session_registry(session_id, permission_mode=mode)
+    elif adapter is ctx.codex_adapter:
+        if ctx.codex_adapter.set_session_permission_mode(session_id, mode):
+            await ctx.save_codex_settings(session_id, permission_mode=mode)
 
 
 async def on_set_session_model(ctx, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
-    # Same shape as the permission mode above. A Codex session takes the same action: its setter is local state only
-    # (synchronous), and None is its default model.
+    # Same shape as the permission mode above. A Codex session takes the same action, and None is its default model.
     if adapter is ctx.sdk_adapter:
         model = action.get("model")
         if await adapter.set_session_model(session_id, model):
             await ctx._persist_sdk_session_registry(session_id, model=model)
     elif adapter is ctx.codex_adapter:
-        if ctx.codex_adapter.set_session_model(session_id, action.get("model")):
-            await ctx.save_codex_settings(session_id, model=action.get("model"))
+        if await ctx.codex_adapter.choose_model(session_id, action.get("model")):
+            await ctx.save_codex_settings(session_id, model=ctx.codex_adapter.model_of(session_id))
 
 
 async def on_set_session_sandbox(ctx, adapter: Any, session_id: str, action: dict[str, Any]) -> None:
@@ -338,15 +339,15 @@ async def on_respond_to_permission(ctx, adapter, session_id: str, action: dict[s
     if callable(lookup):
         pending = lookup(session_id, request_id) if isinstance(request_id, str) else None
         if pending is None:
-            adapter.emit_custom(
-                session_id,
-                "action_rejected",
-                request_id=request_id,
-                reason="not_pending",
-                client_action_id=action.get("client_action_id"),
-            )
+            _say_it_was_over(adapter, session_id, action)
             return
-        if action.get("decision") == "allow" and action.get("remember") == "project":
+        # An adapter may have reasons of its own not to offer it, which hold for a phone that asks all the same.
+        may_remember = getattr(adapter, "may_remember", None)
+        if (
+            action.get("decision") == "allow"
+            and action.get("remember") == "project"
+            and (may_remember is None or may_remember(session_id, request_id))
+        ):
             tool, tool_input, cwd = pending
             try:
                 rule = await asyncio.to_thread(
@@ -368,8 +369,27 @@ async def on_respond_to_permission(ctx, adapter, session_id: str, action: dict[s
                     rule=rule.to_dict(),
                     client_action_id=action.get("client_action_id"),
                 )
-    await adapter.respond_to_permission(
-        session_id, request_id, action.get("decision"), message=action.get("message", "")
+    answers = action.get("answers")
+    one_by_one = isinstance(answers, list) and all(isinstance(answer, str) for answer in answers)
+    counted = await adapter.respond_to_permission(
+        session_id,
+        request_id,
+        action.get("decision"),
+        message=action.get("message", ""),
+        # Several questions at once, each with its answer. Only in chats of the computer does Claude take them so.
+        **({"answers": answers} if one_by_one and adapter is ctx.observe_adapter else {}),
+    )
+    if counted is False:
+        _say_it_was_over(adapter, session_id, action)
+
+
+def _say_it_was_over(adapter, session_id: str, action: dict[str, Any]) -> None:
+    adapter.emit_custom(
+        session_id,
+        "action_rejected",
+        request_id=action.get("request_id"),
+        reason="not_pending",
+        client_action_id=action.get("client_action_id"),
     )
 
 
@@ -384,12 +404,9 @@ class OutgoingMessage:
     def echo(self) -> dict[str, Any]:
         return message_echo(self.text, self.files, self.client_action_id)
 
-    def note_delivered(self, ctx) -> None:
-        if self.key is None:
-            return
-        ctx.delivered_sends[self.key] = None
-        while len(ctx.delivered_sends) > DELIVERED_SENDS_KEPT:
-            ctx.delivered_sends.popitem(last=False)
+    async def note_delivered(self, ctx) -> None:
+        if self.key is not None:
+            await ctx.delivered_sends.add(self.key)
 
 
 async def accept_message(
@@ -401,9 +418,22 @@ async def accept_message(
     `client_action_id` is answered `already_sent`."""
     client_action_id = action.get("client_action_id")
     key = (session_id, client_action_id) if isinstance(client_action_id, str) and client_action_id else None
-    if key is not None and key in ctx.delivered_sends:
+    if key is not None and (not ctx.delivered_sends.claim(key) or await _agent_has_it(ctx, key, action.get("text"))):
         # The phone missed the echo and sent it again; it takes this answer as the echo.
         return None, {"reason": "already_sent", "client_action_id": client_action_id}
+    message = None
+    try:
+        message, rejected = await _with_files(ctx, session_id, action, key)
+        return message, rejected
+    finally:
+        if message is None and key is not None:
+            ctx.delivered_sends.release(key)
+
+
+async def _with_files(
+    ctx, session_id: str, action: dict[str, Any], key: Optional[tuple[str, str]]
+) -> tuple[Optional[OutgoingMessage], dict[str, Any]]:
+    client_action_id = action.get("client_action_id")
     ids = action.get("attachments")
     resolved = []
     if ids:
@@ -426,6 +456,36 @@ async def accept_message(
     return OutgoingMessage(action.get("text", ""), tuple(resolved), client_action_id if key else None, key), {}
 
 
+# A transcript has the time of the computer's clock at the moment the agent read the message, which is after it was given.
+_CLOCK_SLACK_SECONDS = 2.0
+
+
+async def _agent_has_it(ctx, key: tuple[str, str], text: Any) -> bool:
+    """Whether an earlier run of this companion gave this message to the agent and the agent took it in. The two died
+    together, and in the moment between those the message was nowhere: said to have arrived, it would be lost without a
+    word. Claude's transcript tells. Codex keeps none that can be read for it, so there the note counts."""
+    given_at = await ctx.delivered_sends.when_before(key)
+    if given_at is None:
+        return False
+    session_id = key[0]
+    if not isinstance(text, str) or not text or session_id in ctx.codex_adapter.discover_sessions():
+        return True
+    events = await asyncio.to_thread(history.read_recent_events, session_id, str(ctx.observe_adapter.projects_dir))
+    since = datetime.fromtimestamp(given_at - _CLOCK_SLACK_SECONDS, timezone.utc)
+    return any(
+        event["type"] == "user_message" and text in str(event["data"].get("text", "")) and _is_since(event["timestamp"], since)
+        for event in events or []
+    )
+
+
+def _is_since(stamp: str, moment: datetime) -> bool:
+    try:
+        at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)) >= moment
+
+
 async def on_send_message(ctx, adapter, session_id: str, action: dict[str, Any]) -> None:
     message, rejected = await accept_message(ctx, session_id, action)
     if message is None:
@@ -440,17 +500,13 @@ async def on_send_message(ctx, adapter, session_id: str, action: dict[str, Any])
 async def _deliver(ctx, message: OutgoingMessage, send: Awaitable[None]) -> None:
     """Runs the send, remembering the message as delivered. Recorded before the send, so a repeat arriving while it is
     under way is not delivered as well; forgotten again if the send fails."""
-    message.note_delivered(ctx)
+    await message.note_delivered(ctx)
     try:
         await send
     except BaseException:
         if message.key is not None:
-            ctx.delivered_sends.pop(message.key, None)
+            await ctx.delivered_sends.forget(message.key)
         raise
-
-
-# Far more than any phone has unconfirmed at once; only the newest are kept.
-DELIVERED_SENDS_KEPT = 1000
 
 
 ACTIONS = {

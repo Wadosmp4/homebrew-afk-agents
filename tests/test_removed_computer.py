@@ -15,10 +15,11 @@ import uvicorn
 import websockets
 
 import companion.daemon as daemon_module
-from companion import cli
+from companion import cli, e2ee, single_instance
 from companion.adapters.observe_adapter import ObserveAdapter
-from companion.config import CompanionConfig, load_config, save_config
+from companion.config import CompanionConfig, load_config, save_config, update_config_field
 from companion.daemon import CompanionDaemon
+from companion.invite import make_invite
 from relay import auth, pairing
 from relay.app import create_app
 
@@ -61,6 +62,7 @@ async def paired(relay, tmp_path, monkeypatch):
         CompanionConfig(
             relay_url=f"ws://127.0.0.1:{port}/ws/companion", device_token=token,
             reconnect_initial_delay=0.01, reconnect_max_delay=0.02,
+            e2ee_phones={phone_id: e2ee.b64encode(e2ee.generate_keypair().public)},
         ),
     )
     daemon = CompanionDaemon(
@@ -120,8 +122,8 @@ async def test_setup_pairs_a_removed_computer_again_and_the_running_service_conn
         {"session_id": "s-old", "event_id": 0, "type": "content", "timestamp": "now", "data": {"sealed": {"v": 1, "n": "AA", "c": "AA", "e": 1}}}
     )
 
-    # The person says they have no invitation, and approves the computer on the phone once its code is shown.
-    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+    # The person says that the phone is still in the account, and approves the computer on it once its code is shown.
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     monkeypatch.setattr(cli, "DEFAULT_PAIR_POLL_INTERVAL_SECONDS", 0.05)
     request = cli._request_companion_pairing
 
@@ -149,6 +151,50 @@ async def test_setup_pairs_a_removed_computer_again_and_the_running_service_conn
     await asyncio.sleep(0.2)
     stored = app.state.db.query_all("SELECT DISTINCT session_id FROM replay_events")
     assert "s-old" not in {row["session_id"] for row in stored}
+
+
+async def test_setup_after_the_account_was_deleted_makes_a_new_one_and_the_running_service_connects_to_it(
+    relay, paired, monkeypatch, capsys
+):
+    """What happens to an account that had no phone for a week. The computer asks nothing and needs no address."""
+    app, _port = relay
+    daemon, path, computer_id, _phone_id = paired
+    account_id = auth.authenticate(app.state.db, daemon.config.device_token).account_id
+    update_config_field(path, e2ee_phones={})
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail(f"asked: {prompt}"))
+    auth.delete_account(app.state.db, account_id)
+    await app.state.gateway.disconnect_devices([computer_id])
+    await _until(lambda: daemon.state == "login_refused")
+
+    await asyncio.to_thread(cli.main, ["setup", "--config-path", path])
+
+    out = capsys.readouterr().out
+    assert "Accounts without a phone are deleted after 7 days" in out and e2ee.PAIRING_PREFIX in out
+    await _until(lambda: app.state.registry.connected_companion_ids())
+    (new_id,) = app.state.registry.connected_companion_ids()
+    assert new_id != computer_id and daemon.config.device_token == load_config(path).device_token
+
+
+async def test_a_second_computer_set_up_as_if_it_were_the_first_says_that_its_service_has_to_restart(
+    relay, paired, monkeypatch, capsys
+):
+    """Its login still works, so the running service has no reason to look for another."""
+    app, port = relay
+    _daemon, path, computer_id, phone_id = paired
+    assert auth.revoke_device(
+        app.state.db, phone_id, auth.authenticate(app.state.db, load_config(path).device_token).account_id, phone_id
+    )
+    lock = single_instance.hold(path, wait=False)
+    code = pairing.create_bootstrap_code(app.state.db, None).code
+    try:
+        await asyncio.to_thread(
+            cli.main, ["setup", "--invite", make_invite(f"http://127.0.0.1:{port}", code), "--config-path", path]
+        )
+    finally:
+        lock.close()
+
+    assert auth.authenticate(app.state.db, load_config(path).device_token).device_id != computer_id
+    assert "previous login. Restart it" in capsys.readouterr().out
 
 
 async def test_pairing_code_on_a_removed_computer_points_to_setup(relay, paired, capsys):

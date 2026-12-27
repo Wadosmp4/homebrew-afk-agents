@@ -37,28 +37,50 @@ pip install .                  # from the repo root - installs the afk-agents CL
 
 ### `setup` (recommended - any computer, in any state)
 
-One command, whether this is your very first computer or your fifth:
-
 ```bash
-afk-agents setup
+afk-agents setup AFK2....      # the command on the app's first screen
 ```
 
-- Already has a config? It shows a pairing code for a phone.
-- No config, and you have an invitation code (one string starting with
-  `AFK1.`, minted by the relay's operator with
-  `python3 -m relay.bootstrap_companion --public-url ...`)? Answer "y",
-  paste it, and `setup` claims this computer's first device token, saves the
-  config, and shows a pairing code for your phone. `--invite <code>` skips the
-  question.
-- No config, but a phone that is already paired? Use the command the app shows
-  under **Settings → Pair a new computer**: it carries the relay's address. `setup` then shows
-  a code for that phone to approve, same as `pair` below.
+What it does depends on the code it is given (`companion/invite.py`), and
+on what the computer knows already:
+
+- **`AFK2.`**, from the app's first screen: makes a new account at the
+  address inside the code, saves the config, and shows a pairing code for the
+  phone. It asks nothing.
+- **`AFK1.` without a one-time code**, from the app under
+  **Settings → Pair a new computer**: shows a code for that phone to approve,
+  same as `pair` below.
+- **`AFK1.` with a one-time code**, an invitation minted by the relay's
+  operator with `python3 -m relay.bootstrap_companion --public-url ...`:
+  claims this computer's first device token, saves the config, and shows a
+  pairing code for the phone. `--invite <code>` is the same as the code alone.
+- **No code, on a computer that is set up**: shows a new pairing code for a
+  phone. If the relay no longer accepts its login, it makes a new account, or
+  first asks whether the phone is still paired when it knew one.
+- **No code, with `--relay-url` or `AFK_RELAY_URL`**: makes a new account on
+  that relay. This is for a relay of your own.
+- **None of these**: says where in the app the command is. The public
+  service's address is not in this code.
+
+A computer whose account has a phone stays in that account, whatever the code.
+For a code that names another address, `setup` says so and prints the command
+that switches on purpose: `afk-agents setup --switch <code>`. It leaves the
+account, sends its login nowhere, and does what the code says.
+If the saved address no longer answers, the relay may have moved. `setup` names
+both addresses and asks before it shows this computer's login to the other one;
+without a terminal the answer is no. If the login works there, only the address
+is replaced.
+When the relay takes no new accounts (closed, or today's limit is reached),
+`setup` says so and asks for an invitation code.
 
 ### `pair` (the direct form, additional computers)
 
 ```bash
 afk-agents pair --relay-url https://your-relay-host
 ```
+
+Needs a phone that is already paired with that relay, because the phone approves
+this computer.
 
 This shows a QR code, and the same as one line of text, and waits. In the app
 open **Settings → Pair a new computer** and scan it: your phone (already
@@ -81,8 +103,18 @@ afk-agents pairing-code
 
 Shows a QR code to scan on the app's first screen, and the same as one line of
 text starting with `AFKP1.`. The companion has to be running for the phone to
-finish pairing: it gets the encryption keys from it. Add `--show-relay` for an
+finish pairing: it gets the encryption keys from it. Plain `afk-agents setup`
+does the same on a computer that is set up. Add `--show-relay` for an
 app build that asks for the relay's address.
+
+### Is it connected?
+
+```bash
+afk-agents status
+```
+
+Says whether your phone can reach this computer, since when, and what to do if
+it cannot. Exits with 1 when it cannot.
 
 ### Where it keeps things
 

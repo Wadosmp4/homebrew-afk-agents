@@ -19,6 +19,8 @@ from companion.daemon import CompanionDaemon
 
 
 class _FakeAdapter:
+    socket_path = "/tmp/no-such.sock"
+
     def discover_sessions(self):
         return ["sess-1"]
 

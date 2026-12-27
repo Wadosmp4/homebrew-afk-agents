@@ -343,10 +343,15 @@ class SessionAccounts:
 
     async def note_refused(self, account: AgentAccount) -> None:
         """The service no longer takes this account's sign-in, whatever its program says. It counts as signed out until
-        there is a new one."""
-        state = await self.checks.look(account)
+        there is a new one.
+
+        It is the one that was good when the account was last used, and is known by its end. A look now could already find
+        the next one. Without a good one the companion has refused the message itself, for what the program says."""
+        known = self._states.get(account.id)
+        if known is None or known[1].ends_at is None:
+            return
+        await asyncio.to_thread(self.store.note_refused, account.id, known[1].ends_at)
         self.forget_state(account.id)
-        await asyncio.to_thread(self.store.note_refused, account.id, state.ends_at)
 
     def forget_state(self, account_id: str) -> None:
         self._states.pop(account_id, None)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -16,9 +17,10 @@ from typing import Any, Optional
 from .adapters.events import shorten_tool_input, truncate_tool_result_content
 from .attachments import ATTACHMENT_NOTE_HEADER, attachment_kind, is_valid_id, parse_attachment_note
 from .projects import DEFAULT_PROJECTS_DIR
+from .shown_calls import unlike_a_question
 
 _CWD_SCAN_MAX_LINES = 50  # see companion/projects.py's identical constant for why line count, not bytes
-_PREVIEW_MAX_CHARS = 140
+PREVIEW_MAX_CHARS = 140
 _TAIL_SCAN_BYTES = 65536  # last ~64KB - enough to find a recent, valid timestamp without reading a huge file
 # A transcript can run to 300 MB. Reading it line by line is fine, sending all of its events to the phone is not, and
 # what happened last is what someone wants to see.
@@ -90,6 +92,23 @@ def find_transcript_cwd(session_id: str, projects_dir: Optional[str] = None) -> 
     return _read_cwd(transcript)
 
 
+def has_conversation(transcript: Path) -> bool:
+    """Whether anything was said in it. Claude Code also makes one for a chat that was only opened, which cannot be gone
+    on with. Reads no further than the first message."""
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if _readable_events(entry, {}):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 def last_activity_at(session_id: str, projects_dir: Optional[str] = None) -> Optional[datetime]:
     """When this past session was last active, as `list_project_sessions` reports it - None if no transcript with
     this session_id exists anywhere under projects_dir."""
@@ -103,7 +122,7 @@ def asked_at(session_id: str, projects_dir: Optional[str] = None) -> Optional[fl
     """When the last message was put to the agent in this conversation, by whoever. None when none can be found near its
     end."""
     transcript = find_transcript(session_id, projects_dir)
-    for entry in _latest_entries(transcript) if transcript is not None else ():
+    for entry in latest_entries(transcript) if transcript is not None else ():
         content = (entry.get("message") or {}).get("content") if entry.get("type") == "user" else None
         # A tool's result is filed as a message of the user's as well.
         if content is None or entry.get("isSidechain") or (isinstance(content, list) and any(
@@ -121,7 +140,7 @@ def answered_at(session_id: str, projects_dir: Optional[str] = None) -> Optional
     """When the agent last answered in this conversation, whoever asked: this companion, VS Code or a terminal. A refusal
     is written down like an answer and is none. None when there is no such conversation."""
     transcript = find_transcript(session_id, projects_dir)
-    for entry in _latest_entries(transcript) if transcript is not None else ():
+    for entry in latest_entries(transcript) if transcript is not None else ():
         if entry.get("type") != "assistant" or entry.get("isApiErrorMessage") or entry.get("isSidechain"):
             continue
         try:
@@ -179,29 +198,58 @@ def _read_cwd(transcript: Path) -> Optional[str]:
     return None
 
 
-def _summarize(transcript: Path) -> SessionSummary:
-    preview = None
+# What a session can be named by, the best last: how the person's first message begins, the title Claude Code makes up
+# for it, and the one the person or the app gave it.
+BY_REQUEST, BY_CLAUDE, BY_PERSON = 0, 1, 2
+_TITLES = {"ai-title": (BY_CLAUDE, "aiTitle"), "custom-title": (BY_PERSON, "customTitle")}
+
+
+def name_in(entry: Any) -> Optional[tuple[int, str]]:
+    """The name an entry of a transcript gives its session, with how good that name is."""
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("type") in _TITLES:
+        kind, key = _TITLES[entry["type"]]
+        text = entry.get(key)
+    else:
+        kind = BY_REQUEST
+        message = entry.get("message") if entry.get("type") == "user" else None
+        says = isinstance(message, dict) and entry.get("isMeta") is not True
+        text = _first_words(message.get("content")) if says else None
+    return (kind, text[:PREVIEW_MAX_CHARS]) if isinstance(text, str) and text.strip() else None
+
+
+def session_name(transcript: Path) -> Optional[tuple[int, str]]:
+    """The name the session has now. Claude Code writes the titles again and again as the file grows, so they stand near
+    its end."""
+    names = [name for entry in latest_entries(transcript) if (name := name_in(entry)) and name[0] > BY_REQUEST]
+    if names:
+        return max(names, key=lambda name: name[0])
+    request = first_request(transcript)
+    return (BY_REQUEST, request) if request else None
+
+
+def first_request(transcript: Path) -> Optional[str]:
+    """How the person's first message begins. None when they have said nothing yet."""
     try:
         with open(transcript, encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
-                    entry = json.loads(line)
+                    name = name_in(json.loads(line))
                 except json.JSONDecodeError:
                     continue
-                message = entry.get("message") if isinstance(entry, dict) and entry.get("type") == "user" else None
-                if not isinstance(message, dict):
-                    continue
-                text = _first_text(message.get("content"))
-                if text and _is_the_users(entry, text):
-                    preview = text[:_PREVIEW_MAX_CHARS]
-                    break
+                if name and name[0] == BY_REQUEST:
+                    return name[1]
     except OSError:
         pass
+    return None
 
+
+def _summarize(transcript: Path) -> SessionSummary:
     return SessionSummary(
         session_id=transcript.stem,
         last_modified_at=datetime.fromtimestamp(_last_activity(transcript), tz=timezone.utc).isoformat(),
-        preview=preview,
+        preview=first_request(transcript),
     )
 
 
@@ -216,14 +264,14 @@ def _last_activity(transcript: Path) -> float:
     return last_activity
 
 
-def _latest_entries(transcript: Path) -> Iterator[dict]:
-    """The entries in the last _TAIL_SCAN_BYTES of the transcript, newest first. A transcript can run to hundreds of
+def latest_entries(transcript: Path, last_bytes: int = _TAIL_SCAN_BYTES) -> Iterator[dict]:
+    """The entries in the last part of the transcript, newest first. A transcript can run to hundreds of
     MB, so it is not read whole; the first line of that part may be cut off, and is passed over like any other that
     does not parse."""
     try:
         size = transcript.stat().st_size
         with open(transcript, "rb") as f:
-            f.seek(max(0, size - _TAIL_SCAN_BYTES))
+            f.seek(max(0, size - last_bytes))
             tail = f.read()
     except OSError:
         return
@@ -242,7 +290,7 @@ def _latest_entries(transcript: Path) -> Iterator[dict]:
 
 def _read_last_timestamp(transcript: Path) -> Optional[float]:
     """The transcript's own last recorded activity time (epoch seconds)."""
-    for entry in _latest_entries(transcript):
+    for entry in latest_entries(transcript):
         timestamp = entry.get("timestamp")
         if not isinstance(timestamp, str):
             continue
@@ -255,7 +303,7 @@ def _read_last_timestamp(transcript: Path) -> Optional[float]:
 
 def last_cwd(transcript: Path) -> Optional[str]:
     """The folder the session is in now, which can be another one than it began in. None when no line names one."""
-    for entry in _latest_entries(transcript):
+    for entry in latest_entries(transcript):
         cwd = entry.get("cwd")
         if isinstance(cwd, str) and cwd:
             return cwd
@@ -269,6 +317,7 @@ _MACHINE_TEXT_PREFIXES = (
     "<command-",
     "<local-command",
     "<system-reminder",
+    "<ide_",
     "<bash-",
     "<ci-monitor-event",
     "<side-sessions-event",
@@ -280,25 +329,30 @@ _MACHINE_TEXT_PREFIXES = (
 )
 
 
-def is_machine_text(text: str) -> bool:
-    return text.lstrip().startswith(_MACHINE_TEXT_PREFIXES)
+# What Claude is to know beside a person's message, which the app puts in front of it: Claude Desktop about itself, in the
+# same text, VS Code about the open file and the marked lines, in one of its own.
+_NOTE = re.compile(r"\s*<(system-reminder|ide_[a-z_]+)>.*?</\1>", re.DOTALL)
 
 
-def _is_the_users(entry: dict, text: Any) -> bool:
-    """Whether the text of a user entry is what the person said."""
-    return isinstance(text, str) and entry.get("isMeta") is not True and not is_machine_text(text)
+def persons_words(text: Any) -> Optional[str]:
+    """What the person said in a text of a message of theirs. None when none of it is theirs."""
+    if not isinstance(text, str):
+        return None
+    start = 0
+    while (note := _NOTE.match(text, start)) is not None:
+        start = note.end()
+    words = text[start:].strip() if start else text
+    return None if not words.strip() or words.lstrip().startswith(_MACHINE_TEXT_PREFIXES) else words
 
 
-def _first_text(content: Any) -> Optional[str]:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                if _is_attachment_note(block.get("text")):
-                    continue
-                return block.get("text")
-    return None
+def _first_words(content: Any) -> Optional[str]:
+    """Of the first text in a message that holds any of the person's."""
+    texts = [content] if isinstance(content, str) else [
+        block.get("text")
+        for block in (content if isinstance(content, list) else ())
+        if isinstance(block, dict) and block.get("type") == "text" and not _is_attachment_note(block.get("text"))
+    ]
+    return next((words for text in texts if (words := persons_words(text)) is not None), None)
 
 
 def _is_attachment_note(text: Any) -> bool:
@@ -315,8 +369,8 @@ def _message_with_attachments(content: list, timestamp: str) -> Optional[dict]:
     images = [b for b in blocks if b.get("type") == "image"]
     if not notes and not images:
         return None
-    texts = [b.get("text") for b in blocks if b.get("type") == "text" and isinstance(b.get("text"), str)]
-    caption = "\n\n".join(t for t in texts if not _is_attachment_note(t))
+    texts = [b.get("text") for b in blocks if b.get("type") == "text" and not _is_attachment_note(b.get("text"))]
+    caption = "\n\n".join(words for text in texts if (words := persons_words(text)) is not None)
     attachments: list[dict] = []
     for note in notes:
         attachments.extend(parse_attachment_note(note) or [])
@@ -359,14 +413,15 @@ def _events_from_entry(entry: dict, tool_started_at: dict[str, str]) -> list[dic
                         "data": {
                             "tool_use_id": block["id"],
                             "tool": block["name"],
-                            "input": shorten_tool_input(block.get("input")),
+                            "input": unlike_a_question(block.get("name"), shorten_tool_input(block.get("input"))),
                         },
                     }
                 )
     elif entry_type == "user":
+        is_the_persons = entry.get("isMeta") is not True
         if isinstance(content, str):
-            if _is_the_users(entry, content):
-                events.append({"type": "user_message", "timestamp": timestamp, "data": {"text": content}})
+            if is_the_persons and (words := persons_words(content)) is not None:
+                events.append({"type": "user_message", "timestamp": timestamp, "data": {"text": words}})
         elif isinstance(content, list):
             with_attachments = _message_with_attachments(content, timestamp)
             if with_attachments is not None:
@@ -387,8 +442,8 @@ def _events_from_entry(entry: dict, tool_started_at: dict[str, str]) -> list[dic
                             },
                         }
                     )
-                elif block.get("type") == "text" and _is_the_users(entry, block["text"]):
-                    events.append({"type": "user_message", "timestamp": timestamp, "data": {"text": block["text"]}})
+                elif block.get("type") == "text" and is_the_persons and (words := persons_words(block["text"])) is not None:
+                    events.append({"type": "user_message", "timestamp": timestamp, "data": {"text": words}})
     return events
 
 

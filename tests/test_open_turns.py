@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -230,3 +232,32 @@ async def test_events_go_out_even_when_nothing_can_be_written_down(relay, compan
     finally:
         await phone.close()
         await mac.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_ends_as_the_companion_stops_is_still_noted_as_over(tmp_path):
+    path = str(tmp_path / "registry.db")
+    daemon = CompanionDaemon(
+        _fast_config("ws://127.0.0.1:9", "token"),
+        sdk_adapter=_fake_sdk_adapter()[0],
+        observe_adapter=_test_observe_adapter(tmp_path),
+        codex_adapter=_fake_codex_adapter()[0],
+        recents_path=str(tmp_path / "recent_projects.json"),
+        config_path=str(tmp_path / "companion_config.json"),
+        session_registry_path=path,
+    )
+    # One thread, and it is busy: what is to be written has to wait, as on a busy computer.
+    loop, busy = asyncio.get_running_loop(), threading.Event()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    await daemon._note_open_turn("claude_code", "s1", "user_message", {})
+    blocker = loop.run_in_executor(None, busy.wait, 5)
+    noting = asyncio.create_task(daemon._note_open_turn("claude_code", "s1", "waiting_for_input", {}))
+    await asyncio.sleep(0.05)
+
+    noting.cancel()
+    await asyncio.wait({noting})
+    busy.set()
+    await blocker
+    await loop.run_in_executor(None, lambda: None)
+
+    assert [turn.turn_open for turn in OpenTurns(path).left_by_last_run()] == [False]

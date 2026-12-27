@@ -13,7 +13,7 @@ import pytest
 
 import companion.config as config_module
 from companion import private_files
-from companion.config import CompanionConfig, load_config, save_config, update_config_field
+from companion.config import OBSERVED_BY_DEFAULT, CompanionConfig, load_config, save_config, update_config_field
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -82,7 +82,7 @@ def test_save_then_load_roundtrips_every_field(tmp_path):
         heartbeat_interval=7.5,
         cli_path="/usr/local/bin/claude-custom",
         observe_entrypoints=["claude-desktop", "claude-vscode"],
-        observe_auto_approve=True,
+        digest_use_api=True,
         active_account="personal",
         personal_oauth_token="sk-ant-oat-test",
         codex_active_account="personal",
@@ -153,13 +153,83 @@ def test_a_json_fixture_missing_fields_added_later_still_loads_with_dataclass_de
     db_path = str(tmp_path / "session_registry.db")
     loaded = load_config(db_path)
 
-    assert loaded.observe_entrypoints == ["claude-desktop"]
+    assert loaded.observe_entrypoints == list(OBSERVED_BY_DEFAULT)
     assert loaded.cli_path is None
     assert loaded.cli_env == {}
     assert loaded.active_account == "vscode"
     assert loaded.personal_oauth_token is None
     assert loaded.codex_active_account == "vscode"
     assert loaded.codex_personal_api_key is None
+
+
+def _stored_by_an_earlier_version(path: str, clients: str) -> None:
+    """A row as a companion wrote it that knew no `observe_done_alerts`."""
+    save_config(path, CompanionConfig(relay_url="ws://x/ws/companion", device_token="t"))
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("ALTER TABLE config DROP COLUMN observe_done_alerts")
+        conn.execute("UPDATE config SET observe_entrypoints = ?", (clients,))
+
+
+def test_a_new_computer_shows_what_is_started_by_hand_and_alerts_for_none_of_it(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    save_config(path, CompanionConfig(relay_url="ws://x/ws/companion", device_token="t"))
+
+    loaded = load_config(path)
+
+    assert loaded.observe_entrypoints == ["claude-desktop", "claude-vscode", "cli"]
+    assert loaded.observe_done_alerts is False
+
+
+def test_a_computer_whose_owner_never_chose_gets_the_new_default(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    _stored_by_an_earlier_version(path, '["claude-desktop"]')
+
+    # As often as it is read, and after another setting was written.
+    for _ in range(2):
+        loaded = load_config(path)
+        assert loaded.observe_entrypoints == ["claude-desktop", "claude-vscode", "cli"]
+        assert loaded.observe_done_alerts is False
+        update_config_field(path, digest_use_api=True)
+
+
+def test_a_default_that_was_only_written_down_is_no_choice(tmp_path):
+    """The version before this one stored the three clients for everybody."""
+    path = str(tmp_path / "session_registry.db")
+    _stored_by_an_earlier_version(path, json.dumps(["claude-desktop", "claude-vscode", "cli"]))
+    assert load_config(path).observe_done_alerts is False
+
+
+@pytest.mark.parametrize("clients", [["claude-vscode"], ["claude-desktop", "cli"], []])
+def test_whoever_chose_clients_before_keeps_them_with_their_notifications(tmp_path, clients):
+    path = str(tmp_path / "session_registry.db")
+    _stored_by_an_earlier_version(path, json.dumps(clients))
+
+    loaded = load_config(path)
+    assert (loaded.observe_entrypoints, loaded.observe_done_alerts) == (clients, True)
+
+    save_config(path, loaded)
+    assert load_config(path) == loaded
+
+
+def test_only_the_desktop_app_stays_a_choice_of_its_own(tmp_path):
+    path = str(tmp_path / "session_registry.db")
+    _stored_by_an_earlier_version(path, '["claude-desktop"]')
+    alerts = load_config(path).observe_done_alerts
+    # What the phone's switches write (actions/settings.py).
+    update_config_field(path, observe_entrypoints=["claude-desktop"], observe_done_alerts=alerts)
+
+    assert load_config(path).observe_entrypoints == ["claude-desktop"]
+
+
+@pytest.mark.parametrize("stored, shown", [(["claude-desktop"], list(OBSERVED_BY_DEFAULT)), (["cli"], ["cli"])])
+def test_the_file_of_an_early_version_is_read_the_same_way(tmp_path, monkeypatch, stored, shown):
+    legacy = tmp_path / "config.json"
+    legacy.write_text(json.dumps({"relay_url": "ws://x/ws/companion", "device_token": "t", "observe_entrypoints": stored}))
+    monkeypatch.setattr(config_module, "DEFAULT_CONFIG_PATH", str(legacy))
+    path = str(tmp_path / "session_registry.db")
+
+    # The first read imports the file, the second reads the row.
+    assert [load_config(path).observe_entrypoints for _ in range(2)] == [shown, shown]
 
 
 def test_load_config_with_no_row_and_no_legacy_json_raises_file_not_found(tmp_path, monkeypatch):
@@ -489,7 +559,10 @@ def test_an_existing_config_db_with_the_old_schema_gains_codex_personal_api_key_
     path = str(tmp_path / "session_registry.db")
 
     # Every column but codex_personal_api_key and the ones added after it.
-    newer = {"codex_personal_api_key", "e2ee_private_key", "e2ee_epochs", "e2ee_phones", "computer_id"}
+    newer = {
+        "codex_personal_api_key", "e2ee_private_key", "e2ee_epochs", "e2ee_phones", "computer_id", "relay_move",
+        "observe_done_alerts",
+    }
     old_fields = [f for f in config_module._CONFIG_FIELDS if f not in newer]
     columns_ddl = ", ".join(f"{name} {config_module._column_type(name)}" for name in old_fields)
 
@@ -501,7 +574,6 @@ def test_an_existing_config_db_with_the_old_schema_gains_codex_personal_api_key_
         "reconnect_max_delay": 45.0,
         "observe_scan_interval": 2.5,
         "observe_entrypoints": ["claude-desktop", "claude-vscode"],
-        "observe_auto_approve": True,
         "cli_path": "/usr/local/bin/claude-custom",
         "cli_env": {"ANTHROPIC_API_KEY": "sk-test"},
         "digest_use_api": False,
@@ -523,24 +595,24 @@ def test_an_existing_config_db_with_the_old_schema_gains_codex_personal_api_key_
     finally:
         conn.close()
 
-    # The row keeps its data (all but cli_env, which is never taken from a stored row), and the new column reads as the
-    # default.
+    # The row keeps its data (all but cli_env, which is never taken from a stored row), and the new columns read as the
+    # default. Its clients were chosen, with their notifications.
     loaded = load_config(path)
-    expected = CompanionConfig(**{**old_data, "cli_env": {}})  # codex_personal_api_key defaults to None
+    expected = CompanionConfig(**{**old_data, "cli_env": {}}, observe_done_alerts=True)
     assert loaded == expected
 
 
-def test_a_table_with_the_removed_judge_columns_loads_and_saves_with_the_digest_switch_off(tmp_path):
-    """An older database has two columns that are not used any more, and no digest_use_api."""
+def test_a_table_with_columns_that_are_not_used_any_more_loads_and_saves(tmp_path):
+    """An older database has a judge's switches and one that let calls pass without a person, and no digest_use_api."""
     path = str(tmp_path / "session_registry.db")
     old_fields = [f for f in config_module._CONFIG_FIELDS if f != "digest_use_api"]
-    columns = [*old_fields, "observe_llm_judge", "risk_judge_use_api"]
-    removed = ("observe_llm_judge", "risk_judge_use_api")
+    removed = ("observe_llm_judge", "risk_judge_use_api", "observe_auto_approve")
+    columns = [*old_fields, *removed]
     ddl = ", ".join(
         f"{name} {'INTEGER' if name in removed else config_module._column_type(name)}" for name in columns
     )
     base = CompanionConfig(relay_url="ws://127.0.0.1:9000/ws/companion", device_token="pre-existing-token")
-    values = [config_module._to_column_value(name, getattr(base, name)) for name in old_fields] + [1, 1]
+    values = [config_module._to_column_value(name, getattr(base, name)) for name in old_fields] + [1, 1, 1]
     conn = sqlite3.connect(path)
     try:
         conn.execute(f"CREATE TABLE config (id INTEGER PRIMARY KEY CHECK (id = 1), {ddl})")
@@ -555,9 +627,11 @@ def test_a_table_with_the_removed_judge_columns_loads_and_saves_with_the_digest_
     assert loaded.digest_use_api is False
     assert loaded.device_token == "pre-existing-token"
 
-    loaded.observe_auto_approve = True
+    assert not hasattr(loaded, "observe_auto_approve")
+
+    loaded.digest_use_api = True
     save_config(path, loaded)
-    assert load_config(path).observe_auto_approve is True
+    assert load_config(path) == loaded
 
 
 def test_load_configs_own_default_parameter_points_at_the_shared_session_registry_path():

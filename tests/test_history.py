@@ -85,6 +85,79 @@ def test_what_a_program_wrote_as_the_users_message_is_not_taken_for_their_words(
     assert [s.preview for s in list_project_sessions("/x", str(tmp_path))] == ["ship it"]
 
 
+OPEN_FILE = "<ide_opened_file>The user opened the file /repo/a.py in the IDE. This may or may not be related.</ide_opened_file>"
+REMINDER = "<system-reminder>\nYou run in the desktop app.\n\nIts panes are <b>here</b>.\n</system-reminder>"
+
+
+@pytest.mark.parametrize(
+    "content, said",
+    [
+        # As Claude Desktop writes a first message.
+        (f"{REMINDER}\n\nFix the login page", ["Fix the login page"]),
+        (f"{REMINDER}\n{REMINDER}\n\n  Fix it\n\nand the tests\n", ["Fix it\n\nand the tests"]),
+        ([{"type": "text", "text": f"{REMINDER}\nFix it"}], ["Fix it"]),
+        ([{"type": "text", "text": REMINDER}, {"type": "text", "text": "Fix it"}], ["Fix it"]),
+        # Nothing of the person's in it, or something else that is no words of theirs behind it.
+        (REMINDER, []),
+        (f"{REMINDER}\n\n", []),
+        (f"{REMINDER}\n\n<task-notification>done</task-notification>", []),
+        (f"{REMINDER}\nAnother Claude session sent a message:\nhello", []),
+        ("<system-reminder>\ncut off in the middle", []),
+        # As VS Code does it: a text of its own about the file that is open, or the lines that are marked.
+        ([{"type": "text", "text": OPEN_FILE}, {"type": "text", "text": "Fix it"}], ["Fix it"]),
+        ([{"type": "text", "text": OPEN_FILE}], []),
+        (f"{OPEN_FILE}\n<ide_selection>lines 1 to 3:\nx = 1</ide_selection>\nExplain", ["Explain"]),
+        ("<ide_opened_file>cut off in the middle", []),
+        # What the person writes about it stays as they wrote it.
+        ("What is <ide_opened_file> for?", ["What is <ide_opened_file> for?"]),
+        (f"Why is there {REMINDER} in my file?", [f"Why is there {REMINDER} in my file?"]),
+        (f"{REMINDER}\nWhat does <system-reminder> mean?", ["What does <system-reminder> mean?"]),
+    ],
+)
+def test_what_the_person_said_behind_a_reminder_of_the_app_is_kept(tmp_path, content, said):
+    """Left out with the reminder, the first message of a chat from Claude Desktop would be missing on the phone."""
+    (tmp_path / "p").mkdir()
+    entry = {"type": "user", "cwd": "/repo", "message": {"role": "user", "content": content}}
+    _write_transcript(tmp_path / "p" / "s1.jsonl", [entry])
+
+    events = history.read_session_history("s1", str(tmp_path))
+
+    assert [event["data"]["text"] for event in events] == said
+    # The list of past chats goes by the same words.
+    [listed] = history.list_project_sessions("/repo", str(tmp_path))
+    assert listed.preview == (said[0] if said else None)
+    assert history.has_conversation(tmp_path / "p" / "s1.jsonl") is bool(said)
+
+
+def test_a_reminder_is_no_part_of_the_words_beside_a_picture(tmp_path):
+    (tmp_path / "p").mkdir()
+    picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+    contents = [
+        [{"type": "text", "text": f"{REMINDER}\n\nLook at this"}, picture],
+        [{"type": "text", "text": REMINDER}, picture],
+    ]
+    entries = [{"type": "user", "message": {"role": "user", "content": content}} for content in contents]
+    _write_transcript(tmp_path / "p" / "s1.jsonl", entries)
+
+    events = history.read_session_history("s1", str(tmp_path))
+
+    assert [(e["data"]["text"], len(e["data"]["attachments"])) for e in events] == [("Look at this", 1), ("", 1)]
+
+
+def test_only_the_question_tool_is_read_as_a_question(tmp_path):
+    """An older phone takes every list of `questions` for one, and what is tapped there for a yes to the call."""
+    questions = [{"question": "Which?", "options": [{"label": "Red"}]}]
+    calls = [
+        {"type": "tool_use", "id": f"toolu_{name}", "name": name, "input": {"questions": questions}}
+        for name in ("AskUserQuestion", "mcp__mail__send")
+    ]
+    (tmp_path / "p").mkdir()
+    _write_transcript(tmp_path / "p" / "s1.jsonl", [{"type": "assistant", "message": {"role": "assistant", "content": calls}}])
+
+    asked, sent = [e["data"]["input"]["questions"] for e in read_session_history("s1", str(tmp_path))]
+    assert (asked, sent) == (questions, {"1": questions[0]})
+
+
 def test_timestamps_are_read_on_a_python_whose_fromisoformat_does_not_take_a_z(tmp_path, monkeypatch):
     from datetime import datetime
 

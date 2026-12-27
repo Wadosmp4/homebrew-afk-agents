@@ -364,6 +364,38 @@ async def test_a_sign_in_that_no_longer_holds(phone, computer):  # noqa: F811
 
 
 @pytest.mark.asyncio
+async def test_only_the_sign_in_that_was_used_counts_as_refused(phone, computer, monkeypatch):  # noqa: F811
+    account, accounts = add(computer), computer.daemon.accounts
+    says = {"now": AccountState(SIGNED_OUT)}
+
+    async def look(self, looked_at):
+        return says["now"]
+
+    def refused():
+        return accounts.store.get(account.id).refused_sign_in
+
+    monkeypatch.setattr(AccountChecks, "look", look)
+    # The companion itself has refused a message, because nobody was signed in, and the person signs in right after.
+    accounts.forget_state(account.id)
+    assert (await accounts.state(account)).status == SIGNED_OUT
+    says["now"] = AccountState(SIGNED_IN, ends_at="2028-01-01")
+    await accounts.note_refused(account)
+    assert refused() is None and (await accounts.state(account)).usable
+
+    # The service refuses the one that was used, and the next one is there before that is written down.
+    says["now"] = AccountState(SIGNED_IN, ends_at="2029-01-01")
+    await accounts.note_refused(account)
+    assert refused() == "2028-01-01" and (await accounts.state(account)).ends_at == "2029-01-01"
+
+    # Without an end a new one could not be told from it, and the account would stay signed out for good.
+    says["now"] = AccountState(SIGNED_IN)
+    accounts.forget_state(account.id)
+    await accounts.state(account)
+    await accounts.note_refused(account)
+    assert refused() == "2028-01-01"
+
+
+@pytest.mark.asyncio
 async def test_a_phone_that_looks_is_told_how_much_is_used(phone, computer, monkeypatch):  # noqa: F811
     monkeypatch.setattr(accounts_view, "AT_ONCE_SECONDS", 10)
     add(computer)

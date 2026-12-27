@@ -32,6 +32,7 @@ from claude_agent_sdk import (
     CLIConnectionError,
     PermissionResultAllow,
     PermissionResultDeny,
+    PermissionUpdate,
     RateLimitEvent,
     ResultMessage,
     SystemMessage,
@@ -60,9 +61,9 @@ from ..attachments import (
     message_echo,
 )
 from ..auto_approve import is_ordinary_edit
-from ..auto_approve import is_structured_question as _is_structured_question
 from ..rate_limit_estimator import RateLimitEstimator
 from ..session_registry import DEFAULT_SESSION_REGISTRY_PATH
+from ..shown_calls import CHANGED_MEANWHILE, PLAN_TOOL, QUESTION_TOOL, THEN, is_an_answer_to, shown_input
 from .base import OwnSessions, cancel_and_wait, release_subscribers
 from .cli_support import (
     THOUGHT_SUMMARY_ARGS,
@@ -260,6 +261,7 @@ class SDKAdapter(OwnSessions):
             # A reading sends the whole conversation to the service to be counted, which `read_context=False` rules out
             # for a chat that this login has not been given.
             reads_context=read_context and context_reading_is_free(cli_env),
+            permission_mode=permission_mode,
         )
         # Symlinks resolved, because the CLI writes the resolved path into its transcript (macOS /tmp becomes
         # /private/tmp), and history.py finds a session's transcript by comparing the two.
@@ -459,6 +461,9 @@ class SDKAdapter(OwnSessions):
         session = self._sessions.get(session_id)
         if session is None:
             return False
+        before = session.mode
+        # It says nothing when it is in that mode already.
+        session.unconfirmed_mode = mode if mode != before else None
         try:
             await asyncio.wait_for(
                 session.client.set_permission_mode(mode), timeout=_LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS
@@ -468,11 +473,18 @@ class SDKAdapter(OwnSessions):
                 "set_session_permission_mode for %s raced a concurrent end_session and lost - client already disconnected",
                 session_id,
             )
+            session.unconfirmed_mode = None
             return False
         except asyncio.TimeoutError:
             logger.warning("set_session_permission_mode for %s timed out waiting on the CLI subprocess", session_id)
+            session.unconfirmed_mode = None
             return False
-        session.emit("session_permission_mode", permission_mode=mode)
+        session.picked_mode = mode
+        # Claude's own word on it can have come first. Otherwise it is said here, also when nothing changed: the phone
+        # waits for it.
+        if session.mode != mode or before == mode:
+            session.mode = mode
+            session.emit("session_permission_mode", permission_mode=mode)
         session.settle_pending_for_mode(mode)
         return True
 
@@ -686,6 +698,9 @@ _CANCELLED_REASONS = frozenset({"aborted_streaming", "aborted_tools"})
 # What the CLI notes about its own state beside the errors of a turn.
 _CLI_DIAGNOSTIC = "[ede_diagnostic]"
 
+# To Claude, when an answer in words came back for a call that was only to be allowed or denied.
+_NO_YES = "The user picked an answer, and did not allow this."
+
 
 def _why_it_failed(result: ResultMessage) -> str:
     """The API's refusal is in `result`; what stopped the CLI itself is in `errors`."""
@@ -723,6 +738,7 @@ class _Session:
         permission_rules_path: Optional[str] = None,
         attachments: Optional[AttachmentStore] = None,
         reads_context: bool = True,
+        permission_mode: Optional[str] = None,
     ):
         self.session_id = session_id
         self.reads_context = reads_context
@@ -734,6 +750,9 @@ class _Session:
         self.outbound: asyncio.Queue[Any] = asyncio.Queue()
         self.pending: dict[str, asyncio.Future] = {}
         self.pending_details: dict[str, tuple[str, Any]] = {}
+        self.pending_shown: dict[str, Any] = {}
+        # Every id a request of this session has had.
+        self.asked: set[str] = set()
         self.tool_started_at: dict[str, float] = {}
         # When the conversation last moved (see _CONVERSATION_EVENT_TYPES). A thought's duration is the gap since then,
         # so one that follows a slow tool starts at the tool's result, not at its call.
@@ -746,6 +765,11 @@ class _Session:
         # The context window has changed since it was last read.
         self.context_outdated = False
         self.cwd: Optional[str] = None
+        # The permission mode the person last picked, and the one Claude is in, which it can change by itself.
+        self.picked_mode = permission_mode
+        self.mode = permission_mode
+        # A pick that Claude has yet to confirm. What it says before that is from before the pick.
+        self.unconfirmed_mode: Optional[str] = None
         self._ended = False
         self.end_taken = False  # see OwnSessions
         # Subagents (the "Task" tool) that have started and not yet reported a terminal state. The CLI
@@ -826,6 +850,12 @@ class _Session:
         the never-allow list. A call a rule allowed is still emitted, marked `auto_approved`, so the feed shows what
         ran."""
         request_id = getattr(context, "tool_use_id", None) or str(uuid4())
+        if request_id in self.asked and tool_name != QUESTION_TOOL:
+            # Some programs that stand in for the API number their calls anew in each answer. An Allow for one of them that
+            # was held back on its way must not meet the next. A choice is answered by its call.
+            request_id = str(uuid4())
+        self.asked.add(request_id)
+        shown = await asyncio.to_thread(shown_input, tool_name, tool_input, self.cwd)
         eligible = await asyncio.to_thread(permission_rules.is_rule_eligible, tool_name, tool_input, self.cwd)
         if eligible and self.permission_rules_path is not None:
             if await asyncio.to_thread(
@@ -835,30 +865,48 @@ class _Session:
                     "permission_request",
                     request_id=request_id,
                     tool=tool_name,
-                    input=tool_input,
+                    input=shown,
                     auto_approved=True,
                     judged_by="rule",
                     rule_eligible=True,
                 )
                 return PermissionResultAllow()
 
-        decision, message = await self._ask(request_id, tool_name, tool_input, rule_eligible=eligible)
-        if decision == "allow" and _is_structured_question(tool_input) and message:
+        decision, message = await self._ask(request_id, tool_name, tool_input, shown, rule_eligible=eligible)
+        while message == CHANGED_MEANWHILE:
+            # Under an id of its own: the phone never reopens a request that is over.
+            shown = await asyncio.to_thread(shown_input, tool_name, tool_input, self.cwd)
+            decision, message = await self._ask(str(uuid4()), tool_name, tool_input, shown, rule_eligible=eligible)
+        if decision == "allow" and tool_name == QUESTION_TOOL:
             # Allowing the question tool would run it, and with no terminal it comes back empty. The reason of a denial
             # is the only text this callback can hand to Claude, so the chosen answer goes back as one. Only for an
             # Allow: a real denial with a reason must reach Claude as that.
             return PermissionResultDeny(message=f"User answered: {message}")
+        if decision == "allow" and tool_name == PLAN_TOOL:
+            return PermissionResultAllow(
+                updated_permissions=[PermissionUpdate(type="setMode", mode=self._mode_after_a_plan(), destination="session")]
+            )
         if decision == "allow":
             return PermissionResultAllow()
         return PermissionResultDeny(message=message or "denied by user")
 
-    async def _ask(self, request_id: str, tool_name: str, tool_input: Any, *, rule_eligible: bool) -> tuple[str, str]:
+    def _mode_after_a_plan(self) -> str:
+        """Claude Code goes back to the mode from before the plan by itself. When plan mode was picked in the place of one
+        that changes files unasked, that is no longer what the person wants."""
+        return self.picked_mode if self.picked_mode not in (None, "plan") else "default"
+
+    async def _ask(
+        self, request_id: str, tool_name: str, tool_input: Any, shown: Any, *, rule_eligible: bool
+    ) -> tuple[str, str]:
         """Shows the phone a permission card and waits for its (decision, message)."""
         future: asyncio.Future = asyncio.get_event_loop().create_future()
         self.pending[request_id] = future
         self.pending_details[request_id] = (tool_name, tool_input)
+        self.pending_shown[request_id] = shown
+        if tool_name == PLAN_TOOL and (after := self._mode_after_a_plan()) != "default":
+            shown = {**shown, THEN: after}
         self.emit(
-            "permission_request", request_id=request_id, tool=tool_name, input=tool_input, rule_eligible=rule_eligible
+            "permission_request", request_id=request_id, tool=tool_name, input=shown, rule_eligible=rule_eligible
         )
         try:
             return await future
@@ -866,6 +914,7 @@ class _Session:
             # Claude took the question back (it gave up on that tool call), so the card on the phone goes too.
             if self.pending.pop(request_id, None) is not None:
                 self.pending_details.pop(request_id, None)
+                self.pending_shown.pop(request_id, None)
                 self.emit("permission_resolved", request_id=request_id, decision="deny", message="No longer needed")
             raise
 
@@ -929,7 +978,9 @@ class _Session:
         if not self._readable_without_asking(real_path):
             request_id = f"send-{uuid4().hex}"
             # The resolved path, so the card shows the file that would actually leave, not a symlink's name.
-            decision, message = await self._ask(request_id, SEND_TO_PHONE, {"path": real_path}, rule_eligible=False)
+            decision, message = await self._ask(
+                request_id, SEND_TO_PHONE, {"path": real_path}, {"path": real_path}, rule_eligible=False
+            )
             if decision != "allow":
                 said = f" They said: {message}" if message else ""
                 return _tool_error(f"Not sent: the user declined sending {raw_path} to the phone.{said}")
@@ -969,7 +1020,7 @@ class _Session:
         never answered on their behalf, and an edit "Accept edits" would still ask about (outside the project, or to
         a file that decides what runs next) stays on the phone."""
         for request_id, (tool_name, tool_input) in list(self.pending_details.items()):
-            if _is_structured_question(tool_input):
+            if tool_name == QUESTION_TOOL:
                 continue
             accepted_edit = tool_name in EDIT_TOOLS and is_ordinary_edit(tool_input, self.cwd)
             if mode == "bypassPermissions" or (mode == "acceptEdits" and accepted_edit):
@@ -982,7 +1033,13 @@ class _Session:
         if future.done():
             return  # taken back a moment ago; `_ask`, about to run, takes it off the list and says so
         del self.pending[request_id]
-        self.pending_details.pop(request_id, None)
+        tool_name, tool_input = self.pending_details.pop(request_id, ("", None))
+        shown = self.pending_shown.pop(request_id, tool_input)
+        if decision == "allow" and not is_an_answer_to(tool_name, message):
+            decision, message = "deny", "The user gave no answer." if tool_name == QUESTION_TOOL else _NO_YES
+        elif decision == "allow" and shown_input(tool_name, tool_input, self.cwd) != shown:
+            # A link was put in place of a file while the question waited, or the plan was written anew.
+            decision, message = "deny", CHANGED_MEANWHILE
         future.set_result((decision, message))
         # Every way a request is settled passes here, so each of them is recorded for a phone that replays the session.
         self.emit("permission_resolved", request_id=request_id, decision=decision, message=message)
@@ -1134,7 +1191,21 @@ class _Session:
         self._forward_message(message)
         self.last_step_at = last_step_at
 
+    def _note_mode(self, message: SystemMessage) -> None:
+        """Claude Code says so whenever its permission mode changes, and at the start of each turn. The phone has to show the
+        one that holds: Claude can go into plan mode by itself, and the end of a plan changes it again."""
+        mode = message.data.get("permissionMode") if isinstance(message.data, dict) else None
+        if self.unconfirmed_mode is not None and mode != self.unconfirmed_mode and message.subtype != "init":
+            return
+        self.unconfirmed_mode = None
+        # A session started without one is shown as the default.
+        if isinstance(mode, str) and mode != (self.mode or "default"):
+            self.mode = mode
+            self.emit("session_permission_mode", permission_mode=mode)
+
     def _forward_message(self, message: Any) -> None:
+        if isinstance(message, SystemMessage) and message.subtype in ("init", "status"):
+            self._note_mode(message)
         if isinstance(message, AssistantMessage):
             # A subagent answers Claude, not the user. Sent on, its words would read as Claude's own, and the phone
             # takes a reply as proof that a question still waiting for the user was answered.

@@ -273,6 +273,7 @@ def _has_files(folder: str) -> bool:
 def _folder(account: AgentAccount) -> str:
     if account.folder is None:
         raise ValueError(f"{account.id} has no folder of its own")
+    private_files.keep_tests_out(account.folder)
     return account.folder
 
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -11,9 +13,7 @@ from claude_agent_sdk import ToolPermissionContext
 from companion import cli, permission_rules
 from companion.actions import sessions as session_actions
 from companion.actions import settings as settings_actions
-from companion.adapters.observe_adapter import ObserveAdapter
 from companion.adapters.sdk_adapter import SDKAdapter
-from companion.tests.test_observe_adapter import FAST_POLL, _send_hook_async, _short_socket_path, _wait_until
 from companion.tests.test_sdk_adapter import FakeSDKClient
 
 
@@ -47,9 +47,54 @@ def test_a_folder_outside_git_is_its_own_project(tmp_path):
 
 def test_a_rule_matches_only_the_exact_command_in_its_own_project(projects):
     assert permission_rules.remember("Bash", _bash("npm test"), projects.a, projects.rules)
-    assert permission_rules.matches("Bash", _bash("npm test"), projects.a + "/src", projects.rules)
+    assert permission_rules.matches("Bash", _bash("npm test"), projects.a, projects.rules)
     assert not permission_rules.matches("Bash", _bash("npm test && rm -rf build"), projects.a, projects.rules)
     assert not permission_rules.matches("Bash", _bash("npm test"), projects.b, projects.rules)
+
+
+def test_a_rule_for_a_command_holds_in_its_own_folder_only(projects):
+    """`make` or `./deploy.sh` is another program in another folder."""
+    src = projects.a + "/src"
+    rule = permission_rules.remember("Bash", _bash("make"), projects.a, projects.rules)
+    assert rule.folders == (os.path.realpath(projects.a),)
+    assert not permission_rules.matches("Bash", _bash("make"), src, projects.rules)
+    # Codex names the folder, whatever the session's is.
+    assert not permission_rules.matches("Bash", {**_bash("make"), "folder": src}, projects.a, projects.rules)
+    assert permission_rules.matches("Bash", {**_bash("make"), "folder": projects.a}, src, projects.rules)
+
+    permission_rules.remember("Bash", {**_bash("make"), "folder": src}, projects.a, projects.rules)
+
+    assert permission_rules.matches("Bash", _bash("make"), src, projects.rules)
+    (kept,) = permission_rules.list_rules(projects.rules)
+    assert kept.folders == (os.path.realpath(projects.a), os.path.realpath(src))
+    assert permission_rules.remove_rule(kept.project, "Bash", "make", projects.rules)
+    assert not permission_rules.matches("Bash", _bash("make"), src, projects.rules)
+    # Made again, it does not bring back where else it held.
+    permission_rules.remember("Bash", _bash("make"), projects.a, projects.rules)
+    assert not permission_rules.matches("Bash", _bash("make"), src, projects.rules)
+
+
+def test_a_rule_from_before_folders_were_kept_goes_on_for_claude_and_says_nothing_to_codex(projects):
+    with sqlite3.connect(projects.rules) as conn:
+        conn.execute(
+            "CREATE TABLE permission_rules (project TEXT NOT NULL, tool TEXT NOT NULL, command TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, PRIMARY KEY (project, tool, command))"
+        )
+        project = os.path.realpath(projects.a)
+        conn.executemany("INSERT INTO permission_rules VALUES (?, ?, ?, 'x')", [(project, "Bash", "make"), (project, "Edit", "")])
+
+    src = projects.a + "/src"
+    assert permission_rules.matches("Bash", _bash("make"), projects.a, projects.rules)
+    assert permission_rules.matches("Bash", _bash("make"), src, projects.rules)
+    assert permission_rules.matches("Edit", {"file_path": src + "/x.py"}, projects.a, projects.rules)
+    asked_by_codex = {**_bash("make"), "folder": projects.a}
+    assert not permission_rules.matches("Bash", asked_by_codex, projects.a, projects.rules)
+    assert [rule.folders for rule in permission_rules.list_rules(projects.rules)] == [(), ()]
+
+    # Allowed there for Codex as well, it is not narrowed for Claude.
+    permission_rules.remember("Bash", asked_by_codex, projects.a, projects.rules)
+    assert permission_rules.matches("Bash", asked_by_codex, projects.a, projects.rules)
+    assert permission_rules.matches("Bash", _bash("make"), src, projects.rules)
 
 
 def test_an_edit_rule_covers_the_whole_tool_but_only_inside_the_project(projects):
@@ -83,7 +128,7 @@ def test_a_rule_stored_for_a_command_now_on_the_never_allow_list_does_not_apply(
 
     with sqlite3.connect(projects.rules) as conn:
         conn.execute(
-            "INSERT INTO permission_rules VALUES (?, 'Bash', 'git push', '2026-01-01')", (projects.a,)
+            "INSERT INTO permission_rules (project, tool, command, created_at) VALUES (?, 'Bash', 'git push', '2026-01-01')", (projects.a,)
         )
     assert not permission_rules.matches("Bash", _bash("git push"), projects.a, projects.rules)
 
@@ -151,7 +196,7 @@ async def test_a_rule_for_a_denylisted_command_never_applies_in_an_sdk_session(s
 
     permission_rules.remember("Bash", _bash("npm test"), projects.a, projects.rules)  # creates the table
     with sqlite3.connect(projects.rules) as conn:
-        conn.execute("INSERT INTO permission_rules VALUES (?, 'Bash', 'git push', 'x')", (projects.a,))
+        conn.execute("INSERT INTO permission_rules (project, tool, command, created_at) VALUES (?, 'Bash', 'git push', 'x')", (projects.a,))
     client, events = await _sdk_session(sdk, projects.a)
     call = asyncio.create_task(
         client.options.can_use_tool("Bash", _bash("git push"), ToolPermissionContext(tool_use_id="t1"))
@@ -348,79 +393,6 @@ async def test_listing_rules_sends_them_as_a_snapshot(projects):
     assert [(r["tool"], r["command"]) for r in event["data"]["rules"]] == [("Bash", "npm test")]
 
 
-# --- observed sessions -----------------------------------------------------------------------------------------
-
-
-@pytest.fixture
-async def observe(tmp_path, projects):
-    projects_dir = tmp_path / "transcripts"
-    (projects_dir / "repo").mkdir(parents=True)
-    (projects_dir / "repo" / "session-o.jsonl").touch()
-    adapter = ObserveAdapter(
-        projects_dir=str(projects_dir),
-        socket_path=_short_socket_path(),
-        watch_poll_interval=FAST_POLL,
-        tail_poll_interval=FAST_POLL,
-        permission_rules_path=projects.rules,
-    )
-    await adapter.start()
-    await _wait_until(lambda: "session-o" in adapter.discover_sessions())
-    yield adapter
-    await adapter.stop()
-
-
-def _hook(cwd, command, tool_use_id="h1"):
-    return {
-        "session_id": "session-o",
-        "tool_use_id": tool_use_id,
-        "tool_name": "Bash",
-        "tool_input": _bash(command),
-        "cwd": cwd,
-    }
-
-
-@pytest.mark.asyncio
-async def test_an_observed_session_honours_a_rule_with_auto_approve_off(observe, projects):
-    permission_rules.remember("Bash", _bash("npm test"), projects.a, projects.rules)
-    events = observe.subscribe("session-o")
-    await events.__anext__()  # session_started
-    response = await _send_hook_async(observe.socket_path, "PermissionRequest", _hook(projects.a, "npm test"))
-    assert response == {"permissionDecision": "allow", "permissionDecisionReason": ""}
-    event = await asyncio.wait_for(events.__anext__(), timeout=2)
-    assert event.data["judged_by"] == "rule"
-
-
-@pytest.mark.asyncio
-async def test_an_observed_session_never_rule_approves_a_denylisted_command(observe, projects):
-    import sqlite3
-
-    permission_rules.remember("Bash", _bash("npm test"), projects.a, projects.rules)
-    with sqlite3.connect(projects.rules) as conn:
-        conn.execute("INSERT INTO permission_rules VALUES (?, 'Bash', 'git push', 'x')", (projects.a,))
-    events = observe.subscribe("session-o")
-    await events.__anext__()  # session_started
-    hook = asyncio.create_task(
-        _send_hook_async(observe.socket_path, "PermissionRequest", _hook(projects.a, "git push"))
-    )
-    event = await asyncio.wait_for(events.__anext__(), timeout=2)
-    assert "auto_approved" not in event.data and event.data["rule_eligible"] is False
-    assert observe.pending_request_ids() == ["h1"]
-    await observe.respond_to_permission("session-o", "h1", "deny")
-    assert (await asyncio.wait_for(hook, timeout=2))["permissionDecision"] == "deny"
-
-
-@pytest.mark.asyncio
-async def test_an_observed_rule_in_another_project_does_not_apply(observe, projects):
-    permission_rules.remember("Bash", _bash("npm test"), projects.a, projects.rules)
-    events = observe.subscribe("session-o")
-    await events.__anext__()  # session_started
-    hook = asyncio.create_task(_send_hook_async(observe.socket_path, "PermissionRequest", _hook(projects.b, "npm test")))
-    event = await asyncio.wait_for(events.__anext__(), timeout=2)
-    assert "auto_approved" not in event.data and event.data["rule_eligible"] is True
-    await observe.respond_to_permission("session-o", "h1", "allow")
-    await asyncio.wait_for(hook, timeout=2)
-
-
 # --- the CLI ---------------------------------------------------------------------------------------------------
 
 
@@ -456,7 +428,7 @@ async def test_the_hello_carries_the_capability_and_the_requests_still_pending(s
     )
     assert daemon._hello()["capabilities"] == [
         "permission_rules", "attachments", "find_folders", "plan", "e2ee", "large_messages",
-        "agent_accounts", "continue_at_reset",
+        "agent_accounts", "continue_at_reset", "continue_sessions", "codex_approvals",
     ]
     assert daemon._hello()["pending_request_ids"] == []
 

@@ -6,6 +6,7 @@ import json
 import urllib.request
 
 from .invite import check_ws_url
+from .login_requests import open_url
 
 # How often a running daemon asks.
 CHECK_SECONDS = 24 * 60 * 60
@@ -20,7 +21,7 @@ def request_next_token(relay_ws_url: str, token: str) -> str | None:
     # check_ws_url has allowed only wss, or ws to this machine.
     url = "http" + base.removeprefix("ws") + "/devices/rotate-token"
     request = urllib.request.Request(url, data=b"", headers={"Authorization": f"Bearer {token}"}, method="POST")
-    with urllib.request.urlopen(request, timeout=_TIMEOUT_SECONDS) as response:
+    with open_url(request, timeout=_TIMEOUT_SECONDS) as response:
         body = json.load(response)
     new = body.get("token") if isinstance(body, dict) else None
     return new if isinstance(new, str) and new else None

@@ -14,6 +14,7 @@ import os
 import re
 from typing import Any, Optional
 
+from .never_unasked import is_never_unasked, plain_lines
 from .secrets_guard import touches_secrets
 
 # What git is asked about, each with the options it may have. Nothing else may follow: a path or a revision can name a
@@ -38,25 +39,8 @@ _SECRET_FILES = re.compile(
 _GLOB_LEAVES_ITS_FOLDER = re.compile(r"(^|[{,])\s*[/~]|\.\.")
 
 
-def is_structured_question(tool_input: Optional[dict]) -> bool:
-    """Recognizes a structured-choice tool call (AskUserQuestion) by input
-    shape rather than tool name, matching the mobile client's own
-    `parseStructuredQuestion` (EventFeed.tsx) - both sides need to agree on
-    what counts as one. Shared by every caller of this policy (SDKAdapter's
-    can_use_tool, ObserveAdapter's PermissionRequest hook handling): a
-    structured question can never be auto-approved by the policy, no matter
-    which adapter owns the session - "is this tool call
-    safe to run" is the wrong question for it, since the real answer isn't
-    "run it" or "don't", it's the phone's chosen option text, which only
-    the human-prompt path knows how to carry back (see each adapter's
-    handling of a structured-question decision)."""
-    if not isinstance(tool_input, dict):
-        return False
-    questions = tool_input.get("questions")
-    return isinstance(questions, list) and len(questions) > 0
-
-
-# Bash commands that must never run unasked, by reason. Always wins.
+# Bash commands that must never run unasked, by reason. Always wins. never_unasked.py looks for the same by the words the
+# shell makes of a line; what is found here is found in any text, also inside a script given in quotes.
 _DENYLIST_PATTERNS = [
     # Git: changes shared history, or throws local work away.
     re.compile(r"\bgit\s+push\b"),
@@ -90,8 +74,15 @@ _DENYLIST_PATTERNS = [
     # Secrets: reading or writing them can leak or break logins the user cannot easily replace from a phone. Not
     # `.env.example` and the like, which are committed files without secrets.
     re.compile(r"\.env\b(?!\.(example|sample|template|dist))"),
-    re.compile(r"\bid_rsa\b|\.pem\b|\.ppk\b"),
-    re.compile(r"\.aws/credentials\b|\.ssh/config\b"),
+    re.compile(r"\bid_(rsa|dsa|ecdsa|ed25519)(_sk)?\b(?!\.pub)|\.(pem|ppk|p12|pfx|jks|keystore)\b"),
+    # The usual places of keys and logins. The disk of a Mac makes no difference between capitals and small letters.
+    re.compile(
+        r"(?<![\w.-])\.(ssh|aws|gnupg|azure|kube|netrc|pgpass|my\.cnf|npmrc|yarnrc|pypirc|git-credentials|docker/config\.json"
+        r"|config/(gh|gcloud|op|hub)|codex/auth|claude/\.credentials|claude\.json|password-store)(?![\w-])",
+        re.IGNORECASE,
+    ),
+    # One of them by wildcard: `~/.s*/id*`.
+    re.compile(r"(?<![^\s/=:])\.[^\s/]*[*?\[{]"),
     # Arbitrary remote code execution.
     re.compile(r"\b(curl|wget)\b.*\|\s*(sh|bash|zsh)\b"),
 ]
@@ -112,6 +103,7 @@ _SENSITIVE_EDIT_PATTERNS = [
         r"(^|/)(\.npmrc|\.yarnrc(\.yml)?)$",
         r"(^|/)\.github/workflows/",
         r"(^|/)\.gitlab-ci\.ya?ml$",
+        r"(^|/)\.circleci/",
         r"(^|/)(id_rsa|[^/]+\.pem|[^/]+\.ppk)$",
         r"(^|/)\.ssh/",
         r"(^|/)\.aws/",
@@ -120,7 +112,7 @@ _SENSITIVE_EDIT_PATTERNS = [
         r"(^|/)\.husky/",
         # Not the worktrees Claude keeps in its own folder: each is a whole project, with ordinary files in it.
         r"(^|/)\.claude/(?!worktrees/[^/]+/)",
-        r"(^|/)(\.codex|\.cursor)/",
+        r"(^|/)(\.codex|\.cursor|\.agents|\.zed|\.config/afk-agents)/",
         r"(^|/)(CLAUDE(\.local)?\.md|AGENTS(\.override)?\.md|GEMINI\.md|copilot-instructions\.md|\.cursorrules)$",
         r"(^|/)(\.mcp|\.claude)\.json$",
         r"(^|/)\.vscode/(tasks|launch|settings)\.json$",
@@ -153,10 +145,32 @@ def is_denylisted(
         command = tool_input.get("command")
         if not isinstance(command, str):
             return False
-        return any(pattern.search(command) for pattern in _DENYLIST_PATTERNS)
+        if is_never_unasked(command):
+            return True
+        # As it is written, and as the shell reads it: `cat .e''nv` is `cat .env`.
+        return any(
+            pattern.search(line) for line in (command, *plain_lines(command)) for pattern in _DENYLIST_PATTERNS
+        ) or any(touches_secrets(tool_name, {"command": line}, cwd) for line in plain_lines(command))
     if tool_name in ("Edit", "Write", "MultiEdit"):
         return not is_ordinary_edit(tool_input, cwd)
+    if tool_name == "ApplyPatch":
+        return not _is_ordinary_patch(tool_input, cwd)
     return False
+
+
+def _is_ordinary_patch(tool_input: Optional[dict[str, Any]], cwd: Optional[str]) -> bool:
+    """Codex's change of several files at once: ordinary when each of them is. One that deletes a file is not, as no
+    edit of Claude's can, and one that asks for more than this change is not either."""
+    changes = tool_input.get("changes") if isinstance(tool_input, dict) else None
+    if not isinstance(changes, list) or not changes or "also_from_now_on" in tool_input:  # type: ignore[operator]
+        return False
+    return all(
+        isinstance(change, dict)
+        and change.get("kind") in ("add", "update")
+        and all(is_ordinary_edit({"file_path": change[key]}, cwd) for key in ("path", "move_to") if key in change)
+        and "path" in change
+        for change in changes
+    )
 
 
 def _shows_git_state(command: Any) -> bool:

@@ -21,7 +21,7 @@ import websockets
 from . import account_state, login_identity
 from .account_state import AccountState
 from .adapters.base import cancel_and_wait
-from .agent_accounts import AGENTS, CLAUDE, FOLDER, OWN, SECRET, AgentAccount
+from .agent_accounts import AGENTS, CLAUDE, CODEX, FOLDER, OWN, SECRET, AgentAccount
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,7 @@ class AccountsView:
             # The list is worth having without them.
             logger.exception("could not look for accounts that are signed in on this computer")
         await self._send(ws, always=True, asking=await self._ask_for_usage() if usage else [])
+        self._ctx.codex_models.look_soon()
         if watch:
             self._watch_until = monotonic() + WATCH_SECONDS
             if self._watching is None or self._watching.done():
@@ -198,8 +199,13 @@ class AccountsView:
             "checking_usage": account.id in self._asking,
             # The added account that the computer's own login is.
             "same_as": None,
+            # What a Codex session can run on, None while that is not known.
+            "models": None,
             **await self._usage(account),
         }
+        if account.agent == CODEX:
+            models = await self._ctx.codex_models.known(account)
+            entry["models"] = models.for_phone() if models is not None else None
         if account.kind == OWN:
             await self._describe_own(account, entry)
         elif account.kind == FOLDER:

@@ -14,6 +14,8 @@ import logging
 import os
 from typing import IO, Optional
 
+from . import private_files
+
 logger = logging.getLogger(__name__)
 
 _HELD_BY_ANOTHER = (errno.EWOULDBLOCK, errno.EACCES, errno.EAGAIN)
@@ -24,7 +26,9 @@ class AlreadyRunning(Exception):
 
 
 def _lock_path(config_path: str) -> str:
-    return os.path.abspath(config_path) + ".lock"
+    path = os.path.abspath(config_path) + ".lock"
+    private_files.keep_tests_out(path)
+    return path
 
 
 def hold(config_path: str, *, wait: bool) -> Optional[IO[str]]:

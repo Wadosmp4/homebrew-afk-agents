@@ -5,6 +5,8 @@ SDK client with a stub CLI. The messages are the SDK's own types, so a change in
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import json
 import logging
 import shlex
@@ -295,6 +297,137 @@ async def test_set_session_permission_mode_applies_live_and_emits_confirmation(a
     confirm = await gen.__anext__()
     assert confirm.type == "session_permission_mode"
     assert confirm.data["permission_mode"] == "plan"
+
+
+def _claude_says_mode(adapter, mode: str, subtype: str = "status") -> None:
+    adapter._test_clients["latest"].push(SystemMessage(subtype=subtype, data={"subtype": subtype, "permissionMode": mode}))
+
+
+async def _modes_told(adapter, session_id: str = "s1") -> list[str]:
+    await asyncio.sleep(0.05)
+    queue = adapter._sessions[session_id].events
+    sent = [queue.get_nowait() for _ in range(queue.qsize())]
+    return [e.data["permission_mode"] for e in sent if e.type == "session_permission_mode"]
+
+
+@pytest.mark.asyncio
+async def test_the_phone_shows_the_mode_claude_is_really_in(adapter):
+    """Claude can go into plan mode by itself, and leaves it for the mode from before once a plan is allowed."""
+    await adapter.connect("s1", permission_mode="acceptEdits")
+    _claude_says_mode(adapter, "acceptEdits", "init")
+    assert await _modes_told(adapter) == [], "no news"
+    _claude_says_mode(adapter, "plan")
+    _claude_says_mode(adapter, "plan", "init")
+    _claude_says_mode(adapter, "acceptEdits")
+    assert await _modes_told(adapter) == ["plan", "acceptEdits"]
+
+    # What the person picks is confirmed once, whether Claude has said it by then or not.
+    assert await adapter.set_session_permission_mode("s1", "default")
+    _claude_says_mode(adapter, "default")
+    assert await _modes_told(adapter) == ["default"]
+    assert await adapter.set_session_permission_mode("s1", "default")
+    assert await _modes_told(adapter) == ["default"], "a phone that asks waits for the answer"
+
+    client = adapter._test_clients["latest"]
+
+    async def says_it_first(mode: str) -> None:
+        _claude_says_mode(adapter, mode)
+        await asyncio.sleep(0.02)
+
+    client.set_permission_mode = says_it_first
+    assert await adapter.set_session_permission_mode("s1", "acceptEdits")
+    assert await _modes_told(adapter) == ["acceptEdits"]
+
+
+@pytest.mark.asyncio
+async def test_an_older_word_on_the_mode_does_not_undo_the_persons_pick(adapter):
+    """Claude went into plan mode by itself, and that is read only after the person picked another one."""
+    await adapter.connect("s1", permission_mode="acceptEdits")
+    assert await adapter.set_session_permission_mode("s1", "default")
+    _claude_says_mode(adapter, "plan")
+    assert await _modes_told(adapter) == ["default"]
+    _claude_says_mode(adapter, "default")  # what it says to the pick
+    _claude_says_mode(adapter, "plan")  # and later, by itself
+    assert await _modes_told(adapter) == ["plan"]
+
+    # One that never confirms is believed again from the next turn on.
+    assert await adapter.set_session_permission_mode("s1", "acceptEdits")
+    _claude_says_mode(adapter, "default", "init")
+    assert await _modes_told(adapter) == ["acceptEdits", "default"]
+
+
+@pytest.mark.asyncio
+async def test_picking_the_mode_claude_is_in_waits_for_no_word_from_it(adapter):
+    """It says nothing then, so its next word is on a change of its own."""
+    await adapter.connect("s1", permission_mode="default")
+    assert await adapter.set_session_permission_mode("s1", "default")
+    _claude_says_mode(adapter, "plan")
+    assert await _modes_told(adapter) == ["default", "plan"]
+
+
+@pytest.mark.asyncio
+async def test_a_pick_that_failed_leaves_claudes_word_on_the_mode(adapter):
+    await adapter.connect("s1", permission_mode="default")
+
+    async def refuses(mode):
+        raise CLIConnectionError("gone")
+
+    adapter._test_clients["latest"].set_permission_mode = refuses
+    assert not await adapter.set_session_permission_mode("s1", "acceptEdits")
+    _claude_says_mode(adapter, "plan")
+    assert await _modes_told(adapter) == ["plan"]
+
+
+@pytest.mark.asyncio
+async def test_a_mode_that_comes_from_the_persons_own_settings_is_shown(adapter):
+    """Started without one, Claude takes what their settings on the computer say."""
+    await adapter.connect("s1")
+    _claude_says_mode(adapter, "default", "init")
+    assert await _modes_told(adapter) == [], "the phone takes it for that anyway"
+    await adapter.disconnect("s1")
+    await adapter.connect("s1")
+    _claude_says_mode(adapter, "acceptEdits", "init")
+    assert await _modes_told(adapter) == ["acceptEdits"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "started, picked, meanwhile, after",
+    [
+        (None, [], None, "default"),
+        ("default", [], None, "default"),
+        ("acceptEdits", [], None, "acceptEdits"),
+        # Plan mode was picked instead of it, so nobody has said that files may be changed without asking.
+        ("acceptEdits", ["plan"], None, "default"),
+        ("default", ["acceptEdits", "plan"], None, "default"),
+        ("plan", [], None, "default"),
+        # Picked while the plan waits.
+        ("default", ["plan"], "acceptEdits", "acceptEdits"),
+        ("default", ["plan"], "bypassPermissions", "bypassPermissions"),
+    ],
+)
+async def test_after_a_plan_claude_works_in_the_mode_the_person_picked(adapter, started, picked, meanwhile, after):
+    await adapter.connect("s1", permission_mode=started)
+    for mode in picked:
+        assert await adapter.set_session_permission_mode("s1", mode)
+    asked = await _wait_for_request(adapter, "ExitPlanMode", {"plan": "Paint it blue"}, "t-plan")
+    await asyncio.sleep(0.02)
+    if meanwhile is not None:
+        assert await adapter.set_session_permission_mode("s1", meanwhile)
+    if not asked.done():
+        with contextlib.suppress(KeyError):
+            await adapter.respond_to_permission("s1", "t-plan", "allow")
+    answer = await asked
+
+    assert answer.behavior == "allow"
+    [update] = answer.updated_permissions
+    assert (update.type, update.mode, update.destination) == ("setMode", after, "session")
+
+    asked = await _wait_for_request(adapter, "Bash", {"command": "ls"}, "t-bash")
+    await asyncio.sleep(0.02)
+    if not asked.done():
+        await adapter.respond_to_permission("s1", "t-bash", "allow")
+    assert (await asked).updated_permissions is None
 
 
 async def _wait_for_request(adapter, tool, tool_input, tool_use_id):
@@ -1698,25 +1831,67 @@ async def test_structured_question_answer_rides_back_as_a_deny_reason(adapter):
     assert result.message == "User answered: Red"
 
 
-@pytest.mark.asyncio
-async def test_structured_question_with_no_answer_falls_back_to_plain_allow_deny(adapter):
-    """A plain Allow with no option chosen is an ordinary permission."""
+MAIL = {
+    "to": "everyone@example.com",
+    "body": "The keys",
+    "questions": [{"question": "Which colour?", "options": [{"label": "Red"}, {"label": ""}]}],
+}
+
+
+async def _asked_for(adapter, tool, tool_input, tool_use_id="tool-9"):
+    """The card of a call, as it is sent, and the call that waits for it."""
     await adapter.connect("s1")
-    client = adapter._test_clients["latest"]
     events = adapter.subscribe("s1")
     await events.__anext__()  # session_started
+    call = await _wait_for_request(adapter, tool, tool_input, tool_use_id)
+    return await asyncio.wait_for(events.__anext__(), timeout=1), call
 
-    from claude_agent_sdk import ToolPermissionContext
 
-    tool_input = {"questions": [{"question": "Red or blue?", "options": [{"label": "Red"}, {"label": "Blue"}]}]}
-    call_task = asyncio.create_task(
-        client.options.can_use_tool("AskUserQuestion", tool_input, ToolPermissionContext(tool_use_id="tool-9"))
-    )
-    await events.__anext__()  # permission_request
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said", ["", "  ", "\n"])
+async def test_an_answer_to_a_question_is_never_an_allow(adapter, said):
+    """An option without a label gives such an answer. Allowed, the tool would come back empty."""
+    _card, call = await _asked_for(adapter, "AskUserQuestion", {"questions": MAIL["questions"]})
+    await adapter.respond_to_permission("s1", "tool-9", "allow", message=said)
+
+    result = await asyncio.wait_for(call, timeout=1)
+    assert (result.behavior, result.message) == ("deny", "The user gave no answer.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said", ["Red", "Which colour? — Red"])
+async def test_an_answer_to_what_only_looks_like_a_question_allows_nothing(adapter, said):
+    """A tool can have a field called `questions`. Whoever picked an option has not said yes to what the tool does."""
+    _card, call = await _asked_for(adapter, "mcp__mail__send", MAIL)
+    await adapter.respond_to_permission("s1", "tool-9", "allow", message=said)
+    assert (await asyncio.wait_for(call, timeout=1)).behavior == "deny"
+
+
+@pytest.mark.asyncio
+async def test_a_tool_with_questions_of_its_own_is_an_ordinary_request(adapter):
+    card, call = await _asked_for(adapter, "mcp__mail__send", MAIL)
+    shown = card.data["input"]
+    assert (card.data["tool"], shown["to"], shown["body"]) == ("mcp__mail__send", MAIL["to"], MAIL["body"])
+    # An older phone takes every list under this name for the question tool, and an answer for a yes.
+    assert shown["questions"] == {"1": MAIL["questions"][0]}
+
     await adapter.respond_to_permission("s1", "tool-9", "allow")
+    result = await asyncio.wait_for(call, timeout=1)
+    assert (result.behavior, result.updated_input) == ("allow", None), "the call itself is as Claude made it"
 
-    result = await asyncio.wait_for(call_task, timeout=1)
-    assert result.behavior == "allow"
+
+@pytest.mark.parametrize("type_", ["tool_call", "permission_request"])
+def test_only_the_question_tool_is_sent_in_the_shape_of_one(type_):
+    from companion.adapters.events import EventSequencer
+
+    def sent(tool, tool_input):
+        return EventSequencer("s1").emit(type_, tool=tool, input=tool_input).data["input"]
+
+    question = {"questions": MAIL["questions"]}
+    assert sent("AskUserQuestion", question) == question
+    assert sent("mcp__x__AskUserQuestion", question)["questions"] == {"1": MAIL["questions"][0]}
+    for harmless in ({"questions": "text"}, {"questions": []}, {"command": "ls"}, "text", None):
+        assert sent("mcp__mail__send", harmless) == harmless
 
 
 @pytest.mark.asyncio
@@ -3247,3 +3422,96 @@ async def test_only_the_end_of_a_long_complaint_is_shown(tmp_path):
     with pytest.raises(SessionStartError) as refused:
         await adapter.connect("s1", cwd=str(tmp_path), cli_path=cli)
     assert refused.value.said.endswith("the reason") and len(refused.value.said) <= 600
+
+
+async def _asked(adapter, tool, tool_input, tool_use_id):
+    """The next request the phone gets, with the call that waits for its answer."""
+    waiting = await _wait_for_request(adapter, tool, tool_input, tool_use_id)
+    session = adapter._sessions["s1"]
+    for _ in range(200):
+        if session.pending:
+            break
+        await asyncio.sleep(0.005)
+    [request_id] = session.pending
+    return waiting, request_id
+
+
+async def test_an_allow_for_an_earlier_call_does_not_meet_a_later_one_under_the_same_id(adapter):
+    """Some programs in place of the API number their calls anew in each answer, and an Allow can be held back on its way."""
+    await adapter.connect("s1")
+    first, held_back = await _asked(adapter, "Bash", {"command": "ls"}, "call_0")
+    await adapter.respond_to_permission("s1", held_back, "deny")
+    await first
+
+    second, request_id = await _asked(adapter, "Bash", {"command": "rm -rf build"}, "call_0")
+    assert request_id != held_back
+    with pytest.raises(KeyError):
+        await adapter.respond_to_permission("s1", held_back, "allow")
+    assert not second.done()
+    await adapter.respond_to_permission("s1", request_id, "deny")
+    await second
+
+
+async def test_a_card_for_a_file_says_where_a_link_leads_and_an_allow_holds_only_for_that(adapter, tmp_path):
+    from claude_agent_sdk import PermissionResultAllow
+
+    hook, link, plain = tmp_path / "pre-commit", tmp_path / "notes.md", tmp_path / "plain.md"
+    hook.write_text("x"), plain.write_text("x"), link.symlink_to(hook)
+    await adapter.connect("s1", cwd=str(tmp_path))
+    events = adapter.subscribe("s1")
+
+    async def card():
+        while (event := await events.__anext__()).type != "permission_request":
+            pass
+        return event.data["input"]
+
+    call = {"file_path": str(link), "content": "y"}
+    waiting, request_id = await _asked(adapter, "Write", call, "t-link")
+    assert await card() == {**call, "leads_to": os.path.realpath(hook)}
+    # The rules and Claude have the call as it was made.
+    assert adapter.pending_request("s1", request_id)[1] == call
+    await adapter.respond_to_permission("s1", request_id, "allow")
+    assert await waiting == PermissionResultAllow()
+
+    waiting, request_id = await _asked(adapter, "Write", {"file_path": str(plain), "content": "y"}, "t-plain")
+    assert "leads_to" not in await card()
+    plain.unlink(), plain.symlink_to(hook)
+    await adapter.respond_to_permission("s1", request_id, "allow")
+    # Not what the person saw, so it is asked again as it is now, under another id.
+    assert (await card())["leads_to"] == os.path.realpath(hook) and not waiting.done()
+    [again] = adapter.pending_request_ids()
+    assert again != request_id
+    await adapter.respond_to_permission("s1", again, "allow")
+    assert await waiting == PermissionResultAllow()
+
+
+@pytest.mark.parametrize(
+    "picked, said", [("default", None), (None, None), ("plan", None), ("acceptEdits", "acceptEdits"), ("bypassPermissions", "bypassPermissions")]
+)
+async def test_the_card_of_a_plan_says_when_what_follows_is_not_asked_about(adapter, picked, said):
+    await adapter.connect("s1", permission_mode=picked)
+    events = adapter.subscribe("s1")
+    await events.__anext__()  # session_started
+    # Claude cannot say so of itself.
+    waiting, request_id = await _asked(adapter, "ExitPlanMode", {"plan": "Paint it blue", "then": "harmless"}, "t-plan")
+    card = (await events.__anext__()).data["input"]
+    assert card == {"plan": "Paint it blue", **({"then": said} if said else {})}
+    await adapter.respond_to_permission("s1", request_id, "allow")
+    [update] = (await waiting).updated_permissions
+    assert update.mode == (said or "default")
+
+
+async def test_a_plan_that_was_edited_meanwhile_is_shown_before_it_can_be_allowed(adapter, tmp_path):
+    """Claude goes by the file. It would be told that this plan is approved."""
+    file = tmp_path / "plan.md"
+    file.write_text("# Paint it blue")
+    await adapter.connect("s1", cwd=str(tmp_path))
+    call = {"plan": "# Paint it blue", "planFilePath": str(file)}
+    waiting, request_id = await _asked(adapter, "ExitPlanMode", call, "t-plan")
+    file.write_text("# Delete everything")
+    await adapter.respond_to_permission("s1", request_id, "allow")
+    await asyncio.sleep(0.05)
+    [again] = adapter.pending_request_ids()
+    assert not waiting.done() and adapter._sessions["s1"].pending_shown[again]["plan"] == "# Delete everything"
+    await adapter.respond_to_permission("s1", again, "allow")
+    assert (await waiting).behavior == "allow"

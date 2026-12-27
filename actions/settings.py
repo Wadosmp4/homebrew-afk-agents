@@ -1,4 +1,5 @@
-"""Settings actions: which sessions are observed, auto-approve, the CLI, and which account each agent uses."""
+"""Settings actions: which sessions are observed, the CLI, which account each agent uses, and which relay
+address this computer connects to."""
 from __future__ import annotations
 
 import asyncio
@@ -12,7 +13,9 @@ import websockets
 from .. import permission_rules
 from ..adapters.observe_adapter import KNOWN_ENTRYPOINTS
 from ..config import update_config_field
+from ..question_hook import SettingsProblem
 from .common import _PHONE_SETTABLE_CLI_ENV_KEYS, _VALID_ACCOUNTS, _VALID_CODEX_ACCOUNTS, _is_valid_remote_cli_path
+from .relay_move import on_use_relay
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +36,13 @@ async def refuse_credential_action(ctx, ws: "websockets.WebSocketClientProtocol"
     await handle_get_account_settings(ctx, ws)
 
 
-async def handle_get_observe_settings(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
-    """Every client this build knows and the ones selected, so the phone does not keep a list of its own."""
+async def handle_get_observe_settings(
+    ctx, ws: "websockets.WebSocketClientProtocol", problem: Optional[str] = None
+) -> None:
+    """Every client this build knows and the ones selected, so the phone does not keep a list of its own; whether
+    Claude's questions in those chats come to the phone, and whether it is alerted when Claude is done there. `problem`: why
+    the last change of the questions was not made. `questions_stopped`: why none comes although they are on."""
+    stopped = await asyncio.to_thread(ctx.question_switch.trouble)
     event = {
         "session_id": "_observe_settings",
         "event_id": 0,
@@ -44,6 +52,10 @@ async def handle_get_observe_settings(ctx, ws: "websockets.WebSocketClientProtoc
         "data": {
             "known_entrypoints": list(KNOWN_ENTRYPOINTS),
             "selected_entrypoints": sorted(ctx.observe_adapter.get_required_entrypoints()),
+            "questions": await asyncio.to_thread(ctx.question_switch.is_on),
+            **({"questions_stopped": stopped} if stopped is not None else {}),
+            "done_alerts": ctx.observe_adapter.done_alerts,
+            **({"questions_problem": problem} if problem is not None else {}),
         },
     }
     await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
@@ -66,37 +78,45 @@ async def handle_set_observe_entrypoints(
     chosen = frozenset(entrypoints)
     ctx.observe_adapter.set_required_entrypoints(chosen)
     ctx.config.observe_entrypoints = sorted(chosen)
-    await _save(ctx, "observe_entrypoints")
+    # With `observe_done_alerts`, whose presence says that this list was chosen (config._settle_observed).
+    await _save(ctx, "observe_entrypoints", "observe_done_alerts")
     await handle_get_observe_settings(ctx, ws)  # confirm back with the new state
 
 
+async def handle_set_observe_questions(ctx, ws: "websockets.WebSocketClientProtocol", enabled: Any) -> None:
+    """Has Claude's questions in chats started on this computer come to the phone as well, or not any more. It writes to
+    the person's own Claude Code settings, so the phone asks them first."""
+    problem = None
+    if isinstance(enabled, bool):
+        try:
+            await asyncio.to_thread(ctx.question_switch.turn, enabled)
+        except SettingsProblem as exc:
+            problem = str(exc)
+        except OSError as exc:
+            logger.warning("could not switch the questions: %s", type(exc).__name__)
+            problem = "The companion could not write to its own folder on that computer."
+    await handle_get_observe_settings(ctx, ws, problem)
+
+
+async def handle_set_observe_done_alerts(ctx, ws: "websockets.WebSocketClientProtocol", enabled: Any) -> None:
+    if isinstance(enabled, bool):
+        ctx.observe_adapter.done_alerts = ctx.config.observe_done_alerts = enabled
+        await _save(ctx, "observe_done_alerts")
+    await handle_get_observe_settings(ctx, ws)
+
+
 async def handle_get_auto_approve_settings(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
-    """The rule-based auto-approve policy (companion/auto_approve.py) for
-    sessions discovered from a terminal-started `claude` session
-    (ObserveAdapter's hook path). A single global switch, not
-    per-session, since an observed session was never "started" by the
-    phone at all; each session copies it when discovered."""
+    """For an older phone, which has a switch for calls that need no person in chats started on this computer. There every
+    call is asked about, so it is told that the switch is off, whatever it sets."""
     event = {
         "session_id": "_auto_approve_settings",
         "event_id": 0,
         "transient": True,
         "type": "auto_approve_settings",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "data": {
-            "auto_approve": ctx.observe_adapter.get_auto_approve(),
-        },
+        "data": {"auto_approve": False},
     }
     await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
-
-
-async def handle_set_auto_approve_settings(
-    ctx, ws: "websockets.WebSocketClientProtocol", auto_approve: Optional[bool]
-) -> None:
-    if auto_approve is not None:
-        ctx.observe_adapter.set_auto_approve(bool(auto_approve))
-        ctx.config.observe_auto_approve = bool(auto_approve)
-        await _save(ctx, "observe_auto_approve")
-    await handle_get_auto_approve_settings(ctx, ws)  # confirm back with the new state
 
 
 async def handle_get_cli_settings(
@@ -277,18 +297,19 @@ async def on_remove_permission_rule(ctx, ws: "websockets.WebSocketClientProtocol
 
 
 ACTIONS = {
+    "use_relay": on_use_relay,
     "list_permission_rules": lambda ctx, ws, a: handle_list_permission_rules(ctx, ws),
     "remove_permission_rule": on_remove_permission_rule,
     "get_observe_settings": lambda ctx, ws, a: handle_get_observe_settings(ctx, ws),
+    "set_observe_done_alerts": lambda ctx, ws, a: handle_set_observe_done_alerts(ctx, ws, a.get("enabled")),
+    "set_observe_questions": lambda ctx, ws, a: handle_set_observe_questions(ctx, ws, a.get("enabled")),
     "get_auto_approve_settings": lambda ctx, ws, a: handle_get_auto_approve_settings(ctx, ws),
     "get_cli_settings": lambda ctx, ws, a: handle_get_cli_settings(ctx, ws),
     "get_account_settings": lambda ctx, ws, a: handle_get_account_settings(ctx, ws),
     "clear_personal_account_token": lambda ctx, ws, a: handle_clear_personal_account_token(ctx, ws),
     "clear_personal_codex_account_token": lambda ctx, ws, a: handle_clear_personal_codex_account_token(ctx, ws),
     "set_observe_entrypoints": lambda ctx, ws, a: handle_set_observe_entrypoints(ctx, ws, a.get("entrypoints")),
-    "set_auto_approve_settings": lambda ctx, ws, a: handle_set_auto_approve_settings(
-        ctx, ws, a.get("auto_approve")
-    ),
+    "set_auto_approve_settings": lambda ctx, ws, a: handle_get_auto_approve_settings(ctx, ws),
     "set_cli_settings": lambda ctx, ws, a: handle_set_cli_settings(ctx, ws, a.get("cli_path"), a.get("cli_env")),
     "set_active_account": lambda ctx, ws, a: handle_set_active_account(ctx, ws, a.get("active_account")),
     "set_active_codex_account": lambda ctx, ws, a: handle_set_active_codex_account(

@@ -311,7 +311,7 @@ async def test_a_session_at_work_cannot_be_moved_and_asks(phone, computer, monke
 async def test_a_chat_from_the_computer_opens_on_the_account_it_belongs_to(phone, computer):  # noqa: F811
     private = _add(computer)
     await computer.daemon.accounts.state(private)
-    computer.write_chat("11111111-1111-4111-8111-111111111111", HOME)
+    computer.write_chat("11111111-1111-4111-8111-111111111111", HOME, untouched=True)
     await phone.say("11111111-1111-4111-8111-111111111111", "hello")
     await _wait_until(lambda: computer.heard() == ["hello"])
     assert computer.claudes[0].options.env["CLAUDE_CONFIG_DIR"] == private.folder

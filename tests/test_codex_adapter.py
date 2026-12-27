@@ -44,7 +44,7 @@ from openai_codex.models import (
 from openai_codex import Sandbox
 
 from companion.adapters.base import AdapterProtocol
-from companion.adapters.codex_adapter import ENGINE_STOPPED, CodexAdapter, UnsupportedOperation
+from companion.adapters.codex_adapter import ENGINE_STOPPED, CodexAdapter
 
 _STOP = object()
 
@@ -98,6 +98,8 @@ class FakeTurnHandle:
 class FakeThread:
     """Stands in for AsyncThread."""
 
+    id = "t1"
+
     def __init__(self):
         self.turns: list[FakeTurnHandle] = []
         self.turn_kwargs: list[dict] = []
@@ -148,6 +150,8 @@ class FakeCodexClient:
     def __init__(self):
         self.threads: list[FakeThread] = []
         self.thread_start_kwargs: list[dict] = []
+        # What Codex was told about who answers its questions, beside `approval_mode`.
+        self.approvals: list[dict] = []
         self.logged_in_with: str | None = None
         self.closed = False
         self.close_calls = 0
@@ -166,6 +170,9 @@ class FakeCodexClient:
         self.threads.append(thread)
         self.thread_start_kwargs.append(kwargs)
         return thread
+
+    async def set_approvals(self, thread_id: str, settings: dict) -> None:
+        self.approvals.append(settings)
 
     async def close(self) -> None:
         self.close_calls += 1
@@ -547,16 +554,6 @@ async def test_compact_calls_the_real_thread_compact(adapter):
 
 
 @pytest.mark.asyncio
-async def test_respond_to_permission_is_unsupported(adapter):
-    await adapter.connect("s1", cwd="/repo")
-
-    result = await adapter.respond_to_permission("s1", "req-1", "allow")
-
-    assert isinstance(result, UnsupportedOperation)
-    assert result.operation == "respond_to_permission"
-
-
-@pytest.mark.asyncio
 async def test_set_session_auto_approve_returns_false_not_unsupported_operation(adapter):
     """Codex has no auto-approve per session. False says that nothing was applied, as ObserveAdapter does for a session
     it does not have."""
@@ -865,20 +862,6 @@ async def test_connect_closes_the_client_and_reraises_when_thread_start_fails(ad
     assert clients["latest"].close_calls == 1
 
 
-@pytest.mark.asyncio
-async def test_unsupported_operation_reasons_differ_between_adapters():
-    from companion.adapters.observe_adapter import ObserveAdapter
-
-    observe_result = await ObserveAdapter().send_message("s1", "hi")
-    codex_adapter = CodexAdapter(client_factory=lambda: FakeCodexClient())
-    await codex_adapter.connect("s1", cwd="/repo")
-    codex_result = await codex_adapter.respond_to_permission("s1", "req-1", "allow")
-    await codex_adapter.disconnect("s1")
-
-    assert observe_result.reason == "not supported for observed sessions"
-    assert codex_result.reason == "not supported for Codex sessions"
-
-
 # --- Model and sandbox ------------------------------------------------------
 
 
@@ -887,9 +870,12 @@ async def test_connect_converts_sandbox_wire_string_to_enum_by_name(adapter):
     """The phone sends the member's name ("workspace_write"), while the SDK's own value has a hyphen
     ("workspace-write"). A lookup by value would refuse every valid choice."""
     await adapter.connect("s1", cwd="/repo", sandbox="workspace_write")
+    await adapter.send_message("s1", "hello")
 
     client = adapter._test_clients["latest"]
-    assert client.thread_start_kwargs[0]["sandbox"] is Sandbox.workspace_write
+    assert client.threads[0].turn_kwargs[0]["sandbox"] is Sandbox.workspace_write
+    # Never with the thread: see `connect`.
+    assert client.thread_start_kwargs[0]["sandbox"] is Sandbox.read_only
 
 
 @pytest.mark.asyncio
@@ -939,7 +925,7 @@ async def test_set_session_sandbox_with_an_unrecognized_string_returns_false_and
 
     assert result is False
     session = adapter._sessions["s1"]
-    assert session.sandbox is Sandbox.read_only
+    assert session.sandbox == "read_only"
 
 
 @pytest.mark.asyncio
@@ -951,7 +937,7 @@ async def test_set_session_sandbox_with_none_returns_false_and_leaves_sandbox_un
 
     assert result is False
     session = adapter._sessions["s1"]
-    assert session.sandbox is Sandbox.read_only
+    assert session.sandbox == "read_only"
 
 
 @pytest.mark.asyncio

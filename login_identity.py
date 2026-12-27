@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import os
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -139,15 +140,53 @@ def owner_of_chat(transcript: Union[str, Path], *, first_bytes: Optional[int] = 
         with open(transcript, "rb") as f:
             lines = f if first_bytes is None else io.BytesIO(f.read(first_bytes))
             for line in lines:
-                # Parsed only when it can be one: a transcript can hold many megabytes of messages.
-                if b'"session-owner"' not in line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(entry, dict) and entry.get("type") == "session-owner":
-                    owner = _login(entry.get("accountUuid"), entry.get("organizationUuid")) or owner
+                owner = _owner_in(line) or owner
     except OSError:
         return None
     return owner
+
+
+def _owner_in(line: bytes) -> Optional[Login]:
+    # Parsed only when it can be one: a transcript can hold many megabytes of messages.
+    if b'"session-owner"' not in line:
+        return None
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(entry, dict) or entry.get("type") != "session-owner":
+        return None
+    return _login(entry.get("accountUuid"), entry.get("organizationUuid"))
+
+
+class ChatOwners:
+    """`owner_of_chat` for chats that are asked about again and again while another program goes on with them. The whole
+    file is read the first time, and after that only what was added to it."""
+
+    KEPT = 200
+
+    def __init__(self) -> None:
+        # The path -> which file it was, how much of it was read, and the owner by then.
+        self._read: OrderedDict[str, tuple[int, int, Optional[Login]]] = OrderedDict()
+
+    def of(self, transcript: Union[str, Path]) -> Optional[Login]:
+        """Reads the file: call it from a thread."""
+        path = str(transcript)
+        try:
+            with open(path, "rb") as f:
+                stat = os.fstat(f.fileno())
+                file, done, owner = self._read.get(path, (stat.st_ino, 0, None))
+                if file != stat.st_ino or stat.st_size < done:
+                    done, owner = 0, None
+                f.seek(done)
+                for line in f:
+                    if not line.endswith(b"\n"):
+                        break  # still being written: read with what comes next
+                    done += len(line)
+                    owner = _owner_in(line) or owner
+        except OSError:
+            return None
+        self._read[path] = (stat.st_ino, done, owner)
+        while len(self._read) > self.KEPT:
+            self._read.popitem(last=False)
+        return owner

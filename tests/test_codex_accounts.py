@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
+from claude_agent_sdk import SystemMessage
 
 pytest.importorskip("openai_codex")
 
@@ -102,9 +103,9 @@ async def test_a_codex_session_goes_on_after_a_restart_as_it_was(phone, computer
     account = _add(computer)
     session_id = await _codex(phone, account.id, sandbox="read_only")
     await _say(phone, session_id, "remember fig")
-    await phone.send_action({"kind": "set_session_model", "session_id": session_id, "model": "gpt-5-codex"})
+    await phone.send_action({"kind": "set_session_model", "session_id": session_id, "model": "codex-small"})
     await phone.until("session_model")
-    await _wait_until(lambda: computer.row(session_id).model == "gpt-5-codex")
+    await _wait_until(lambda: computer.row(session_id).model == "codex-small")
     await computer.stop()
     await computer.start()
     await phone.send_action({"kind": "list_active_sessions"})
@@ -115,7 +116,7 @@ async def test_a_codex_session_goes_on_after_a_restart_as_it_was(phone, computer
     assert answer["type"] == "waiting_for_input"
     client = computer.codex.clients[-1]
     how = client.thread_start_kwargs[0]
-    assert client.home == account.folder and how["resumed"] == "thread-1" and how["model"] == "gpt-5-codex"
+    assert client.home == account.folder and how["resumed"] == "thread-1" and how["model"] == "codex-small"
     assert how["sandbox"].name == "read_only", "a session that may only read must not come back with more"
     assert computer.codex.conversations["thread-1"] == ["remember fig", "The usage limit"]
 
@@ -237,6 +238,37 @@ async def test_a_session_at_its_limit_takes_the_conversation_to_the_other_accoun
     assert computer.codex.conversations["thread-1"] == ["remember fig", "stop at the limit"], "the old one is as it was"
     await _wait_until(lambda: computer.daemon.agent_limits.stops.of_session(session_id).accepted)
     assert computer.row(result["new_session_id"]).thread_id == client.threads[0].id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "picked, then, asks",
+    [
+        (None, None, True),
+        ("default", "plan", True),  # Claude goes into planning by itself, and that is saved
+        ("acceptEdits", None, True),
+        ("default", "a mode of a later version", True),
+        ("auto", None, False),
+        ("bypassPermissions", None, False),
+    ],
+)
+async def test_codex_asks_whoever_was_asked_by_claude(phone, computer, picked, then, asks):  # noqa: F811
+    """Without a word Codex decides for itself, and nobody would notice the difference."""
+    session_id = (await _start(phone, "claude", **({"permission_mode": picked} if picked else {})))["session_id"]
+    await phone.say(session_id, "hello")
+    await phone.until("waiting_for_input")
+    if then is not None:
+        computer.claudes[-1].push(SystemMessage(subtype="status", data={"subtype": "status", "permissionMode": then}))
+        await phone.until("session_permission_mode")
+        await _wait_until(lambda: computer.row(session_id).permission_mode == then)
+    await phone.send_action({"kind": "hand_over", "session_id": session_id, "account_id": "codex", "summary": True})
+    result = (await phone.until("agent_handoff_result"))[-1]["data"]
+    assert result["ok"], result
+    assert computer.row(result["new_session_id"]).permission_mode == ("default" if asks else None)
+    # And what Codex itself is told, once it works there.
+    await _say(phone, result["new_session_id"], "go on")
+    told = computer.codex.clients[-1].approvals
+    assert [how["approvalsReviewer"] for how in told[-1:]] == (["user"] if asks else [])
 
 
 @pytest.mark.asyncio

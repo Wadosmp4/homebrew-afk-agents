@@ -3,11 +3,12 @@ is faster than in the daemon."""
 from __future__ import annotations
 
 import asyncio
-import os
 import json
-import socket
+import os
+import time
 import uuid
 from datetime import datetime
+from typing import Optional
 
 import pytest
 
@@ -18,6 +19,9 @@ from companion.adapters.observe_adapter import (
     ObserveAdapter,
     _entrypoint_verdict,
 )
+from companion.config import OBSERVED_BY_DEFAULT
+from companion.history import BY_REQUEST
+from companion.keyring import event_header
 
 FAST_POLL = 0.01
 
@@ -62,53 +66,6 @@ async def adapter(tmp_path):
     await _start(a)
     yield a
     await a.stop()
-
-
-def _send_hook(socket_path: str, event: str, payload: dict) -> dict:
-    body = dict(payload)
-    body["_hook_event"] = event
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.connect(socket_path)
-        s.sendall(json.dumps(body).encode() + b"\n")
-        s.shutdown(socket.SHUT_WR)
-        data = b""
-        while True:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data.decode()) if data else {}
-
-
-async def _send_hook_async(socket_path: str, event: str, payload: dict) -> dict:
-    return await asyncio.to_thread(_send_hook, socket_path, event, payload)
-
-
-@pytest.mark.asyncio
-async def test_session_started_is_not_duplicated_when_both_hook_and_file_discovery_fire(adapter, tmp_path):
-    """Both the SessionStart hook and the file watcher notice a new session, and the phone must hear of it once."""
-    project_dir = tmp_path / "projects" / "my-repo"
-    project_dir.mkdir()
-    transcript = project_dir / "session-dup.jsonl"
-
-    # The hook comes first, as in practice: it runs before anything is written to the transcript.
-    await _send_hook_async(adapter.socket_path, "SessionStart", {"session_id": "session-dup"})
-    events = adapter.subscribe("session-dup")
-    started = await events.__anext__()
-    assert started.type == "session_started"
-    adapter.open_session("session-dup")
-
-    # Now the file watcher finds it too.
-    transcript.touch()
-    await _wait_until(lambda: "session-dup" in adapter.discover_sessions())
-    _write_line(
-        transcript,
-        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "hi"}]}},
-    )
-
-    # The next event is the content, not a second session_started.
-    next_event = await events.__anext__()
-    assert next_event.type == "assistant_message"
 
 
 @pytest.mark.asyncio
@@ -232,6 +189,7 @@ async def test_discovers_transcript_and_streams_normalized_events(adapter, tmp_p
         transcript,
         {"type": "user", "message": {"role": "user", "content": "what's up"}},
     )
+    assert (await events.__anext__()).data["title"] == "what's up"  # announced again, now that it has a name
     user_event = await events.__anext__()
     assert user_event.type == "user_message"
     assert user_event.data["text"] == "what's up"
@@ -279,7 +237,7 @@ async def test_the_end_of_a_turn_is_announced_from_the_transcript_once(adapter, 
     adapter.open_session("session-end")
 
     _write_line(transcript, {"type": "user", "message": {"role": "user", "content": "go"}})
-    assert (await events.__anext__()).type == "user_message"
+    assert [(await events.__anext__()).type for _ in range(2)] == ["session_started", "user_message"]
     _write_line(
         transcript,
         {
@@ -303,8 +261,6 @@ async def test_the_end_of_a_turn_is_announced_from_the_transcript_once(adapter, 
     ended = await events.__anext__()
     assert (ended.type, ended.data["source"]) == ("waiting_for_input", "transcript")
 
-    # The Stop hook for that same turn does not announce it again.
-    await _send_hook_async(adapter.socket_path, "Stop", {"session_id": "session-end"})
     _write_line(transcript, {"type": "user", "message": {"role": "user", "content": "next"}})
     assert (await events.__anext__()).type == "user_message"
 
@@ -382,13 +338,13 @@ def _assistant(text, stop_reason=None, **fields) -> dict:
     return {"type": "assistant", "message": {"role": "assistant", "stop_reason": stop_reason, "content": content}, **fields}
 
 
-async def _seen_in(tmp_path, agent, lines, *, opened=True) -> list[tuple[str, str]]:
-    """What a watched session sends for these lines, as (type, text)."""
+async def _seen_in(tmp_path, agent, lines, *, opened=True, **options) -> list[tuple[str, str]]:
+    """What a watched session sends for these lines, as (type, text), apart from saying that it exists."""
     transcript = tmp_path / "s1.jsonl"
     transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
     adapter = ObserveAdapter(
         projects_dir=str(tmp_path / "p"), codex_sessions_dir=str(tmp_path / "c"), socket_path=_short_socket_path(),
-        tail_poll_interval=FAST_POLL,
+        tail_poll_interval=FAST_POLL, **options,
     )
     session = adapter._get_or_create("s1", agent=agent)
     if opened:
@@ -397,7 +353,7 @@ async def _seen_in(tmp_path, agent, lines, *, opened=True) -> list[tuple[str, st
     await asyncio.sleep(FAST_POLL * 3)
     tail.cancel()
     sent = [session.events.get_nowait() for _ in range(session.events.qsize())]
-    return [(e.type, e.data.get("text") or e.data.get("message")) for e in sent]
+    return [(e.type, e.data.get("text") or e.data.get("message")) for e in sent if e.type != "session_started"]
 
 
 # The lines below have the shapes Claude Code 2.1.358 and Codex 0.147 write.
@@ -430,6 +386,14 @@ async def test_an_answer_cut_at_the_token_limit_is_not_the_end_of_the_turn(tmp_p
         ("user_message", "go"), ("assistant_message", "part one"), ("assistant_message", "part two"),
         ("waiting_for_input", None),
     ]
+
+
+async def test_what_the_person_said_behind_a_reminder_of_the_app_is_sent(tmp_path):
+    """Claude Desktop puts what Claude should know in front of a first message, in the same text."""
+    reminder = "<system-reminder>\nYou run in the desktop app.\n</system-reminder>\n\n"
+    lines = [_user(f"{reminder}go"), _user(reminder), _user([{"type": "text", "text": f"{reminder}and the tests"}])]
+
+    assert await _seen_in(tmp_path, "claude", lines) == [("user_message", "go"), ("user_message", "and the tests")]
 
 
 async def test_a_command_claude_code_carries_out_itself_starts_no_turn(tmp_path):
@@ -517,6 +481,7 @@ async def test_a_transcript_that_was_written_anew_and_shorter_is_followed_on(tmp
         tail_poll_interval=FAST_POLL,
     )
     session = adapter._get_or_create("s1")
+    session.name = (BY_REQUEST, "a long first message")
     session.mark_opened()
     tail = asyncio.create_task(adapter._tail_file(transcript, session, transcript.stat().st_size))
     try:
@@ -661,233 +626,6 @@ async def test_concurrent_partial_write_does_not_double_emit_or_drop(adapter, tm
     event = await asyncio.wait_for(events.__anext__(), timeout=2)
     assert event.type == "assistant_message"
     assert event.data["text"] == "partial-safe"
-
-
-@pytest.mark.asyncio
-async def test_permission_request_hook_round_trips_through_socket(adapter, tmp_path):
-    project_dir = tmp_path / "projects" / "my-repo"
-    project_dir.mkdir()
-    transcript = project_dir / "session-perm.jsonl"
-    transcript.touch()
-    await _wait_until(lambda: "session-perm" in adapter.discover_sessions())
-    events = adapter.subscribe("session-perm")
-    await events.__anext__()  # session_started
-
-    hook_task = asyncio.create_task(
-        _send_hook_async(
-            adapter.socket_path,
-            "PermissionRequest",
-            {"session_id": "session-perm", "tool_use_id": "tool-9", "tool_name": "Bash", "tool_input": {}},
-        )
-    )
-
-    permission_event = await events.__anext__()
-    assert permission_event.type == "permission_request"
-    request_id = permission_event.data["request_id"]
-
-    await adapter.respond_to_permission("session-perm", request_id, "allow")
-    response = await asyncio.wait_for(hook_task, timeout=2)
-    assert response["permissionDecision"] == "allow"
-
-
-@pytest.mark.asyncio
-async def test_respond_to_permission_emits_a_durable_resolution_event(adapter, tmp_path):
-    """The answer goes out as an event of its own, so that a phone that connects later, or another one, sees that the
-    request is settled."""
-    project_dir = tmp_path / "projects" / "my-repo"
-    project_dir.mkdir()
-    transcript = project_dir / "session-perm-resolved.jsonl"
-    transcript.touch()
-    await _wait_until(lambda: "session-perm-resolved" in adapter.discover_sessions())
-    events = adapter.subscribe("session-perm-resolved")
-    await events.__anext__()  # session_started
-
-    hook_task = asyncio.create_task(
-        _send_hook_async(
-            adapter.socket_path,
-            "PermissionRequest",
-            {"session_id": "session-perm-resolved", "tool_use_id": "tool-9", "tool_name": "Bash", "tool_input": {}},
-        )
-    )
-    permission_event = await events.__anext__()
-    assert permission_event.type == "permission_request"
-
-    await adapter.respond_to_permission("session-perm-resolved", "tool-9", "allow")
-    await asyncio.wait_for(hook_task, timeout=2)
-
-    resolved_event = await asyncio.wait_for(events.__anext__(), timeout=2)
-    assert resolved_event.type == "permission_resolved"
-    assert resolved_event.data["request_id"] == "tool-9"
-    assert resolved_event.data["decision"] == "allow"
-
-
-@pytest.mark.asyncio
-async def test_auto_approve_policy_allows_an_allowlisted_command_without_a_phone_round_trip(tmp_path):
-    """The hook gets its answer at once, for a command that companion/auto_approve.py allows."""
-    projects_dir = tmp_path / "projects"
-    projects_dir.mkdir()
-    project_dir = projects_dir / "my-repo"
-    project_dir.mkdir()
-    transcript = project_dir / "session-auto.jsonl"
-    transcript.touch()
-
-    a = ObserveAdapter(
-        projects_dir=str(projects_dir),
-        socket_path=_short_socket_path(),
-        watch_poll_interval=FAST_POLL,
-        tail_poll_interval=FAST_POLL,
-        auto_approve=True,
-    )
-    await _start(a)
-    try:
-        await _wait_until(lambda: "session-auto" in a.discover_sessions())
-        events = a.subscribe("session-auto")
-        await events.__anext__()  # session_started (no cwd yet)
-
-        # The folder is in a line written after the start, because what is in the file before is skipped as old. It
-        # makes session_started go out again.
-        _write_line(transcript, {"type": "assistant", "cwd": str(project_dir), "message": {"role": "assistant", "content": []}})
-        await _wait_until(lambda: a.get_cwd("session-auto") == str(project_dir))
-        await events.__anext__()  # session_started (cwd now known)
-
-        response = await _send_hook_async(
-            a.socket_path,
-            "PermissionRequest",
-            {"session_id": "session-auto", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "git status"}},
-        )
-        assert response == {"permissionDecision": "allow", "permissionDecisionReason": ""}
-
-        event = await events.__anext__()
-        assert event.type == "permission_request"
-        assert event.data["auto_approved"] is True
-        assert event.data["judged_by"] == "policy"
-    finally:
-        await a.stop()
-
-
-@pytest.mark.asyncio
-async def test_auto_approve_policy_still_blocks_a_denylisted_command_for_observed_sessions(tmp_path):
-    projects_dir = tmp_path / "projects"
-    projects_dir.mkdir()
-    project_dir = projects_dir / "my-repo"
-    project_dir.mkdir()
-    transcript = project_dir / "session-denylist.jsonl"
-    transcript.touch()
-
-    a = ObserveAdapter(
-        projects_dir=str(projects_dir),
-        socket_path=_short_socket_path(),
-        watch_poll_interval=FAST_POLL,
-        tail_poll_interval=FAST_POLL,
-        auto_approve=True,
-    )
-    await _start(a)
-    try:
-        await _wait_until(lambda: "session-denylist" in a.discover_sessions())
-        events = a.subscribe("session-denylist")
-        await events.__anext__()  # session_started
-
-        hook_task = asyncio.create_task(
-            _send_hook_async(
-                a.socket_path,
-                "PermissionRequest",
-                {"session_id": "session-denylist", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "git push"}},
-            )
-        )
-        permission_event = await events.__anext__()
-        assert permission_event.type == "permission_request"
-        assert "auto_approved" not in permission_event.data
-
-        await a.respond_to_permission("session-denylist", "tool-1", "allow")
-        response = await asyncio.wait_for(hook_task, timeout=2)
-        assert response["permissionDecision"] == "allow"
-    finally:
-        await a.stop()
-
-
-@pytest.mark.asyncio
-async def test_auto_approve_off_by_default_still_prompts_for_observed_sessions(adapter, tmp_path):
-    project_dir = tmp_path / "projects" / "my-repo"
-    project_dir.mkdir()
-    transcript = project_dir / "session-default.jsonl"
-    transcript.touch()
-    await _wait_until(lambda: "session-default" in adapter.discover_sessions())
-    events = adapter.subscribe("session-default")
-    await events.__anext__()  # session_started
-
-    hook_task = asyncio.create_task(
-        _send_hook_async(
-            adapter.socket_path,
-            "PermissionRequest",
-            {"session_id": "session-default", "tool_use_id": "tool-1", "tool_name": "Bash", "tool_input": {"command": "pytest"}},
-        )
-    )
-    permission_event = await events.__anext__()
-    assert permission_event.type == "permission_request"
-    assert "auto_approved" not in permission_event.data
-
-    await adapter.respond_to_permission("session-default", "tool-1", "allow")
-    await asyncio.wait_for(hook_task, timeout=2)
-
-
-@pytest.mark.asyncio
-async def test_auto_approve_never_resolves_a_structured_question(tmp_path):
-    """A question needs the option the person chooses, and "allow" alone would answer it with none."""
-    projects_dir = tmp_path / "projects"
-    projects_dir.mkdir()
-    project_dir = projects_dir / "my-repo"
-    project_dir.mkdir()
-    transcript = project_dir / "session-question.jsonl"
-    transcript.touch()
-
-    a = ObserveAdapter(
-        projects_dir=str(projects_dir),
-        socket_path=_short_socket_path(),
-        watch_poll_interval=FAST_POLL,
-        tail_poll_interval=FAST_POLL,
-        auto_approve=True,
-    )
-    await _start(a)
-    try:
-        await _wait_until(lambda: "session-question" in a.discover_sessions())
-        events = a.subscribe("session-question")
-        await events.__anext__()  # session_started
-
-        question_input = {
-            "questions": [{"question": "Which files?", "options": [{"label": "Last commit"}, {"label": "Last 5"}]}]
-        }
-        hook_task = asyncio.create_task(
-            _send_hook_async(
-                a.socket_path,
-                "PermissionRequest",
-                {
-                    "session_id": "session-question",
-                    "tool_use_id": "tool-1",
-                    "tool_name": "AskUserQuestion",
-                    "tool_input": question_input,
-                },
-            )
-        )
-
-        permission_event = await events.__anext__()
-        assert permission_event.type == "permission_request"
-        assert "auto_approved" not in permission_event.data
-        assert not hook_task.done()  # it still waits for the person
-
-        await a.respond_to_permission("session-question", "tool-1", "allow", message="Last commit")
-        response = await asyncio.wait_for(hook_task, timeout=2)
-        assert response == {"permissionDecision": "allow", "permissionDecisionReason": "Last commit"}
-    finally:
-        await a.stop()
-
-
-@pytest.mark.asyncio
-async def test_hook_for_unknown_session_is_rejected(adapter):
-    response = await _send_hook_async(
-        adapter.socket_path, "Stop", {"session_id": "no-such-session"}
-    )
-    assert response == {}
-    assert "no-such-session" not in adapter.discover_sessions()
 
 
 @pytest.mark.asyncio
@@ -1210,80 +948,13 @@ async def test_is_active_reflects_a_discovered_sessions_live_state(adapter, tmp_
 
     assert adapter.is_active("session-a") is True
 
-    await _send_hook_async(adapter.socket_path, "SessionEnd", {"session_id": "session-a"})
+    (project_dir / "session-a.jsonl").unlink()
 
-    assert adapter.is_active("session-a") is False
+    await _wait_until(lambda: adapter.is_active("session-a") is False)
 
 
 def test_is_active_for_unknown_session_returns_none(adapter):
     assert adapter.is_active("no-such-session") is None
-
-
-@pytest.mark.asyncio
-async def test_set_session_auto_approve_overrides_a_specific_sessions_snapshotted_state(adapter, tmp_path):
-    project_dir = tmp_path / "projects" / "my-repo"
-    project_dir.mkdir()
-    (project_dir / "session-a.jsonl").touch()
-    await _wait_until(lambda: "session-a" in adapter.discover_sessions())
-
-    session = adapter._sessions["session-a"]
-    assert session.auto_approve is False  # taken from the adapter when the session was found
-
-    assert adapter.set_session_auto_approve("session-a", auto_approve=True) is True
-    assert session.auto_approve is True
-
-
-@pytest.mark.asyncio
-async def test_set_session_auto_approve_none_leaves_that_field_untouched(adapter, tmp_path):
-    project_dir = tmp_path / "projects" / "my-repo"
-    project_dir.mkdir()
-    (project_dir / "session-b.jsonl").touch()
-    await _wait_until(lambda: "session-b" in adapter.discover_sessions())
-
-    session = adapter._sessions["session-b"]
-    adapter.set_session_auto_approve("session-b", auto_approve=True)
-    assert session.auto_approve is True
-
-    # As with set_auto_approve_settings in the daemon.
-    adapter.set_session_auto_approve("session-b", auto_approve=None)
-    assert session.auto_approve is True
-
-
-@pytest.mark.asyncio
-async def test_set_session_auto_approve_only_affects_the_targeted_session(adapter, tmp_path):
-    project_dir = tmp_path / "projects" / "my-repo"
-    project_dir.mkdir()
-    (project_dir / "session-c.jsonl").touch()
-    (project_dir / "session-d.jsonl").touch()
-    await _wait_until(lambda: "session-c" in adapter.discover_sessions() and "session-d" in adapter.discover_sessions())
-
-    adapter.set_session_auto_approve("session-c", auto_approve=True)
-    assert adapter._sessions["session-c"].auto_approve is True
-    assert adapter._sessions["session-d"].auto_approve is False
-
-
-@pytest.mark.asyncio
-async def test_set_session_auto_approve_for_unknown_session_returns_false_without_raising(adapter):
-    assert adapter.set_session_auto_approve("no-such-session", auto_approve=True) is False
-
-
-@pytest.mark.asyncio
-async def test_set_session_auto_approve_emits_a_confirmation_event_once_opened(adapter, tmp_path):
-    """The phone shows this switch only in a session that is open, and nothing is sent about the switch before that."""
-    project_dir = tmp_path / "projects" / "my-repo"
-    project_dir.mkdir()
-    (project_dir / "session-e.jsonl").touch()
-    await _wait_until(lambda: "session-e" in adapter.discover_sessions())
-
-    events = adapter.subscribe("session-e")
-    started = await events.__anext__()
-    assert started.type == "session_started"
-    adapter.open_session("session-e")
-
-    adapter.set_session_auto_approve("session-e", auto_approve=True)
-    confirm = await events.__anext__()
-    assert confirm.type == "session_auto_approve"
-    assert confirm.data == {"auto_approve": True}
 
 
 # --- Codex sessions started outside the app ---------------------------------
@@ -1373,6 +1044,7 @@ async def test_codex_session_content_normalizes_user_and_assistant_messages(tmp_
             transcript,
             {"type": "event_msg", "payload": {"type": "user_message", "message": "hi"}},
         )
+        assert (await events.__anext__()).data["title"] == "hi"
         user_event = await events.__anext__()
         assert user_event.type == "user_message"
         assert user_event.data["text"] == "hi"
@@ -1593,8 +1265,8 @@ async def test_ended_sessions_no_longer_count_toward_the_watched_cap(tmp_path):
     try:
         await _wait_until(lambda: "session-a" in a.discover_sessions())
 
-        # As when the session in the terminal is closed.
-        await _send_hook_async(socket_path, "SessionEnd", {"session_id": "session-a"})
+        # As when it is deleted.
+        (project_dir / "session-a.jsonl").unlink()
         await _wait_until(lambda: a.is_active("session-a") is False)
 
         # Its place is free for the next one.
@@ -1602,85 +1274,6 @@ async def test_ended_sessions_no_longer_count_toward_the_watched_cap(tmp_path):
         await _wait_until(lambda: "session-b" in a.discover_sessions())
     finally:
         await a.stop()
-
-
-@pytest.mark.asyncio
-async def test_session_end_denies_a_pending_permission_request_instead_of_hanging_forever(adapter, tmp_path):
-    """The hook script waits for the answer, so without one it would hang for good."""
-    project_dir = tmp_path / "projects" / "my-repo"
-    project_dir.mkdir()
-    transcript = project_dir / "session-end-pending.jsonl"
-    transcript.touch()
-    await _wait_until(lambda: "session-end-pending" in adapter.discover_sessions())
-    events = adapter.subscribe("session-end-pending")
-    await events.__anext__()  # session_started
-
-    hook_task = asyncio.create_task(
-        _send_hook_async(
-            adapter.socket_path,
-            "PermissionRequest",
-            {"session_id": "session-end-pending", "tool_use_id": "tool-9", "tool_name": "Bash", "tool_input": {}},
-        )
-    )
-    permission_event = await events.__anext__()
-    assert permission_event.type == "permission_request"
-
-    await _send_hook_async(adapter.socket_path, "SessionEnd", {"session_id": "session-end-pending"})
-
-    response = await asyncio.wait_for(hook_task, timeout=2)
-    assert response["permissionDecision"] == "deny"
-
-
-@pytest.mark.asyncio
-async def test_adapter_stop_denies_any_still_pending_permission_request(tmp_path):
-    """The same when the daemon stops."""
-    projects_dir = tmp_path / "projects"
-    projects_dir.mkdir()
-    project_dir = projects_dir / "my-repo"
-    project_dir.mkdir()
-    (project_dir / "session-stop-pending.jsonl").touch()
-
-    socket_path = _short_socket_path()
-    a = ObserveAdapter(
-        projects_dir=str(projects_dir),
-        socket_path=socket_path,
-        watch_poll_interval=FAST_POLL,
-        tail_poll_interval=FAST_POLL,
-    )
-    await _start(a)
-    await _wait_until(lambda: "session-stop-pending" in a.discover_sessions())
-    events = a.subscribe("session-stop-pending")
-    await events.__anext__()  # session_started
-
-    hook_task = asyncio.create_task(
-        _send_hook_async(
-            socket_path,
-            "PermissionRequest",
-            {"session_id": "session-stop-pending", "tool_use_id": "tool-9", "tool_name": "Bash", "tool_input": {}},
-        )
-    )
-    permission_event = await events.__anext__()
-    assert permission_event.type == "permission_request"
-
-    await a.stop()
-
-    response = await asyncio.wait_for(hook_task, timeout=2)
-    assert response["permissionDecision"] == "deny"
-
-
-@pytest.mark.asyncio
-async def test_a_dispatch_hook_failure_is_logged_and_still_returns_the_fallback_response(adapter, monkeypatch, caplog):
-    """The empty answer decides nothing, so Claude Code asks in the terminal, and the log says what went wrong."""
-    async def boom(payload):
-        raise RuntimeError("dispatch exploded")
-
-    monkeypatch.setattr(adapter, "_dispatch_hook", boom)
-    caplog.set_level("ERROR")
-
-    response = await _send_hook_async(adapter.socket_path, "SessionStart", {"session_id": "whatever"})
-
-    assert response == {}
-    assert "dispatch exploded" in caplog.text
 
 
 def _said(text: str, **fields) -> dict:
@@ -2037,5 +1630,399 @@ async def test_a_session_nobody_has_used_for_hours_is_no_longer_read_until_it_go
         await _wait_until(arrived)
         assert _texts(events) == ["half a line"]
         assert [e.type for e in events].count("session_started") == 1
+    finally:
+        await adapter.stop()
+
+
+# As the daemon sets it up on a computer whose owner has chosen nothing.
+BY_DEFAULT = {"required_entrypoints": frozenset(OBSERVED_BY_DEFAULT)}
+
+
+def _asked_when_last_used(seconds: Optional[float]):
+    async def last_input() -> Optional[float]:
+        return seconds
+
+    return last_input
+
+
+# Someone has asked for alerts and is not at the computer.
+ALERTS = {**BY_DEFAULT, "done_alerts": True, "last_input": _asked_when_last_used(3600.0), "work_poll_interval": FAST_POLL}
+
+
+def _alerts(events) -> list[str]:
+    """The notifications the events earn."""
+    pushes = [event_header(e.type, e.data)[2] for e in events]
+    return [push for push in pushes if push is not None]
+
+
+async def _turn_in(folder, name: str, client: str, said: str = "done") -> None:
+    _write_line(folder / f"{name}.jsonl", _user("go", entrypoint=client, cwd="/repo"))
+    _write_line(folder / f"{name}.jsonl", _assistant(said, "end_turn", entrypoint=client))
+
+
+async def _three_turns(adapter, folder, client: str, wanted: int) -> list:
+    """What is sent of three turns, of which the last two are in a session someone has opened: that is to read it."""
+    events = []
+    for turn in range(1, 4):
+        await _turn_in(folder, "s1", client)
+        await _wait_until(lambda: "s1" in adapter.discover_sessions())
+        await _wait_until(
+            lambda turn=turn: events.extend(_queued(adapter, "s1"))
+            or ([e.type for e in events].count("waiting_for_input"), len(_alerts(events))) == (turn, turn * wanted)
+        )
+        adapter.open_session("s1")
+    await asyncio.sleep(FAST_POLL * 5)
+    return events + _queued(adapter, "s1")
+
+
+@pytest.mark.parametrize("client", OBSERVED_BY_DEFAULT)
+async def test_claude_being_done_is_an_alert_only_for_whoever_asked_for_that(tmp_path, client):
+    folder = tmp_path / "projects" / "repo"
+    asked = []
+
+    async def last_input():
+        asked.append(1)
+        return 3600.0
+
+    adapter = await _running_adapter(tmp_path, last_input=last_input, **BY_DEFAULT)
+    try:
+        assert _alerts(await _three_turns(adapter, folder, client, 0)) == []
+        assert asked == [], "nobody looks who is at the computer for an alert that is not wanted"
+    finally:
+        await adapter.stop()
+    (folder / "s1.jsonl").unlink()
+
+    adapter = await _running_adapter(tmp_path, **ALERTS)
+    try:
+        # One for each turn, under the setting that a chat started on the phone goes by.
+        assert _alerts(await _three_turns(adapter, folder, client, 1)) == ["waiting_for_input"] * 3
+    finally:
+        await adapter.stop()
+
+
+@pytest.mark.parametrize("wanted", [False, True])
+async def test_the_switch_is_for_codex_in_a_terminal_too(tmp_path, wanted):
+    day, stamp = _today_codex_day_dir(tmp_path / "codex")
+    day.mkdir(parents=True, exist_ok=True)
+    options = {**ALERTS, "done_alerts": wanted}
+    adapter = await _running_adapter(tmp_path, codex_sessions_dir=str(tmp_path / "codex"), **options)
+    rollout = day / f"rollout-{stamp}-c1.jsonl"
+    try:
+        for line in (
+            {"type": "session_meta", "payload": {"originator": "codex-tui", "cwd": "/repo"}},
+            _codex_event("task_started"),
+            _codex_event("user_message", message="go"),
+            _codex_event("task_complete"),
+        ):
+            _write_line(rollout, line)
+        events = []
+        await _wait_until(lambda: rollout.stem in adapter.discover_sessions())
+        await _wait_until(
+            lambda: events.extend(_queued(adapter, rollout.stem)) or "waiting_for_input" in [e.type for e in events]
+        )
+        await asyncio.sleep(FAST_POLL * 5)
+        events += _queued(adapter, rollout.stem)
+        assert _alerts(events) == (["waiting_for_input"] if wanted else [])
+    finally:
+        await adapter.stop()
+
+
+async def _after_a_turn(tmp_path, then=None, **options) -> list[str]:
+    """The alerts of one turn that ended while someone used the computer. `then`: what happens right after it."""
+    folder = tmp_path / "projects" / "repo"
+    adapter = await _running_adapter(tmp_path, **{**ALERTS, "away_after_seconds": FAST_POLL * 10, **options})
+    events = []
+    try:
+        await _turn_in(folder, "s1", "cli")
+        await _wait_until(lambda: "s1" in adapter.discover_sessions())
+        await _wait_until(lambda: events.extend(_queued(adapter, "s1")) or "waiting_for_input" in [e.type for e in events])
+        if then is not None:
+            then(adapter, folder)
+        await asyncio.sleep(FAST_POLL * 25)
+        return _alerts(events + (_queued(adapter, "s1") if "s1" in adapter.discover_sessions() else []))
+    finally:
+        await adapter.stop()
+
+
+async def test_whoever_is_at_the_computer_gets_no_alert(tmp_path):
+    assert await _after_a_turn(tmp_path, last_input=_asked_when_last_used(0.0)) == []
+
+
+def _left_as_it_ended():
+    ended = time.monotonic()
+
+    async def last_input() -> float:
+        return time.monotonic() - ended
+
+    return last_input
+
+
+async def test_whoever_left_as_claude_was_finishing_gets_it_a_little_later(tmp_path):
+    assert await _after_a_turn(tmp_path, last_input=_left_as_it_ended()) == ["waiting_for_input"]
+
+
+def _goes_on(adapter, folder):
+    _write_line(folder / "s1.jsonl", _user("and the tests", entrypoint="cli"))
+
+
+def _switched_off(adapter, folder):
+    adapter.done_alerts = False
+
+
+def _taken_over(adapter, folder):
+    adapter.forget("s1")
+
+
+def _deleted(adapter, folder):
+    (folder / "s1.jsonl").unlink()
+
+
+@pytest.mark.parametrize("then", [_goes_on, _switched_off, _taken_over, _deleted])
+async def test_an_alert_that_waits_goes_when_it_has_nothing_to_say_any_more(tmp_path, then):
+    adapters = []
+
+    def happens(adapter, folder):
+        adapters.append(adapter._sessions["s1"])
+        then(adapter, folder)
+
+    assert await _after_a_turn(tmp_path, happens, last_input=_left_as_it_ended()) == []
+    assert _alerts(list(adapters[0].events._queue)) == []
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+async def test_a_turn_stopped_at_the_computer_is_no_alert(tmp_path, agent):
+    """Whoever did it was there, also when they have left since."""
+    lines = {
+        "claude": [_user("go"), _user([{"type": "text", "text": "[Request interrupted by user]"}])],
+        "codex": [_codex_event("user_message", message="go"), _codex_event("turn_aborted", reason="interrupted")],
+    }[agent]
+    options = {"done_alerts": True, "last_input": _asked_when_last_used(3600.0), "work_poll_interval": 0.0}
+    seen = await _seen_in(tmp_path, agent, lines, **options)
+    assert seen == [("user_message", "go"), ("waiting_for_input", None)]
+
+    done = {"claude": _assistant("done", "end_turn"), "codex": _codex_event("task_complete")}[agent]
+    assert ("turn_over_alert", None) in await _seen_in(tmp_path, agent, [lines[0], done], **options)
+
+
+@pytest.mark.parametrize(
+    "agent, end, alert",
+    [
+        ("claude", _assistant("API Error: 400 no", "stop_sequence", isApiErrorMessage=True, error="unknown"), "waiting_for_input"),
+        ("codex", {"type": "event_msg", "payload": {"type": "task_complete", "error": {"message": "bad request"}}}, "error"),
+    ],
+)
+async def test_a_turn_that_failed_is_an_alert_too(tmp_path, agent, end, alert):
+    """Nobody has opened the session on the phone, and whoever left waits for an end that does not come."""
+    lines = [_user("go") if agent == "claude" else _codex_event("user_message", message="go"), end]
+    seen = await _seen_in(tmp_path, agent, lines, opened=False)
+    assert [type_ for type_, _ in seen] == [alert]
+
+    options = {"done_alerts": True, "last_input": _asked_when_last_used(3600.0), "work_poll_interval": 0.0}
+    seen = await _seen_in(tmp_path, agent, lines, opened=False, **options)
+    assert [type_ for type_, _ in seen] == [alert, "turn_over_alert"]
+
+
+def _record(tmp_path, status: str) -> None:
+    """What Claude Code keeps while it has the chat open. This process stands for it."""
+    (tmp_path / "sessions").mkdir(exist_ok=True)
+    (tmp_path / "sessions" / f"{os.getpid()}.json").write_text(json.dumps({"sessionId": "s1", "status": status}))
+
+
+@pytest.mark.parametrize("status, alerts", [("busy", []), ("idle", ["waiting_for_input"]), ("shell", ["waiting_for_input"])])
+async def test_claude_is_not_done_while_its_agents_work_on(tmp_path, status, alerts):
+    """Its turn is over then, and it goes on by itself when they are. A command left running, such as a server, may never
+    end, so that is no reason to wait."""
+    _record(tmp_path, status)
+    assert await _after_a_turn(tmp_path) == alerts
+
+
+def _closed(tmp_path) -> None:
+    (tmp_path / "sessions" / f"{os.getpid()}.json").unlink()
+
+
+async def test_a_chat_that_was_closed_gives_no_alert(tmp_path):
+    """Whoever closed it was there. And a script that an older Claude Code ran in an editor's chat ends so."""
+    (tmp_path / "sessions").mkdir()
+    assert await _after_a_turn(tmp_path) == []
+    _record(tmp_path, "busy")
+    assert await _after_a_turn(tmp_path, lambda adapter, folder: _closed(tmp_path)) == []
+
+
+async def test_a_script_started_in_an_editors_chat_is_no_chat_of_the_person(tmp_path):
+    """`claude -p` there goes by the editor's name. Claude Code says so in every line."""
+    folder = tmp_path / "projects" / "repo"
+    script = {"entrypoint": "claude-desktop", "entrypointInherited": True, "cwd": "/repo"}
+    adapter = await _running_adapter(tmp_path, **ALERTS)
+    try:
+        for name, who in (("script", script), ("chat", {**script, "entrypointInherited": False})):
+            _write_line(folder / f"{name}.jsonl", {"type": "user", **who, "message": {"role": "user", "content": "go"}})
+            _write_line(folder / f"{name}.jsonl", _assistant("done", "end_turn", **who))
+        await _wait_until(lambda: "chat" in adapter.discover_sessions())
+        await asyncio.sleep(FAST_POLL * 10)
+        assert adapter.discover_sessions() == ["chat"]
+    finally:
+        await adapter.stop()
+
+    # Whoever sees every client's chats sees it, and gets no alert.
+    adapter = await _running_adapter(tmp_path, **{**ALERTS, "required_entrypoints": frozenset()})
+    try:
+        _write_line(folder / "another.jsonl", {"type": "user", **script, "message": {"role": "user", "content": "go"}})
+        _write_line(folder / "another.jsonl", _assistant("done", "end_turn", **script))
+        await _wait_until(lambda: "another" in adapter.discover_sessions())
+        await asyncio.sleep(FAST_POLL * 15)
+        assert _alerts(_queued(adapter, "another")) == []
+    finally:
+        await adapter.stop()
+
+
+async def test_the_alert_comes_once_the_agents_are_done(tmp_path):
+    _record(tmp_path, "busy")
+    assert await _after_a_turn(tmp_path, lambda adapter, folder: _record(tmp_path, "idle")) == ["waiting_for_input"]
+
+
+async def test_the_moment_before_claude_goes_on_by_itself_is_not_the_end(tmp_path):
+    """Its agents are done, and for a part of a second its record says that nothing is going on."""
+    _record(tmp_path, "busy")
+    folder = tmp_path / "projects" / "repo"
+    adapter = await _running_adapter(tmp_path, **{**ALERTS, "work_poll_interval": FAST_POLL * 6})
+    try:
+        await _turn_in(folder, "s1", "cli")
+        await _wait_until(lambda: "s1" in adapter.discover_sessions() and adapter._sessions["s1"].alert_task)
+        first = adapter._sessions["s1"].alert_task
+        _record(tmp_path, "idle")
+        await asyncio.sleep(FAST_POLL * 9)
+        _record(tmp_path, "busy")
+        _write_line(folder / "s1.jsonl", _assistant("The agents are done", None, entrypoint="cli"))
+        await _wait_until(first.done)
+        _write_line(folder / "s1.jsonl", _assistant("All of it is done", "end_turn", entrypoint="cli"))
+        _record(tmp_path, "idle")
+        await asyncio.sleep(FAST_POLL * 30)
+        assert _alerts(_queued(adapter, "s1")) == ["waiting_for_input"]
+    finally:
+        await adapter.stop()
+
+
+async def test_a_chat_of_the_phone_alerts_once_also_when_its_file_was_found_before_it_was_noted(tmp_path):
+    """It has its own alert. For a moment its transcript can be there before the registry knows the session."""
+    registry = str(tmp_path / "registry.db")
+
+    def noted(adapter, folder):
+        session_registry.upsert_session("s1", cwd="/repo", model=None, permission_mode=None, path=registry)
+
+    alerts = await _after_a_turn(tmp_path, noted, last_input=_left_as_it_ended(), session_registry_path=registry)
+    assert alerts == []
+
+
+async def test_what_a_chat_held_before_it_was_found_is_no_reason_for_an_alert(tmp_path):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    await _turn_in(folder, "s1", "cli")
+    adapter = await _running_adapter(tmp_path, **ALERTS)
+    try:
+        await _wait_until(lambda: "s1" in adapter.discover_sessions())
+        await asyncio.sleep(FAST_POLL * 10)
+        assert _alerts(_queued(adapter, "s1")) == []
+    finally:
+        await adapter.stop()
+
+
+async def test_sessions_of_scripts_are_not_shown_by_default(tmp_path):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    for client in ("sdk-py", "sdk-ts", "sdk-cli", "claude-vscode"):
+        await _turn_in(folder, client, client)
+    adapter = await _running_adapter(tmp_path, **BY_DEFAULT)
+    try:
+        await asyncio.sleep(FAST_POLL * 10)
+        assert adapter.discover_sessions() == ["claude-vscode"]
+    finally:
+        await adapter.stop()
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+async def test_a_session_nobody_has_opened_is_named_by_what_it_was_started_for(tmp_path, agent):
+    """Several of one project would otherwise look the same in the phone's list."""
+    if agent == "claude":
+        transcript = tmp_path / "projects" / "repo" / "s1.jsonl"
+        lines = [
+            {"type": "queue-operation"},
+            _user("<command-name>/clear</command-name>", entrypoint="cli"),
+            _user("Fix the login page " * 20, entrypoint="cli", cwd="/repo"),
+            _user("And the tests", entrypoint="cli", cwd="/repo"),
+        ]
+    else:
+        day, stamp = _today_codex_day_dir(tmp_path / "codex")
+        transcript = day / f"rollout-{stamp}-s1.jsonl"
+        lines = [
+            {"type": "session_meta", "payload": {"originator": "codex-tui", "cwd": "/repo"}},
+            _codex_message("user", "<environment_context>"),
+            _codex_event("user_message", message="Fix the login page " * 20),
+            _codex_event("user_message", message="And the tests"),
+        ]
+    transcript.parent.mkdir(parents=True)
+    for line in lines:
+        _write_line(transcript, line)
+    adapter = await _running_adapter(tmp_path, codex_sessions_dir=str(tmp_path / "codex"), **BY_DEFAULT)
+    try:
+        await _wait_until(lambda: transcript.stem in adapter.discover_sessions())
+        [started] = _queued(adapter, transcript.stem)
+        assert (started.type, started.data["cwd"]) == ("session_started", "/repo")
+        assert started.data["title"] == ("Fix the login page " * 20)[:140]
+    finally:
+        await adapter.stop()
+
+
+async def test_a_companion_that_starts_says_when_each_session_was_last_active(tmp_path):
+    folder = tmp_path / "projects" / "repo"
+    folder.mkdir(parents=True)
+    for name, minutes in (("morning", 180), ("just-now", 0)):
+        await _turn_in(folder, name, "cli")
+        _aged(folder / f"{name}.jsonl", minutes)
+    adapter = await _running_adapter(tmp_path, **BY_DEFAULT)
+    try:
+        await _wait_until(lambda: len(adapter.discover_sessions()) == 2)
+        for name in ("morning", "just-now"):
+            [started] = _queued(adapter, name)
+            said = datetime.fromisoformat(started.data["active_at"]).timestamp()
+            assert said == pytest.approx((folder / f"{name}.jsonl").stat().st_mtime, abs=0.01)
+    finally:
+        await adapter.stop()
+
+
+async def test_a_session_is_called_what_it_is_called_on_the_computer(tmp_path):
+    """Claude Code keeps the title in the transcript and writes it there again and again. The person's own counts for more
+    than the one it makes up."""
+    folder = tmp_path / "projects" / "repo"
+    transcript = folder / "s1.jsonl"
+    folder.mkdir(parents=True)
+    _write_line(transcript, _user("Fix the login page", entrypoint="cli", cwd="/repo"))
+    adapter = await _running_adapter(tmp_path, **BY_DEFAULT)
+    calls = []
+
+    async def called(name):
+        await _wait_until(lambda: calls.extend(e.data.get("title") for e in _queued(adapter, "s1")) or name in calls)
+
+    try:
+        await _wait_until(lambda: "s1" in adapter.discover_sessions())
+        await called("Fix the login page")
+        made_up = {"type": "ai-title", "aiTitle": "Login page"}
+        for line in (made_up, made_up, _user("And the tests", entrypoint="cli", cwd="/repo/web"), made_up):
+            _write_line(transcript, line)
+        await called("Login page")
+        for line in ({"type": "custom-title", "customTitle": "Release 2"}, made_up, {"type": "custom-title", "customTitle": 5}):
+            _write_line(transcript, line)
+        await called("Release 2")
+        _write_line(transcript, {"type": "custom-title", "customTitle": "Release 3"})
+        await called("Release 3")
+        assert calls == ["Fix the login page", "Login page", "Release 2", "Release 3"]
+    finally:
+        await adapter.stop()
+
+    # Found by a companion that starts now.
+    _write_line(transcript, made_up)
+    adapter = await _running_adapter(tmp_path, **BY_DEFAULT)
+    try:
+        await _wait_until(lambda: "s1" in adapter.discover_sessions())
+        assert [e.data["title"] for e in _queued(adapter, "s1")] == ["Release 3"]
     finally:
         await adapter.stop()

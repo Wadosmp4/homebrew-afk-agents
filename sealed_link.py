@@ -46,6 +46,17 @@ def _trim(value: Any, limit: int) -> Any:
     return value
 
 
+def _by_turns(waiting: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
+    """One event of each session after the other, each session's in their order. After hours without a connection one
+    session can have hundreds, and another a question that somebody has to answer."""
+    turns: dict[Any, int] = {}
+    placed = []
+    for ref, event in waiting:
+        turn = turns[event.get("session_id")] = turns.get(event.get("session_id"), -1) + 1
+        placed.append((turn, (ref, event)))
+    return [entry for _turn, entry in sorted(placed, key=lambda item: item[0])]
+
+
 class SealedLink:
     def __init__(self, ws: Any, keyring: Keyring, outbox: Optional[EventOutbox] = None) -> None:
         self.ws = ws
@@ -53,7 +64,7 @@ class SealedLink:
         self.outbox = outbox if outbox is not None else EventOutbox()
         # What earlier connections left unconfirmed. Events sent from now on wait until it has been written to this
         # connection, so a session's events reach the relay in the order they happened.
-        self._unconfirmed = self.outbox.waiting()
+        self._unconfirmed = _by_turns(self.outbox.waiting())
         self._caught_up = asyncio.Event()
         if not self._unconfirmed:
             self._caught_up.set()
@@ -75,6 +86,10 @@ class SealedLink:
 
     async def close(self, *args: Any, **kwargs: Any) -> None:
         await self.ws.close(*args, **kwargs)
+
+    async def ping(self) -> Any:
+        """Something to wait for until the relay has answered."""
+        return await self.ws.ping()
 
     def ended(self) -> None:
         """The connection is over."""
@@ -111,6 +126,11 @@ class SealedLink:
             frame = text
         if frame is not None:
             await self.ws.send(frame)
+
+    def keep(self, event: dict[str, Any]) -> None:
+        """Seals an event for the next connection, without one now."""
+        if needs_confirmation(event) and (sealed := self._seal_event(event)) is not None:
+            self.outbox.add(sealed)
 
     async def resend_unconfirmed(self) -> None:
         """Runs once at the start of a connection, beside the loop that reads the answers."""

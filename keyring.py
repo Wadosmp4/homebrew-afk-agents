@@ -45,7 +45,11 @@ _PUSH_CATEGORIES = {
 
 def event_header(event_type: str, data: dict[str, Any]) -> tuple[str, Optional[str], Optional[str]]:
     """What the relay is told about an event: its class, the approval it concerns and the notification it earns.
-    A request approved automatically is plain content, so it raises no inbox row and no notification."""
+    A request approved automatically is plain content, so it raises no inbox row and no notification. One marked `silent`
+    keeps its class, for the state it puts the session in, and earns no notification. The alert that follows it goes by
+    the same class, so that the phone's setting and the words for that kind hold for it."""
+    if event_type == "turn_over_alert":
+        event_type = data.get("ended_as", "content")
     if event_type == "permission_request" and data.get("auto_approved") is True:
         return "content", None, None
     cls = event_type if event_type in _STATE_CLASSES else "content"
@@ -54,6 +58,8 @@ def event_header(event_type: str, data: dict[str, Any]) -> tuple[str, Optional[s
         push = None if data.get("reason") in ("interrupted", "disconnected") else "task_completed"
     else:
         push = _PUSH_CATEGORIES.get(event_type)
+    if data.get("silent") is True:
+        push = None
     return cls, request_id if isinstance(request_id, str) else None, push
 
 

@@ -4,4 +4,4 @@
 -r ../relay/requirements-dev.txt
 # test_codex_adapter.py builds its fakes from this package's types, so without it that file does not even collect. The
 # companion itself imports it only when a Codex session starts.
-openai-codex>=0.147.0,<0.148.0
+openai-codex==0.147.0

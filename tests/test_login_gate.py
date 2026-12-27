@@ -12,6 +12,7 @@ from companion.adapters.sdk_adapter import SDKAdapter
 from companion.tests.test_daemon import (
     CompanionDaemon,
     _FakePhone,
+    _write_untouched_for_a_day,
     _fake_codex_adapter,
     _fast_config,
     _simulate_ungraceful_restart,
@@ -95,13 +96,16 @@ class _Computer:
         await _wait_until(lambda: not self.daemon.open_turns._unsaved)
         await _stop_daemon(self.daemon, self.task)
 
-    def write_chat(self, session_id, owner=None, cwd="/private/tmp/some-repo") -> None:
+    def write_chat(self, session_id, owner=None, cwd="/private/tmp/some-repo", *, untouched=False) -> None:
+        """An `untouched` one is open nowhere, so the watcher passes it over."""
         rows = [{"type": "user", "cwd": cwd, "message": {"role": "user", "content": "hi"}}]
         if owner is not None:
             rows.insert(0, {"type": "session-owner", **{k: owner[k] for k in ("accountUuid", "organizationUuid")}})
         folder = self.projects / "repo"
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"{session_id}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        text = "".join(json.dumps(row) + "\n" for row in rows)
+        transcript = folder / f"{session_id}.jsonl"
+        _write_untouched_for_a_day(transcript, text) if untouched else transcript.write_text(text)
 
     def heard(self) -> list:
         return [text for claude in self.claudes for text in claude.heard]
@@ -322,7 +326,7 @@ async def test_the_same_address_in_another_company_asks_too(phone, computer):
 
 @pytest.mark.asyncio
 async def test_a_chat_from_the_computer_is_known_by_its_transcript(phone, computer):
-    computer.write_chat("11111111-1111-4111-8111-111111111111", HOME)
+    computer.write_chat("11111111-1111-4111-8111-111111111111", HOME, untouched=True)
     await phone.say("11111111-1111-4111-8111-111111111111", "hello")
     question = await phone.question()
     assert "another account" in question["data"]["input"]["questions"][0]["question"]
@@ -337,7 +341,7 @@ async def test_a_chat_from_the_computer_is_known_by_its_transcript(phone, comput
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", [WORK, None])
 async def test_a_chat_of_this_account_or_of_nobody_asks_nothing(phone, computer, owner):
-    computer.write_chat("11111111-1111-4111-8111-111111111111", owner)
+    computer.write_chat("11111111-1111-4111-8111-111111111111", owner, untouched=True)
     await phone.say("11111111-1111-4111-8111-111111111111", "hello")
     await _wait_until(lambda: computer.heard() == ["hello"])
     await _wait_until(

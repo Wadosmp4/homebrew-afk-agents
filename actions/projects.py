@@ -191,11 +191,11 @@ async def _send_history(
     await ws.send(json.dumps({"token": ctx.config.device_token, "type": "event", "event": event}))
 
 
-async def _withheld(ctx, session_id: str) -> bool:
+async def _withheld(ctx, session_id: str, projects_dir: Optional[str] = None) -> bool:
     cutoff = ctx.plan_state.history_cutoff()
     if cutoff is None or ctx._adapter_for(session_id) is not None:
         return False
-    last_activity = await asyncio.to_thread(history.last_activity_at, session_id)
+    last_activity = await asyncio.to_thread(history.last_activity_at, session_id, projects_dir)
     return last_activity is not None and last_activity < cutoff
 
 

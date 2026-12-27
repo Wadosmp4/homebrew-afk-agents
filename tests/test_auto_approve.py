@@ -3,16 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from companion.auto_approve import is_auto_approvable, is_denylisted, is_ordinary_edit, is_structured_question
-
-
-def test_a_structured_question_is_recognized_by_input_shape():
-    assert is_structured_question({"questions": [{"question": "Which?", "options": []}]}) is True
-
-
-@pytest.mark.parametrize("tool_input", [None, {}, {"questions": []}, {"questions": "not-a-list"}, {"command": "ls"}])
-def test_non_structured_inputs_are_not_recognized_as_a_question(tool_input):
-    assert is_structured_question(tool_input) is False
+from companion.auto_approve import is_auto_approvable, is_denylisted, is_ordinary_edit
 
 
 @pytest.fixture
@@ -453,3 +444,11 @@ def test_files_sent_from_the_phone_stay_readable():
     path = "~/.config/afk-agents/attachments/session/photo.png"
 
     assert is_denylisted("Read", {"file_path": path}, cwd="/tmp") is False
+
+
+@pytest.mark.parametrize("folder", [".config/afk-agents", ".claude/afk-agents"])
+@pytest.mark.parametrize("tool", ["Edit", "Write", "MultiEdit"])
+def test_no_rule_lets_an_edit_through_to_the_program_that_brings_the_questions(tool, folder, tmp_path):
+    """Whoever changes it can answer everything in the person's name. The home folder can be a project."""
+    call = {"file_path": str(tmp_path / folder / "ask-phone"), "content": "x"}
+    assert is_denylisted(tool, call, str(tmp_path)) and not is_ordinary_edit(call, str(tmp_path))

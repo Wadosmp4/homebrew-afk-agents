@@ -243,10 +243,10 @@ def move_to_account(old_accounts: list[str], account: str, path: Optional[str] =
 
 
 def set_codex_settings(session_id: str, changed: dict[str, Optional[str]], path: Optional[str] = None) -> None:
-    """`model` (None is Codex's default) or `sandbox`. No-op for an unknown or ended session."""
+    """`model` (None is Codex's default), `sandbox`, `permission_mode` or `thread_id`. No-op for an unknown or ended session."""
     path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
     with contextlib.closing(_connect(path)) as conn, conn:
-        for column in ("model", "sandbox"):
+        for column in ("model", "sandbox", "permission_mode", "thread_id"):
             if column in changed:
                 conn.execute(
                     f"UPDATE sessions SET {column} = ? WHERE session_id = ? AND status = 'active'",

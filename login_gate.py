@@ -184,7 +184,13 @@ class LoginGate:
     async def _standing(self, session_id: str, saved: Optional[SessionRecord]) -> Standing:
         accounts = self._ctx.accounts
         account = await asyncio.to_thread(accounts.of_row, saved)
-        owner = await self._owner(session_id, saved)
+        return await self.standing_with(session_id, account, await self._owner(session_id, saved))
+
+    async def standing_with(
+        self, session_id: str, account: Optional[AgentAccount], owner: Optional[Login]
+    ) -> Standing:
+        """The same for an account and an owner that are known already."""
+        accounts = self._ctx.accounts
         if account is None:
             return Standing(None, owner, None)
         now = Standing(account, owner, await self._login_now(session_id, account, owner))
@@ -254,7 +260,7 @@ class LoginGate:
         if message is None:
             await self._ctx.tell_of_session(ws, session_id, "action_rejected", **rejected)
             return None
-        message.note_delivered(self._ctx)
+        await message.note_delivered(self._ctx)
         await self._ctx.tell_of_session(ws, session_id, "user_message", **message.echo())
         return _Held(
             "send_message",

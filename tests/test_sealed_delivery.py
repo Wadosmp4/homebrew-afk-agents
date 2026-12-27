@@ -247,6 +247,22 @@ async def test_a_question_does_not_wait_behind_another_sessions_backlog(keyring,
     backlog.cancel()
 
 
+async def test_what_waited_goes_by_turns_so_a_question_is_not_behind_another_sessions_backlog(keyring):
+    outbox, first = EventOutbox(), Socket(dead=True)
+    link = SealedLink(first, keyring, outbox)
+    for session_id, text in [*(("busy", f"b{n}") for n in range(50)), ("asks", "a question"), ("asks", "and more")]:
+        with contextlib.suppress(ConnectionResetError):
+            await link.send(_message(text, session_id))
+    link.ended()
+
+    second = Socket()
+    await SealedLink(second, keyring, outbox).resend_unconfirmed()
+
+    order = [_text(keyring, message["event"]) for message in second.sent]
+    assert order[:4] == ["b0", "a question", "b1", "and more"]
+    assert [text for text in order if text.startswith("b")] == [f"b{n}" for n in range(50)]
+
+
 async def test_an_answer_a_phone_waits_for_goes_out_whatever_else_waits(keyring, monkeypatch):
     monkeypatch.setattr(sealed_link, "MAX_UNANSWERED_EVENTS", 1)
     link = SealedLink(Socket(), keyring)
@@ -509,13 +525,13 @@ async def test_an_event_that_can_never_be_stored_does_not_block_the_computer_for
     async with _running(tmp_path, pg_url) as (app, daemon, _tunnel, session):
         cache, append, poison = app.state.event_cache, app.state.event_cache.append, []
 
-        def store(account_id, device_id, event):
+        def store(account_id, device_id, event, data=None):
             nonce = event["data"]["sealed"]["n"]
             if not poison:
                 poison.append(nonce)
             if nonce == poison[0]:
                 raise RuntimeError("this one always fails")
-            return append(account_id, device_id, event)
+            return append(account_id, device_id, event, data)
 
         monkeypatch.setattr(cache, "append", store)
         for text in ("poison", "one", "two"):
