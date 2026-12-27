@@ -7,6 +7,7 @@ does not say when a phone connects, so a phone asks each time it does.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
@@ -14,8 +15,11 @@ from datetime import datetime, timezone
 from time import monotonic
 from typing import Any, Optional
 
+import websockets
+
 from . import account_state, login_identity
 from .account_state import AccountState
+from .adapters.base import cancel_and_wait
 from .agent_accounts import AGENTS, CLAUDE, FOLDER, OWN, SECRET, AgentAccount
 
 logger = logging.getLogger(__name__)
@@ -60,6 +64,11 @@ class AccountsView:
             return
         self._sending = asyncio.create_task(self._send_changes())
 
+    async def stop(self) -> None:
+        for task in (self._watching, self._sending):
+            with contextlib.suppress(Exception):
+                await cancel_and_wait(task)
+
     async def _ask_for_usage(self) -> None:
         accounts = self._ctx.accounts
         listed = [account for agent in AGENTS for account in await asyncio.to_thread(accounts.all, agent)]
@@ -102,7 +111,11 @@ class AccountsView:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "data": data,
             }
-            await ws.send(json.dumps({"token": self._ctx.config.device_token, "type": "event", "event": event}))
+            try:
+                await ws.send(json.dumps({"token": self._ctx.config.device_token, "type": "event", "event": event}))
+            except websockets.ConnectionClosed:
+                # The phones ask again on the next connection.
+                logger.info("the connection was gone before the accounts could be sent")
 
     async def note_plan(self, before: Optional[str]) -> None:
         """Called for every word of the relay about the plan. `before` is the tier until then, None when this is the

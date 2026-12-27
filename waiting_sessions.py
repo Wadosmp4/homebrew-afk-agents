@@ -52,6 +52,8 @@ SENT = "sent"
 ASKS = "asks"
 FAILED = "failed"
 
+CAFFEINATE = "/usr/bin/caffeinate"
+
 _LOOK_FIRST = (
     "Look at the current state of the files before you change anything. Do not repeat what is already done. Then go on "
     "with the request that was not finished. If nothing is left to do, say so and wait."
@@ -129,7 +131,7 @@ class KeepAwake:
         if needed and self._process is None and sys.platform == "darwin":
             try:
                 self._process = subprocess.Popen(
-                    ["/usr/bin/caffeinate", "-s", "-w", str(os.getpid())],
+                    [CAFFEINATE, "-s", "-w", str(os.getpid())],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
             except OSError:

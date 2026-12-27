@@ -443,7 +443,7 @@ def test_keeping_a_mac_awake_ends_with_the_need_for_it(monkeypatch):
     awake.update(False)
     awake.update(True)
     awake.update(True)
-    assert len(started) == 1 and started[0][:3] == ["/usr/bin/caffeinate", "-s", "-w"]
+    assert len(started) == 1 and started[0][:3] == [waiting_sessions.CAFFEINATE, "-s", "-w"]
     process = awake._process
     awake.update(False)
     assert not process.running and awake._process is None

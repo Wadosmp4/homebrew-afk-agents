@@ -94,6 +94,12 @@ they are in the same database. A `config.json` from an early version is read
 once and moved over. `--config-path` on `run`, `setup`, `pair`, `configure`, `pairing-code`,
 `token` and `rules` uses another place.
 
+The folders of added Claude and Codex accounts are in `~/.afk-agents/accounts/` on a Mac and in
+`~/.local/share/afk-agents/accounts/` on Linux, one for each account, readable by your user only. Claude Code or Codex
+keeps the login of the account there (Claude Code on a Mac in the Keychain, under a name of its own for each folder).
+What is not the account's own is a link to the usual `~/.claude` or `~/.codex`, conversations included, so nothing is
+kept twice and removing an account deletes no conversation. `account_folders.py` says which is which.
+
 ## Running manually
 
 ```bash

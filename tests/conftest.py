@@ -22,6 +22,7 @@ from companion import (
     projects,
     secret_store,
     session_accounts,
+    waiting_sessions,
 )
 from companion.adapters import codex_adapter, observe_adapter
 from relay.settings import RelaySettings
@@ -86,6 +87,8 @@ def _no_real_accounts(request, tmp_path, monkeypatch):
         raise RuntimeError("a test had the real claude write a summary")
 
     monkeypatch.setattr(digest, "query", _no_summary)
+    # Nor does one keep this Mac from going to sleep.
+    monkeypatch.setattr(waiting_sessions, "CAFFEINATE", "/usr/bin/true")
 
 
 @pytest.fixture(autouse=True)

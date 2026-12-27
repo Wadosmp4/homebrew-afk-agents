@@ -73,11 +73,32 @@ Claude Code works out of the box. Codex sessions are optional and need an extra 
 python3 -m venv ~/.afk-agents && ~/.afk-agents/bin/pip install "afk-agents[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-agents.git"
 ```
 
-(See [Linux without Homebrew](#linux-without-homebrew-recommended-on-linux) for running it.) Then sign in to Codex on that computer, or give it its own OpenAI key (see [A separate login or key](#a-separate-login-or-key-optional)). If you only use Claude, skip this: picking Codex in the app will say it couldn't start.
+(See [Linux without Homebrew](#linux-without-homebrew-recommended-on-linux) for running it.) Then sign in to Codex on that computer, or give it its own OpenAI key (see [A separate token or key](#a-separate-token-or-key-optional)). If you only use Claude, skip this: picking Codex in the app will say it couldn't start.
 
-## A separate login or key (optional)
+## Several accounts (optional, part of Pro)
 
-By default sessions use whatever Claude Code or Codex is already signed in with on that computer. If you want sessions started from the app to use a different Claude login or a separate OpenAI key, set it **on the computer**, in its own terminal:
+By default sessions use whatever Claude Code or Codex is already signed in with on that computer. If you have more than one account of yours, for example one for work and a private one, you can add the others and choose one for each session.
+
+1. In the app, open **Settings → Claude and Codex accounts → Add a Claude account** (or a Codex one) and give it a name.
+2. The app shows one command. Copy it and run it in a terminal on the computer. A browser opens: **choose the right account there**, because it often has the other one open already.
+3. The account shows as signed in by itself. You never type a password into the app.
+
+After that, **New session** asks which account to use and remembers it for each project. In a session, tap its name and then **Hand over to…** to go on with another account: a new chat opens there with the whole conversation, and the old one stays as it is.
+
+**When a session reaches its usage limit**, a card at the end of the chat shows how it can go on: with another account, with another model, or by itself when the limit resets. Turn on **Offer my other accounts at a limit** on the accounts page, or on the card, to have your other accounts offered there. The app never changes accounts by itself. Before you use this, check that the terms of your accounts allow it, and that a company account's conversations may go to another one.
+
+**Going on by itself** needs no phone: your computer sends a short message once the limit has reset. Leave it plugged in with the lid open. A computer that was asleep goes on when it wakes up, and after more than 12 hours it asks you first.
+
+Good to know:
+
+- **All Claude accounts on a computer share its conversations and what Claude remembers about your projects.** That is what lets a chat go on with another account, and it means that a private account can see notes from work on the same computer. If that is not what you want, use a separate user account of the computer.
+- Your settings, commands, skills and rules are shared too. **Tools that need a sign-in of their own (MCP servers, plugins) have to be signed in to again for each account.**
+- Signing in to another account in VS Code or in a terminal changes only the **Computer's login**. A chat that would move to another account that way asks you first.
+- A company account that deletes old conversations sooner than this computer does cannot be used here, because it would delete those of your other accounts as well. The app says so.
+
+## A separate token or key (optional)
+
+If an account cannot be signed in to with the steps above, you can save a Claude token or an OpenAI key **on the computer**, in its own terminal:
 
 ```bash
 claude setup-token                       # prints a token for a second Claude login
@@ -85,7 +106,7 @@ afk-agents token set claude    # paste it when asked (the input is hidden)
 afk-agents token set codex     # the same, for an OpenAI key
 ```
 
-Then restart the companion. In the app, **Settings → Claude account** (or **Codex account**) lets you choose between the computer's own login and this one. The token or key is stored on that computer only: the app never asks for it, never sends it, and the relay refuses any message that carries one.
+Then restart the companion. In the app it is listed under **Settings → Claude and Codex accounts** as **My token** or **My key**, and it can be used and removed like any other account. The token or key is stored on that computer only: the app never asks for it, never sends it, and the relay refuses any message that carries one.
 
 ## Adding another computer
 
@@ -106,7 +127,7 @@ The app is a test version. Updates arrive the same way: a new link (Android) or 
 afk-agents update
 ```
 
-It finds the newest version, upgrades whatever way you installed it (Homebrew or pip), and restarts the companion for you. If a session is at work it stops and tells you, because a restart cuts off a turn in progress (and a Codex session cannot go on after one); wait until it is done, or add `--force` to update anyway. An idle Claude session does not matter: your next message takes it up again. `afk-agents update --check` only reports whether a newer version exists, and `--dry-run` shows what it would run.
+It finds the newest version, upgrades whatever way you installed it (Homebrew or pip), and restarts the companion for you. If a session is at work it stops and tells you, because a restart cuts off a turn in progress; wait until it is done, or add `--force` to update anyway. An idle session does not matter: your next message takes it up again. `afk-agents update --check` only reports whether a newer version exists, and `--dry-run` shows what it would run.
 
 `update` exists from version 0.3.1. On 0.3.0, update once by hand, and from then on use the command:
 
@@ -188,15 +209,17 @@ Without Homebrew or systemd (for example on a Mac), use the same `pip` install a
 - Session messages are encrypted between your computer and your phone. Our service carries them but cannot read them. It can still see that your devices are talking, when, and how much.
 - On a Mac, the computer's login and any Claude or Codex token you added are kept in your Keychain, with nothing to click. On Linux they are kept in a file only your user can read. A program running as you can still ask the Keychain for them, so this guards against stolen files and backups, not against such a program. If you ever go back to an older version of the companion on a Mac, run `afk-agents setup` again.
 - Commands that Claude wants to run wait for your approval in the app, unless you chose a more automatic permission mode for a session.
-- Claude sessions the companion starts are told not to read the companion's own passwords, look them up in the Keychain or list their environment variables. This is a precaution, not a wall: an agent allowed to run any command can still get around it. Codex sessions do not have it yet.
+- Claude sessions the companion starts are told not to read the companion's own passwords, look them up in the Keychain or list their environment variables. The logins of your added accounts are kept from them in the same way. This is a precaution, not a wall: an agent allowed to run any command can still get around it. Codex sessions do not have it yet: one can read what your user can read, the logins of the other accounts included.
 
 ## Removing it
+
+If you added accounts, remove them in the app first, under **Settings → Claude and Codex accounts**: that signs them out on the computer. Your conversations stay, because they are where Claude Code always keeps them.
 
 ```bash
 brew services stop afk-agents
 brew uninstall afk-agents
 brew untap Wadosmp4/afk-agents
-rm -rf ~/.config/afk-agents
+rm -rf ~/.config/afk-agents ~/.afk-agents/accounts
 ```
 
 On a Mac, the saved logins are Keychain entries named `afk-agents`. Delete them in Keychain Access.
@@ -207,7 +230,7 @@ On Linux (the pip route):
 systemctl --user disable --now afk-agents
 rm ~/.config/systemd/user/afk-agents.service
 systemctl --user daemon-reload
-rm -rf ~/.afk-agents ~/.config/afk-agents
+rm -rf ~/.afk-agents ~/.config/afk-agents ~/.local/share/afk-agents
 ```
 
 Then revoke the computer in the app: **Settings**, the computer's name, **Revoke**.

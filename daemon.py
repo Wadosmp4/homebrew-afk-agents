@@ -467,6 +467,7 @@ class CompanionDaemon:
         finally:
             await cancel_and_wait(self._sweep_task)
             await cancel_and_wait(self._limits_task)
+            await self.accounts_view.stop()
             self.waiting.stop()
             if self.login_path is not None:
                 await self.login_path.stop()
