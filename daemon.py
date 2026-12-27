@@ -773,6 +773,7 @@ class CompanionDaemon:
         while not self._stop_event.is_set():
             try:
                 await asyncio.to_thread(self.handovers.sweep, time.time())
+                await asyncio.to_thread(self.waiting.sweep, time.time())
                 removed = await asyncio.to_thread(self.attachments.sweep)
                 if removed:
                     logger.info("attachments sweep removed %d expired files", removed)
@@ -1626,6 +1627,9 @@ class CompanionDaemon:
             self.agent_limits.note_answer(session_id)
         elif event.type == "session_ended" and event.data.get("reason") != "crashed":
             self.agent_limits.note_over(session_id)
+        elif event.type == "session_ended":
+            await self.waiting.note_failed(session_id)
+            self.agent_limits.note_turn_over(session_id)
 
     async def change_model(self, session_id: str, model: str) -> bool:
         """The session's next turn runs on this model. A resting one is brought back for it."""

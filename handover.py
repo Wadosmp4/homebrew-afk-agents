@@ -475,7 +475,8 @@ class Handovers:
             )
 
     def sweep(self, now: float) -> None:
-        """Deletes the copies nobody went on with in a month."""
+        """Forgets what nobody went on with in a month: the copies, and the stops their cards are made from."""
+        self._ctx.agent_limits.stops.forget_older_than(now - COPIES_KEPT_SECONDS)
         for copy in self.copies.glob("*") if self.copies.is_dir() else ():
             if copy.stat().st_mtime < now - COPIES_KEPT_SECONDS:
                 copy.unlink(missing_ok=True)

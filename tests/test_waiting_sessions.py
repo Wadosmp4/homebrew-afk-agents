@@ -256,6 +256,29 @@ async def test_an_added_account_that_is_gone_by_then(phone, computer, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_without_pro_the_own_login_waits_for_nothing_either(phone, computer, monkeypatch):  # noqa: F811
+    session_id = await _waits(phone, computer)
+    monkeypatch.setattr(SessionAccounts, "included", lambda self: False)
+    await computer.sleep(3)
+    await computer.stay_awake()
+    row = computer.daemon.waiting.store.get(session_id)
+    assert (row.state, row.reason) == ("failed", "Continuing by itself is part of Pro.") and AFTER_RESET not in computer.heard()
+
+
+@pytest.mark.asyncio
+async def test_what_nobody_looked_at_in_a_month_is_forgotten(phone, computer):  # noqa: F811
+    session_id = await _waits(phone, computer)
+    waiting, stops = computer.daemon.waiting, computer.daemon.agent_limits.stops
+    waiting.store.put(waiting_sessions._with(waiting.store.get(session_id), state="failed"))
+    for days, kept in ((29, True), (31, False)):
+        now = time.time() + days * 24 * HOUR
+        computer.daemon.handovers.sweep(now)
+        waiting.sweep(now)
+        assert (stops.of_session(session_id) is not None, waiting.store.get(session_id) is not None) == (kept, kept)
+    assert await cards(computer) == {}
+
+
+@pytest.mark.asyncio
 async def test_a_chat_that_cannot_be_opened_is_told_at_the_next_connection(phone, computer):  # noqa: F811
     session_id = await _waits(phone, computer)
     await _simulate_ungraceful_restart(computer.daemon, session_id)

@@ -131,6 +131,13 @@ class Stops:
             conn.execute("DELETE FROM stops WHERE session_id = ?", (session_id,))
         return True
 
+    def forget_older_than(self, moment: float) -> None:
+        """A chat that was handed over and never opened again would keep its card, and its place in what every phone is
+        sent, for ever."""
+        if os.path.exists(self.path):
+            with self._db() as conn:
+                conn.execute("DELETE FROM stops WHERE at < ?", (moment,))
+
     # ----------------------------------------------------------------------------------------------------------------
 
     def _set(self, stop_id: str, column: str, value: Any) -> None:

@@ -24,7 +24,7 @@ from typing import Any, Optional
 
 from . import history, private_files
 from .limit_book import family_of
-from .session_accounts import NEEDS_PRO, PRO_ONLY
+from .session_accounts import NEEDS_PRO
 from .session_registry import DEFAULT_SESSION_REGISTRY_PATH
 from .stops import HANDOVER, LIMIT, SIGNED_OUT, Stop
 
@@ -43,6 +43,7 @@ MOST_MOVES = 5
 RETRY_SECONDS = (60.0, 5 * 60.0, 15 * 60.0)
 # Without a network, asking the account starts a process each time.
 OFFLINE_SECONDS = 120.0
+KEPT_SECONDS = 30 * 24 * 3600.0
 # When an account is at its limit and does not say until when.
 ASK_AGAIN_SECONDS = 15 * 60.0
 
@@ -53,6 +54,8 @@ ASKS = "asks"
 FAILED = "failed"
 
 CAFFEINATE = "/usr/bin/caffeinate"
+
+WAITING_NEEDS_PRO = "Continuing by itself is part of Pro."
 
 _LOOK_FIRST = (
     "Look at the current state of the files before you change anything. Do not repeat what is already done. Then go on "
@@ -164,7 +167,7 @@ class WaitingSessions:
             if stop is None or stop.kind != LIMIT:
                 await self._refuse(ws, session_id, "This chat has gone on since.", "went_on")
             elif not await asyncio.to_thread(self._ctx.accounts.included):
-                await self._refuse(ws, session_id, PRO_ONLY.replace("Several accounts are", "Continuing by itself is"), NEEDS_PRO)
+                await self._refuse(ws, session_id, WAITING_NEEDS_PRO, NEEDS_PRO)
             elif due is None:
                 await self._refuse(ws, session_id, "It is not known when this limit resets.", None)
             else:
@@ -275,6 +278,12 @@ class WaitingSessions:
     def stop(self) -> None:
         self._awake.update(False)
 
+    def sweep(self, now: float) -> None:
+        """Forgets why a session did not go on, once nobody has looked at it for a month."""
+        for row in self.store.all():
+            if row.state in (ASKS, FAILED) and row.due < now - KEPT_SECONDS:
+                self.store.drop(row.session_id)
+
     async def tell_what_is_left(self) -> None:
         """There is a connection again."""
         untold, self._untold = self._untold, []
@@ -306,6 +315,9 @@ class WaitingSessions:
         if now > row.due + TOO_LATE_SECONDS:
             await asyncio.to_thread(self.store.put, _with(row, state=ASKS))
             await self._say(row.session_id, ASKS, until=_iso(row.due), stop_id=row.stop_id)
+            return
+        if not await asyncio.to_thread(ctx.accounts.included):
+            await self._fail(row, WAITING_NEEDS_PRO)
             return
         now_on = await ctx.login_gate.standing(row.session_id)
         refusal = await ctx.accounts.refusal(now_on.account)
