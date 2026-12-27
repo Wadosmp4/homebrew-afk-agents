@@ -83,6 +83,8 @@ By default sessions use whatever Claude Code or Codex is already signed in with 
 2. The app shows one command. Copy it and run it in a terminal on the computer. A browser opens: **choose the right account there**, because it often has the other one open already.
 3. The account shows as signed in by itself. You never type a password into the app.
 
+An account whose folder is signed in already, for example after the companion was installed anew, is listed without these steps. You can rename it in the app.
+
 After that, **New session** asks which account to use and remembers it for each project. In a session, tap its name and then **Hand over to…** to go on with another account: a new chat opens there with the whole conversation, and the old one stays as it is.
 
 **When a session reaches its usage limit**, a card at the end of the chat shows how it can go on: with another account, with another model, or by itself when the limit resets. Turn on **Offer my other accounts at a limit** on the accounts page, or on the card, to have your other accounts offered there. The app never changes accounts by itself. Before you use this, check that the terms of your accounts allow it, and that a company account's conversations may go to another one.
