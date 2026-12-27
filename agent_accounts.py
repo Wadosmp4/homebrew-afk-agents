@@ -13,6 +13,7 @@ import contextlib
 import os
 import sqlite3
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Optional
 
@@ -126,6 +127,38 @@ class AccountStore:
         account = self.get(_folder_id(agent, number))
         assert account is not None
         return account
+
+    def unknown_folders(self) -> list[AgentAccount]:
+        """The account folders that have no row and never had one, as accounts without a name. A removed account keeps its
+        row, so its folder is not among them."""
+        try:
+            found = sorted(entry.name for entry in os.scandir(self.folders_dir) if entry.is_dir(follow_symlinks=False))
+        except OSError:
+            return []
+        keys = [key for name in found if (key := _key_of_folder(name)) is not None]
+        if not keys:
+            return []
+        with self._db() as conn:
+            known = set(conn.execute("SELECT agent, number FROM agent_accounts").fetchall())
+        return [account for key in keys if key not in known and (account := self._account((*key, "", None, 0, None, 0)))]
+
+    def adopt(self, account_id: str, names: Iterable[Optional[str]]) -> Optional[AgentAccount]:
+        """Adds the account of a folder that is there already, under the first of these names that can be used. None when it
+        has been added meanwhile."""
+        agent, number = self._key(account_id)
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM agent_accounts WHERE agent = ? AND number = ?", (agent, number)).fetchone():
+                return None
+            for name in (*names, f"Account {number}", account_id):
+                try:
+                    text = clean_name((name or "")[:MAX_NAME_CHARS])
+                    self._refuse_a_taken_name(conn, agent, text, None)
+                except AccountError:
+                    continue
+                conn.execute("INSERT INTO agent_accounts (agent, number, name) VALUES (?, ?, ?)", (agent, number, text))
+                break
+        return self.get(account_id)
 
     def rename(self, account_id: str, name: object) -> None:
         text = clean_name(name)
@@ -277,6 +310,15 @@ _COLUMNS = "agent, number, name, login, used, refused_sign_in, looked_at"
 
 def _folder_id(agent: str, number: int) -> str:
     return f"{OWN_IDS[agent]}-{number}"
+
+
+def _key_of_folder(name: str) -> Optional[tuple[str, int]]:
+    """Whose folder it is, by the exact name that `_folder_id` gives one."""
+    head, _, number = name.rpartition("-")
+    agent = next((agent for agent, prefix in OWN_IDS.items() if prefix == head), None)
+    if agent is None or not number.isdecimal() or int(number) < 2 or _folder_id(agent, int(number)) != name:
+        return None
+    return agent, int(number)
 
 
 def agent_of(account_id: str) -> Optional[str]:

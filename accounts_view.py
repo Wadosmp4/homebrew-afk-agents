@@ -58,6 +58,11 @@ class AccountsView:
     async def send(self, ws: Any, *, watch: bool = False, usage: bool = False) -> None:
         """For a phone that asks. `usage` also asks every account how much is used, which takes a few seconds: what is known
         goes out at once, with which accounts are being asked, and each answer when it is there."""
+        try:
+            await self._ctx.accounts.add_signed_in()
+        except Exception:
+            # The list is worth having without them.
+            logger.exception("could not look for accounts that are signed in on this computer")
         await self._send(ws, always=True, asking=await self._ask_for_usage() if usage else [])
         if watch:
             self._watch_until = monotonic() + WATCH_SECONDS

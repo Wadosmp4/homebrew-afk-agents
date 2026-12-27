@@ -11,8 +11,9 @@ from pathlib import Path
 import pytest
 from claude_agent_sdk import project_key_for_directory
 
-from companion import account_folders, session_registry
-from companion.agent_accounts import CLAUDE, CODEX
+from companion import account_folders, account_state, session_registry
+from companion.account_state import AccountState
+from companion.agent_accounts import CLAUDE, CODEX, AccountStore
 from companion.session_accounts import SessionAccounts
 from companion.tests.test_daemon import (
     _simulate_ungraceful_restart,
@@ -569,3 +570,98 @@ async def test_a_removed_account_leaves_no_address(phone, computer):  # noqa: F8
     with sqlite3.connect(computer.daemon.session_registry_path) as conn:
         [(login,)] = conn.execute("SELECT login FROM agent_accounts WHERE removed = 1").fetchall()
     assert "example" not in login and "acc-h" in login, "it is known again when it is added once more"
+
+
+# -- accounts that are signed in on the computer and not in the list ------------------------------------------------------------
+
+
+def _folder(computer, name, login=None):
+    folder = Path(computer.daemon.accounts.store.folders_dir, name)
+    folder.mkdir(parents=True)
+    if login is not None:
+        (folder / ".claude.json").write_text(json.dumps({"oauthAccount": login}))
+    return folder
+
+
+async def _listed(phone, agent=CLAUDE):  # noqa: F811
+    await phone.send_action({"kind": "list_agent_accounts"})
+    accounts = (await phone.until("agent_accounts"))[-1]["data"]["accounts"]
+    return [(a["id"], a["name"], a["status"]) for a in accounts if a["agent"] == agent and a["kind"] == "folder"]
+
+
+@pytest.mark.asyncio
+async def test_an_account_that_is_signed_in_on_the_computer_is_listed_without_a_tap(phone, computer):  # noqa: F811
+    _folder(computer, "claude-2", HOME)
+    _folder(computer, "claude-3", {**OTHER, "organizationName": "Vega"})
+    _folder(computer, "claude-4")
+    # A company by its name, a private account by its address.
+    expected = [("claude-2", "me", "signed_in"), ("claude-3", "Vega", "signed_in")]
+    assert await _listed(phone) == expected
+    assert await _listed(phone) == expected, "once"
+    store = computer.daemon.accounts.store
+    assert store.get("claude-2").login.address == HOME["emailAddress"]
+    # It is one like any other.
+    store.rename("claude-2", "Mine")
+    assert (await _start(phone, "claude-2"))["data"]["account_name"] == "Mine"
+
+
+@pytest.mark.asyncio
+async def test_a_removed_account_does_not_come_back_by_itself(phone, computer):  # noqa: F811
+    account = _add(computer)
+    computer.daemon.accounts.store.remove(account.id)
+    assert Path(account.folder, ".claude.json").exists()
+    assert await _listed(phone) == []
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_that_is_listed_already_is_not_listed_twice(phone, computer):  # noqa: F811
+    account = _add(computer)
+    await _listed(phone)
+    _folder(computer, "claude-7", HOME)
+    assert [row[0] for row in await _listed(phone)] == [account.id]
+
+
+@pytest.mark.asyncio
+async def test_without_pro_nothing_is_added(phone, computer, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(SessionAccounts, "included", lambda self: False)
+    _folder(computer, "claude-2", HOME)
+    assert await _listed(phone) == []
+
+
+@pytest.mark.asyncio
+async def test_a_codex_folder_with_a_sign_in_is_listed_by_its_number(phone, computer, monkeypatch):  # noqa: F811
+    async def signed_in(self, account):
+        return AccountState(account_state.SIGNED_IN)
+
+    monkeypatch.setattr(account_state.AccountChecks, "look", signed_in)
+    monkeypatch.setattr(SessionAccounts, "_codex_state", lambda self, account, state: signed_in(self, account))
+    (_folder(computer, "codex-2") / "auth.json").write_text("{}")
+    _folder(computer, "codex-3")
+    assert await _listed(phone, CODEX) == [("codex-2", "Account 2", "signed_in")]
+
+
+@pytest.mark.asyncio
+async def test_only_folders_of_accounts_are_looked_at_and_a_taken_name_is_not_used_again(computer, tmp_path):  # noqa: F811
+    store = computer.daemon.accounts.store
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    for name in ("claude-1", "claude-02", "claude-x", "claude", "other-2", "claude-token", "codex-9"):
+        _folder(computer, name, HOME)
+    Path(store.folders_dir, "claude-5").symlink_to(elsewhere)
+    Path(store.folders_dir, "claude-6").write_text("a file")
+    assert [a.id for a in store.unknown_folders()] == ["codex-9"]
+
+    store.add(CLAUDE, "Orion")
+    assert store.adopt("claude-3", ["orion", None, "computer's LOGIN", "x" * 40]).name == "x" * 24
+    assert store.adopt("claude-3", ["again"]) is None
+    assert store.adopt("claude-4", ["", "\n"]).name == "Account 4"
+
+
+@pytest.mark.asyncio
+async def test_the_list_comes_also_when_the_look_for_others_fails(phone, computer, monkeypatch):  # noqa: F811
+    def broken(self):
+        raise OSError("no")
+
+    account = _add(computer)
+    monkeypatch.setattr(AccountStore, "unknown_folders", broken)
+    assert [row[0] for row in await _listed(phone)] == [account.id]

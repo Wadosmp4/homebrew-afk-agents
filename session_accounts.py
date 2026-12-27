@@ -427,6 +427,27 @@ class SessionAccounts:
                 origin = row.origin if row is not None else None
         return line
 
+    async def add_signed_in(self) -> list[AgentAccount]:
+        """Adds the accounts that somebody is signed in to on this computer and that the list does not have: the sign-in was
+        run by hand, or the list was lost with the companion's own files. What is there is shown without a tap."""
+        if not await asyncio.to_thread(self.included):
+            return []
+        added = []
+        for found in await asyncio.to_thread(self.store.unknown_folders):
+            login = await asyncio.to_thread(self.login, found) if found.agent == CLAUDE else None
+            if login is None and not (found.agent == CODEX and os.path.isfile(os.path.join(found.folder or "", "auth.json"))):
+                continue
+            # The same person's account twice would only be one that cannot be used.
+            if login is not None and await asyncio.to_thread(self.with_login, login) is not None:
+                continue
+            names = (login.company, (login.address or "").partition("@")[0]) if login is not None else ()
+            account = await asyncio.to_thread(self.store.adopt, found.id, names)
+            if account is not None:
+                logger.info("%s is signed in on this computer and was not listed: added", account.id)
+                await self.make_folder(account)
+                added.append(account)
+        return added
+
     async def make_folder(self, account: AgentAccount) -> None:
         await asyncio.to_thread(account_folders.prepare, account)
 
