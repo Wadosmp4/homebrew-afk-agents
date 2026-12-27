@@ -280,7 +280,7 @@ async def test_not_now_near_a_limit_counts_for_all_sessions_until_one_is_stopped
         await phone.send_action({
             "kind": "resolve_agent_limit_offer", "session_id": two, "stop_id": shown[two]["stop_id"], "decision": decision,
         })
-        await _wait_until(lambda: computer.daemon.agent_limits.stops.of_session(two).dismissed is dismissed)
+        await _wait_until(lambda want=dismissed: computer.daemon.agent_limits.stops.of_session(two).dismissed is want)
 
 
 @pytest.mark.asyncio

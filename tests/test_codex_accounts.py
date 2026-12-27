@@ -255,14 +255,20 @@ async def test_a_codex_session_goes_on_by_itself_too(phone, computer, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_a_conversation_codex_does_not_hand_on_goes_along_as_a_summary(phone, computer):  # noqa: F811
+async def test_a_conversation_codex_does_not_hand_on_is_said(phone, computer):  # noqa: F811
     account = _add(computer)
     session_id = await _codex(phone)
     await _say(phone, session_id, "hello")
     computer.codex.conversations.clear()
-    await phone.send_action({"kind": "hand_over", "session_id": session_id, "account_id": account.id})
+    hand_over = {"kind": "hand_over", "session_id": session_id, "account_id": account.id}
+    await phone.send_action(hand_over)
+    result = (await phone.until("agent_handoff_result"))[-1]["data"]
+    assert (result["ok"], result["code"]) == (False, "offer_summary") and "where Codex keeps it" in result["reason"]
+    await phone.send_action({**hand_over, "summary": True})
     assert (await phone.until("agent_handoff_result"))[-1]["data"]["ok"]
-    await _wait_until(lambda: computer.prompts()[-1].startswith("You're picking up a session handed off from Codex"))
+    await _wait_until(
+        lambda: computer.prompts()[-1].startswith("You're picking up a session handed off from Codex. Nothing was left unfinished.")
+    )
 
 
 @pytest.mark.asyncio

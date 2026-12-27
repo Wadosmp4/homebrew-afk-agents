@@ -3,7 +3,6 @@ as in test_limit_cards.py; it files a transcript for a forked chat with the firs
 from __future__ import annotations
 
 import json
-import os
 import stat
 import time
 from datetime import datetime, timezone
@@ -67,7 +66,7 @@ async def _a_chat(phone, computer):  # noqa: F811
     return session_id
 
 
-def _transcript(computer, session_id) -> Path:
+def _transcript(computer, session_id) -> Path:  # noqa: F811
     return computer.projects / "repo" / f"{session_id}.jsonl"
 
 
@@ -326,16 +325,45 @@ async def test_a_refusal_nobody_expected_sends_a_summary_only_when_told_to(phone
 
 
 @pytest.mark.asyncio
-async def test_a_conversation_that_is_gone_goes_along_as_a_summary(phone, computer):  # noqa: F811
+async def test_a_conversation_that_is_gone_is_said_and_a_summary_goes_only_when_told_to(phone, computer, monkeypatch):  # noqa: F811
     add(computer)
     session_id, stop_id = await _stopped_and_card(phone, computer)
     _transcript(computer, session_id).unlink()
-    await phone.send_action({"kind": "hand_over", "session_id": session_id, "account_id": "claude-2", "stop_id": stop_id})
+    started = len(computer.claudes)
+    result = await _hand_over(phone, session_id, stop_id=stop_id)
+    assert (result["ok"], result["code"]) == (False, "offer_summary") and "could not be found" in result["reason"]
+    assert len(computer.claudes) == started
+    await phone.send_action({
+        "kind": "hand_over", "session_id": session_id, "account_id": "claude-2", "stop_id": stop_id, "summary": True,
+    })
     seen = await phone.until("agent_handoff_result")
-    assert seen[-1]["data"]["ok"]
-    assert (await _origin(phone, seen))["takes"] == "summary"
+    assert seen[-1]["data"]["ok"] and (await _origin(phone, seen))["takes"] == "summary"
     await _wait_until(lambda: computer.claudes[-1].heard)
     assert "No summary is available" in computer.claudes[-1].heard[0]
+
+
+@pytest.mark.asyncio
+async def test_work_is_not_stopped_for_a_conversation_that_cannot_go_along(phone, computer, monkeypatch):  # noqa: F811
+    add(computer)
+    session_id = await _a_chat(phone, computer)
+    _transcript(computer, session_id).unlink()
+    monkeypatch.setattr(_Claude, "busy", True)
+    await phone.say(session_id, "a long piece of work")
+    await phone.until("user_message")
+    assert (await _hand_over(phone, session_id))["code"] == "offer_summary"
+    assert computer.daemon.open_turns.is_open(session_id)
+    assert computer.daemon.agent_limits.stops.of_session(session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_chat_nobody_wrote_to_starts_anew_on_the_other_account(phone, computer):  # noqa: F811
+    add(computer)
+    session_id = (await _start(phone, "claude"))["session_id"]
+    result = await _hand_over(phone, session_id)
+    assert result["ok"], result
+    await phone.say(result["new_session_id"], "hello")
+    await _wait_until(lambda: computer.claudes[-1].heard == ["hello"])
+    assert not computer.claudes[-1].options.resume
 
 
 @pytest.mark.asyncio

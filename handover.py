@@ -2,7 +2,8 @@
 
 To another account of the same agent the whole conversation goes along. Claude Code makes the new chat itself, from a
 copy of the transcript taken at that moment, so that what is said in the old chat afterwards stays out of it. To the
-other agent, and when the conversation cannot be taken, a summary and the uncommitted changes go along instead.
+other agent a summary and the uncommitted changes go along instead. When the conversation cannot be taken, the person
+is told and decides whether a summary is enough: it was the whole conversation that was promised.
 
 The order in `hand_over` is what keeps work from being lost or done twice: a stop that was handed over already shows its
 chat; the target has to be able to take over before anything is stopped; the old session's process is gone before the
@@ -67,6 +68,7 @@ _GO_ON = (
     "Look at the current state of the files before you change anything. Do not repeat what is already done. Then go on "
     "with the request that was not finished. If nothing is left to do, say so and wait."
 )
+_AT_REST = "Nothing was left unfinished. Read what it was about, say in one sentence that you are ready, and wait."
 
 
 def instruction(kind: str) -> str:
@@ -82,6 +84,12 @@ class HandoverRefused(Exception):
         self.code = code
 
 
+def _conversation_gone(source: _Source) -> HandoverRefused:
+    return HandoverRefused(
+        f"This conversation could not be found where {AGENT_NAMES[source.agent]} keeps it, so it cannot go along.", OFFER_SUMMARY
+    )
+
+
 @dataclass(frozen=True)
 class _Source:
     session_id: str
@@ -93,6 +101,8 @@ class _Source:
     sandbox: Optional[str]
     # What Codex calls this conversation, once there is one.
     thread_id: Optional[str]
+    # Nobody has written to it yet, so there is nothing to take along.
+    is_empty: bool = False
 
 
 class Handovers:
@@ -197,8 +207,10 @@ class Handovers:
                 return stop.handed_to
             source = await self._source(session_id)
             await self._check_target(source, target, stop)
-            stop = await self._bring_to_rest(ws, source, stop)
             takes_all = source.agent == target.agent and not summary
+            if takes_all and not source.is_empty and not await self._has_conversation(source):
+                raise _conversation_gone(source)
+            stop = await self._bring_to_rest(ws, source, stop)
             try:
                 new_id = await self._start(ws, source, target, stop, takes_all)
             except SessionStartError as exc:
@@ -249,6 +261,7 @@ class Handovers:
             saved.permission_mode if saved is not None else None,
             saved.sandbox if saved is not None else None,
             saved.thread_id if saved is not None and saved.has_messages is not False else None,
+            is_empty=saved is not None and saved.has_messages is False,
         )
 
     async def _check_target(self, source: _Source, target: AgentAccount, stop: Optional[Stop]) -> None:
@@ -305,8 +318,9 @@ class Handovers:
             copy = await asyncio.to_thread(self._copy, source.session_id)
         elif takes_all:
             thread_id = source.thread_id
-        takes_all = copy is not None or thread_id is not None
-        if not takes_all:
+        if takes_all and copy is None and thread_id is None and not source.is_empty:
+            raise _conversation_gone(source)
+        if not takes_all and not source.is_empty:
             first = await self.seed_message(source, stop)
         same = source.agent == target.agent
         try:
@@ -323,8 +337,7 @@ class Handovers:
         except (AccountUnusable, SessionStartError):
             raise
         except CodexThreadGone:
-            # Codex itself could not take the conversation along, for no reason of the account's.
-            return await self._start(ws, source, target, stop, False)
+            raise _conversation_gone(source) from None
         except Exception:
             logger.exception("handing over session %r started nothing", source.session_id)
             raise HandoverRefused(f"Could not start a new {AGENT_NAMES[target.agent]} session.") from None
@@ -356,8 +369,14 @@ class Handovers:
             await ctx.send_to_session(new_id, first)
         return new_id
 
+    async def _has_conversation(self, source: _Source) -> bool:
+        if source.agent == CODEX:
+            return source.thread_id is not None
+        projects_dir = str(self._ctx.observe_adapter.projects_dir)
+        return await asyncio.to_thread(history.find_transcript, source.session_id, projects_dir) is not None
+
     def _copy(self, session_id: str) -> Optional[Path]:
-        """The conversation as it is now. None when it cannot be read: a summary goes along then."""
+        """The conversation as it is now. None when it cannot be read."""
         transcript = history.find_transcript(session_id, str(self._ctx.observe_adapter.projects_dir))
         if transcript is None:
             return None
@@ -481,10 +500,9 @@ class Handovers:
                     summary = await digest.generate_digest(events, api_client=api_client, **digest_args(run))
                 about = f"## Summary\n{summary}" if summary else session_in_its_own_words(events)
         diff_text = await compose_diff(source.cwd)
-        origin = AGENT_NAMES[source.agent]
-        why = "after it hit its usage limit" if stop is None or stop.kind == LIMIT else f"because {_WHY[stop.kind]}"
+        what_now = f"This is because {_WHY[stop.kind]}. {_GO_ON}" if stop is not None else _AT_REST
         return (
-            f"You're picking up a session handed off from {origin} {why}. {_GO_ON}\n\n"
+            f"You're picking up a session handed off from {AGENT_NAMES[source.agent]}. {what_now}\n\n"
             f"{about}\n\n"
             f"## Uncommitted changes\n{diff_text}"
         )

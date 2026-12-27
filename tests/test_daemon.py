@@ -5710,7 +5710,6 @@ async def test_a_retry_after_the_first_handoff_has_already_finished_proceeds_nor
 
 @pytest.mark.asyncio
 async def test_compose_handoff_diff_reports_a_clean_working_tree_when_nothing_changed(tmp_path):
-    daemon = _bare_daemon(tmp_path)
     repo_dir = tmp_path / "clean-repo"
     repo_dir.mkdir()
     _git(repo_dir, "init", "-q")
@@ -5727,7 +5726,6 @@ async def test_compose_handoff_diff_reports_a_clean_working_tree_when_nothing_ch
 
 @pytest.mark.asyncio
 async def test_compose_handoff_diff_includes_a_single_changed_files_unified_diff(tmp_path):
-    daemon = _bare_daemon(tmp_path)
     repo_dir = tmp_path / "one-change-repo"
     _init_handoff_repo(repo_dir)
 
@@ -5740,7 +5738,6 @@ async def test_compose_handoff_diff_includes_a_single_changed_files_unified_diff
 
 @pytest.mark.asyncio
 async def test_compose_handoff_diff_concatenates_diffs_for_every_changed_file(tmp_path):
-    daemon = _bare_daemon(tmp_path)
     repo_dir = tmp_path / "many-changes-repo"
     repo_dir.mkdir()
     _git(repo_dir, "init", "-q")
@@ -5768,7 +5765,6 @@ async def test_compose_handoff_diff_concatenates_diffs_for_every_changed_file(tm
 @pytest.mark.asyncio
 async def test_compose_handoff_diff_falls_back_to_a_file_list_summary_over_the_char_cap(tmp_path):
     """Half a diff would leave the other agent guessing, so a large one is replaced by the list of files."""
-    daemon = _bare_daemon(tmp_path)
     repo_dir = tmp_path / "huge-change-repo"
     repo_dir.mkdir()
     _git(repo_dir, "init", "-q")
