@@ -86,6 +86,12 @@ async def _codex(phone, account_id=None, **more):  # noqa: F811
     return (await _start(phone, account_id, agent="codex", **more))["session_id"]
 
 
+async def _card(computer, session_id):
+    """The phone hears of the error a moment before the stop is written down."""
+    await _wait_until(lambda: computer.daemon.agent_limits.stops.of_session(session_id) is not None)
+    return (await cards(computer))[session_id]
+
+
 async def _say(phone, session_id, text):  # noqa: F811
     await phone.say(session_id, text)
     return (await phone.until("waiting_for_input", "error", "permission_request"))[-1]
@@ -213,7 +219,7 @@ async def test_a_session_at_its_limit_takes_the_conversation_to_the_other_accoun
     await _say(phone, session_id, "remember fig")
     told = await _say(phone, session_id, "stop at the limit")
     assert told["data"]["code"] == "limit"
-    card = (await cards(computer))[session_id]
+    card = await _card(computer, session_id)
     assert (card["stage"], card["agent"]) == ("stopped", "codex")
     # The refusal named no time. The account did when it was asked.
     assert card["resets_at"] is not None and "five_hour" in {limit["type"] for limit in card["limits"]}
@@ -238,7 +244,7 @@ async def test_a_codex_session_goes_on_by_itself_too(phone, computer, monkeypatc
     monkeypatch.setattr("companion.daemon.LIMITS_CHECK_SECONDS", 3600)
     session_id = await _codex(phone, sandbox="read_only")
     await _say(phone, session_id, "stop at the limit")
-    stop_id = (await cards(computer))[session_id]["stop_id"]
+    stop_id = (await _card(computer, session_id))["stop_id"]
     await phone.send_action({"kind": "continue_at_reset", "session_id": session_id, "stop_id": stop_id})
     assert (await phone.until("continue_at_reset"))[-1]["data"]["state"] == "waiting"
     await computer.stop()

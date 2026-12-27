@@ -342,6 +342,19 @@ async def test_a_session_that_does_not_take_the_message_is_tried_again(phone, co
 
 
 @pytest.mark.asyncio
+async def test_a_second_tap_on_continue_sends_nothing_twice(phone, computer, monkeypatch):  # noqa: F811
+    session_id = await stopped(phone, computer)
+    stop_id = (await cards(computer))[session_id]["stop_id"]
+    computer.clock.ahead += 3 * HOUR
+    monkeypatch.setattr(_Claude, "busy", True)
+    for _ in range(2):
+        await phone.send_action({"kind": "continue_now", "session_id": session_id, "stop_id": stop_id})
+        await _wait_until(lambda: computer.heard()[-1] == AFTER_RESET)
+        assert await phone.silent(0.2) is not None
+    assert computer.heard().count(AFTER_RESET) == 1
+
+
+@pytest.mark.asyncio
 async def test_two_sessions_of_one_account_go_on_one_after_the_other(phone, computer):  # noqa: F811
     await _waits(phone, computer)
     await _waits(phone, computer)

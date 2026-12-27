@@ -204,7 +204,10 @@ class Handovers:
                 return repeated
             stop = await self._stop(session_id, stop_id)
             if stop is not None and stop.handed_to is not None:
-                return stop.handed_to
+                if stop_id is not None:
+                    return stop.handed_to
+                # Asked for from the menu, for an account of its own: another chat from here, as from any at rest.
+                stop = None
             source = await self._source(session_id)
             await self._check_target(source, target, stop)
             takes_all = source.agent == target.agent and not summary
@@ -231,6 +234,8 @@ class Handovers:
         if stop is not None and stop.handed_to is None and await self.went_on(stop):
             # In VS Code or a terminal, which this companion does not hear about.
             await asyncio.to_thread(stops.close, session_id)
+            if stop_id is None:
+                return None
             raise HandoverRefused("This chat has gone on since. Nothing was handed over.", WENT_ON)
         return stop
 
@@ -415,12 +420,34 @@ class Handovers:
     async def note_accepted(self, session_id: str) -> bool:
         """The new chat has answered: its own transcript is there, and the old card can say that it was taken over."""
         await asyncio.to_thread(self.drop_copy, session_id)
+        return await self._accept(session_id)
+
+    async def _accept(self, session_id: str) -> bool:
         stops = self._ctx.agent_limits.stops
         stop = await asyncio.to_thread(stops.handed_over_to, session_id)
         if stop is None or stop.accepted:
             return False
         await asyncio.to_thread(stops.accept, stop.id)
         return True
+
+    async def note_turn_over(self, session_id: str) -> None:
+        """A turn ended, also without an answer: stopped by the person, or with an error that is not the account's. The
+        conversation is there all the same, and the work goes on in that chat."""
+        projects_dir = str(self._ctx.observe_adapter.projects_dir)
+        if self.copy_of(session_id) and await asyncio.to_thread(history.find_transcript, session_id, projects_dir):
+            # Before Claude Code has written its own, the copy is all there is.
+            await asyncio.to_thread(self.drop_copy, session_id)
+        if await self._accept(session_id):
+            self._ctx.accounts_view.changed()
+
+    async def note_ended(self, session_id: str) -> None:
+        """A new chat that ended before it answered took nothing over."""
+        await asyncio.to_thread(self.drop_copy, session_id)
+        stops = self._ctx.agent_limits.stops
+        stop = await asyncio.to_thread(stops.handed_over_to, session_id)
+        if stop is not None and not stop.accepted:
+            await asyncio.to_thread(stops.release, stop.id)
+            self._ctx.accounts_view.changed()
 
     async def note_refused(self, session_id: str, kind: str) -> None:
         """The account that was to take over is stopped itself, before it answered. The old chat can be handed to

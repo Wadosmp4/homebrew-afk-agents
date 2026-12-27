@@ -1508,6 +1508,7 @@ class CompanionDaemon:
             self._closing = None
             self._left_open.pop(0)
             try:
+                await self.handovers.note_turn_over(turn.session_id)
                 await asyncio.to_thread(self.open_turns.forget, turn.session_id)
             except (sqlite3.Error, OSError):
                 logger.exception("could not clear what the last run left open")
@@ -1618,6 +1619,9 @@ class CompanionDaemon:
             self.agent_limits.note_stopped(session_id, event.data["code"])
         elif event.type == "error":
             await self.waiting.note_failed(session_id)
+            self.agent_limits.note_turn_over(session_id)
+        elif event.type == "waiting_for_input":
+            self.agent_limits.note_turn_over(session_id)
         elif event.type in _ANSWERS and not event.data.get("refused"):
             self.agent_limits.note_answer(session_id)
         elif event.type == "session_ended" and event.data.get("reason") != "crashed":

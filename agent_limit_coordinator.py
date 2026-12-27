@@ -118,9 +118,14 @@ class AgentLimitCoordinator:
         """The agent has answered in this session, so nothing stops it."""
         self._spawn(self._note_answer(session_id))
 
+    def note_turn_over(self, session_id: str) -> None:
+        """A turn has ended, and not because of the account."""
+        self._spawn(self._ctx.handovers.note_turn_over(session_id))
+
     def note_over(self, session_id: str) -> None:
         """The person ended the session."""
         self._spawn(self._forget_stop(session_id))
+        self._spawn(self._ctx.handovers.note_ended(session_id))
 
     # -- what a phone answers ------------------------------------------------------------------------------------------------
 

@@ -186,6 +186,9 @@ class WaitingSessions:
             if stop is None:
                 await self._refuse(ws, session_id, "This chat has gone on since.", "went_on")
                 return
+            row = await asyncio.to_thread(self.store.get, session_id)
+            if (row is not None and row.state == SENT) or self._ctx.open_turns.is_open(session_id):
+                return  # going on already: tapped twice, or on two phones
             model = action.get("model")
             text = {LIMIT: AFTER_RESET, SIGNED_OUT: GO_ON, HANDOVER: GO_ON}[stop.kind]
             if isinstance(model, str) and model:

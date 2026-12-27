@@ -418,3 +418,46 @@ async def test_the_old_chat_goes_on_by_itself_when_it_is_written_to(phone, compu
     await phone.until("waiting_for_input")
     assert session_id not in await cards(computer) and new_id not in await cards(computer)
 
+
+
+async def _taken_over(phone, computer, monkeypatch, account_id="claude-2"):  # noqa: F811
+    """A stopped session handed over to an account that is at work on it and has not answered."""
+    add(computer)
+    session_id, stop_id = await _stopped_and_card(phone, computer)
+    monkeypatch.setattr(_Claude, "busy", True)
+    result = await _hand_over(phone, session_id, account_id, stop_id=stop_id)
+    assert result["ok"], result
+    await _wait_until(lambda: computer.claudes[-1].heard)
+    assert (await cards(computer))[session_id]["stage"] == "handing_over"
+    return session_id, stop_id, result["new_session_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how, stage", [("stopped", "handed_over"), ("failed", "handed_over"), ("ended", "stopped")])
+async def test_a_new_chat_that_never_answered_leaves_no_card_waiting(phone, computer, monkeypatch, how, stage):  # noqa: F811
+    session_id, _, new_id = await _taken_over(phone, computer, monkeypatch)
+    if how == "ended":
+        await phone.send_action({"kind": "end_session", "session_id": new_id})
+        await phone.until("session_ended")
+    else:
+        failed = _result()
+        failed.is_error, failed.subtype = how == "failed", "error_during_execution" if how == "failed" else "success"
+        computer.claudes[-1].push(failed)
+        await phone.until("error" if how == "failed" else "waiting_for_input")
+    limits = computer.daemon.agent_limits
+    await _wait_until(lambda: not limits._tasks)
+    card = (await cards(computer))[session_id]
+    assert card["stage"] == stage
+    if how == "ended":
+        assert card["handed_to"] is None and card["others_not_offered"], "it can be handed over again"
+
+
+@pytest.mark.asyncio
+async def test_from_the_menu_an_old_chat_can_be_handed_over_once_more(phone, computer, monkeypatch):  # noqa: F811
+    add(computer, "Third", OTHER)
+    session_id, stop_id, new_id = await _taken_over(phone, computer, monkeypatch)
+    # The card's own button shows the chat there is. The menu's starts one on the account that was picked.
+    assert (await _hand_over(phone, session_id, "claude-3", stop_id=stop_id))["new_session_id"] == new_id
+    result = await _hand_over(phone, session_id, "claude-3")
+    assert result["ok"] and result["new_session_id"] != new_id, result
+    assert computer.row(result["new_session_id"]).account == "claude-3"
