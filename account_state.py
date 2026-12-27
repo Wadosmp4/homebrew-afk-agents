@@ -13,7 +13,7 @@ import logging
 import os
 import shlex
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -73,7 +73,7 @@ def why_not(account: AgentAccount, state: AccountState) -> Optional[str]:
     if state.status in (NEW, SIGNED_OUT):
         return f"{name} is signed out. Sign in to it on your computer; Settings in this app shows the command."
     if state.status == OTHER_LOGIN:
-        now = (state.login.name if state.login else None) or "somebody else"
+        now = "an API key" if state.plan == API_KEY_PLAN else (state.login.name if state.login else None) or "somebody else"
         before = (account.login.name if account.login else None) or "the account it was added with"
         return f"{name} belongs to {before} but is signed in as {now}. Sign in to it again on your computer as {before}."
     if state.status == TWIN:
@@ -85,6 +85,10 @@ def why_not(account: AgentAccount, state: AccountState) -> Optional[str]:
     if state.status == PROGRAM_TOO_OLD:
         return "Claude Code on your computer is too old to keep several accounts apart. Run `claude update` there."
     if state.status == FOLDER and state.problem is not None:
+        if state.problem.kind == "settings_unreadable":
+            return f"{name} cannot be used just now: your Claude settings could not be read. Try again in a moment."
+        if state.problem.kind == "is_link":
+            return f"{name} cannot be used: its folder {state.problem.path} is a link to another one. Remove the link first."
         if state.problem.kind == "deletes_sooner":
             return (
                 f"{name} cannot be used here: its company has conversations deleted after {state.problem.days} days, and "
@@ -93,6 +97,16 @@ def why_not(account: AgentAccount, state: AccountState) -> Optional[str]:
         what = "settings" if state.problem.kind == "own_settings" else "conversations"
         return f"{name} cannot share this computer's {what}, because it has its own at {state.problem.path}. Move them away first."
     return f"{program} did not say whether {name} is signed in. Try again in a moment."
+
+
+def _says_nobody(agent: str, said: str) -> bool:
+    if agent == CODEX:
+        return "Not logged in" in said
+    try:
+        answer = json.loads(said)
+    except ValueError:
+        return False
+    return isinstance(answer, dict) and answer.get("loggedIn") is False
 
 
 class Programs:
@@ -128,13 +142,18 @@ class AccountChecks:
         cli_path: Callable[[], Optional[str]],
         base_env: Callable[[], Mapping[str, str]],
         programs: Optional[Programs] = None,
+        path_known: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
+        # Right after a start the person's own PATH is not known yet, and `claude` may only be on that.
+        self._path_known = path_known
         # Asked each time: both can be changed while the companion runs.
         self._cli_path = cli_path
         self._base_env = base_env
         self._programs = programs if programs is not None else Programs()
 
     async def program(self, agent: str) -> Program:
+        if self._path_known is not None:
+            await self._path_known()
         if agent == CODEX:
             path = await asyncio.to_thread(self._programs.codex)
             return Program(path, None if path else PROGRAM_MISSING)
@@ -246,7 +265,10 @@ class AccountChecks:
             return False
         out = ["logout"] if account.agent == CODEX else ["auth", "logout"]
         await self._ask([program.path, *out], account)
-        return (await self.look(account)).status in (NEW, SIGNED_OUT)
+        # The program's own word: what else is known of the account, as that the service refused its sign-in, says nothing
+        # about whether the login is still there.
+        said = await self._ask([program.path, *(["login", "status"] if account.agent == CODEX else ["auth", "status"])], account)
+        return said is not None and _says_nobody(account.agent, said[1])
 
     async def _ask(self, command: list[str], account: AgentAccount) -> Optional[tuple[int, str]]:
         """(exit code, all it wrote), or None when it did not answer in time or could not be started. The folder is

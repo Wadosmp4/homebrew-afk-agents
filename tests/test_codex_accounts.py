@@ -351,3 +351,73 @@ async def test_the_real_codex_keeps_two_folders_apart(tmp_path, monkeypatch):
         assert "s3" not in adapter.discover_sessions()
     finally:
         await adapter.disconnect_all()
+
+
+@pytest.mark.asyncio
+async def test_a_moments_trouble_of_codex_is_not_a_lost_conversation(phone, computer):  # noqa: F811
+    from openai_codex.errors import ServerBusyError
+
+    session_id = await _codex(phone)
+    await _say(phone, session_id, "hello")
+    await computer.stop()
+    await computer.start()
+    computer.codex.fail_resume = ServerBusyError(-32000, "server overloaded")
+    told = await _say(phone, session_id, "again")
+    assert "could not go on just now" in told["data"]["message"] and "no longer has" not in told["data"]["message"]
+    computer.codex.fail_resume = None
+    assert (await _say(phone, session_id, "again"))["type"] == "waiting_for_input"
+
+
+@pytest.mark.asyncio
+async def test_a_codex_session_ended_while_it_is_brought_back_stays_ended(phone, computer, monkeypatch):  # noqa: F811
+    session_id = await _codex(phone)
+    await _say(phone, session_id, "hello")
+    adapter = computer.daemon.codex_adapter
+    adapter._engine_stopped(adapter._sessions[session_id], RuntimeError("gone"))
+    await phone.until("session_ended")
+    connect = adapter.connect
+
+    async def slowly(*args, **how):
+        await asyncio.sleep(0.3)
+        await connect(*args, **how)
+
+    monkeypatch.setattr(adapter, "connect", slowly)
+    await phone.say(session_id, "again")
+    await asyncio.sleep(0.1)
+    await phone.send_action({"kind": "end_session", "session_id": session_id})
+    await phone.until("session_ended")
+    await _wait_until(lambda: computer.row(session_id).status == "ended")
+    await asyncio.sleep(0.5)
+    assert computer.row(session_id).status == "ended" and not adapter.is_active(session_id)
+
+
+@pytest.mark.asyncio
+async def test_no_second_codex_is_started_to_ask_who_an_open_session_belongs_to(phone, computer, monkeypatch):  # noqa: F811
+    session_id = await _codex(phone)
+    await _say(phone, session_id, "hello")
+    accounts = computer.daemon.accounts
+
+    async def asked(*args):
+        raise AssertionError("asked although it is known")
+
+    monkeypatch.setattr(accounts, "login_now", asked)
+    assert (await _say(phone, session_id, "again"))["type"] == "waiting_for_input"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("now, word", [("key", "is signed in as an API key"), ("silent", "did not say whether")])
+async def test_a_used_account_does_not_go_on_with_a_key_or_with_nobody_knows_whom(phone, computer, monkeypatch, now, word):  # noqa: F811
+    account = _add(computer)
+    session_id = await _codex(phone, account.id)
+    await _say(phone, session_id, "hello")
+    await computer.stop()
+
+    async def state(self, account, program):
+        return AccountState(SIGNED_IN, account.login, plan="api_key" if now == "key" else None)
+
+    monkeypatch.setattr(AccountChecks, "_codex_state", state)
+    if now == "silent":
+        computer.codex.logins[account.folder] = None
+    await computer.start()
+    told = await _say(phone, session_id, "again")
+    assert told["type"] == "error" and word in told["data"]["message"], told

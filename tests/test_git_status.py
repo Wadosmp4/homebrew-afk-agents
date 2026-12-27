@@ -1311,3 +1311,26 @@ def test_a_git_that_does_not_leave_when_asked_is_ended(repo, monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         git_status._run_git(str(repo), "stubborn", timeout=0.2)
     assert time.monotonic() - started < 5
+
+
+def test_the_main_checkout_is_found_whatever_git_there_is(tmp_path, monkeypatch):
+    """Git before 2.31 prints an option it does not know back, and any git says what went wrong in the person's language."""
+    repo = tmp_path / "repo"
+    (repo / "deep").mkdir(parents=True)
+    git = ["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x@x.example"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "a"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", str(tmp_path / "tree"), "-b", "t"], check=True)
+    real = git_status._run_git
+
+    def old_git(cwd, *args, **more):
+        assert not any(arg.startswith("--path-format") for arg in args)
+        result = real(cwd, *args, **more)
+        result.stderr = "Schwerwiegend: Kein Git-Repository" if result.returncode else ""
+        return result
+
+    monkeypatch.setattr(git_status, "_run_git", old_git)
+    for cwd in (repo, repo / "deep", tmp_path / "tree"):
+        assert os.path.realpath(git_status.main_checkout(str(cwd))) == os.path.realpath(repo)
+    (tmp_path / "plain").mkdir()
+    assert git_status.main_checkout(str(tmp_path / "plain")) == str(tmp_path / "plain")

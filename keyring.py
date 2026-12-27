@@ -72,6 +72,9 @@ def command_class(action: dict[str, Any]) -> str:
         return "start"
     if action.get("kind") == "resolve_agent_limit_offer" and action.get("decision") == "accept":
         return "handoff"
+    # Between accounts of one agent it is not one of the handoffs that the free plan counts.
+    if action.get("kind") == "hand_over" and action.get("to_other_agent") is True:
+        return "handoff"
     return "other"
 
 

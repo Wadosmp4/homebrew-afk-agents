@@ -14,7 +14,7 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -85,9 +85,6 @@ class LoginGate:
         async with self._lock(session_id):
             saved = await self._saved(session_id)
             now = await self._standing(session_id, saved)
-            if self._ctx.codex_adapter.is_active(session_id):
-                # An open Codex keeps the login it was started with.
-                now = replace(now, login=now.owner or now.login)
             # Before every message, because Claude Code goes on in an open session with whoever the account's folder is
             # signed in as at that moment.
             refusal = await self._ctx.accounts.refusal(now.account)
@@ -190,7 +187,7 @@ class LoginGate:
         owner = await self._owner(session_id, saved)
         if account is None:
             return Standing(None, owner, None)
-        now = Standing(account, owner, await accounts.login_now(account))
+        now = Standing(account, owner, await self._login_now(session_id, account, owner))
         if account.kind != OWN or not now.moves_unasked or owner is None:
             return now
         # When the account the chat belongs to was added, it goes on there and there is nothing to ask, whoever the
@@ -199,6 +196,13 @@ class LoginGate:
         if added is None or not (await accounts.state(added)).usable:
             return now
         return Standing(added, owner, await accounts.login_now(added))
+
+    async def _login_now(self, session_id: str, account: AgentAccount, owner: Optional[Login]) -> Optional[Login]:
+        codex = self._ctx.codex_adapter
+        if account.agent == CLAUDE or not codex.is_active(session_id):
+            return await self._ctx.accounts.login_now(account)
+        # An open Codex keeps the login it was started with, and can say itself whose that is.
+        return owner or await self._ctx.accounts.login_now(account, codex.client_of(session_id))
 
     async def _owner(self, session_id: str, saved: Optional[SessionRecord]) -> Optional[Login]:
         if session_id in self._ran_on:

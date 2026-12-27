@@ -384,17 +384,26 @@ async def test_the_overview_gives_each_account_only_its_own_notes(phone, compute
     notes = [
         {"session_id": work, "text": "work"},
         {"session_id": private, "text": "private"},
-        {"session_id": "elsewhere", "text": "another computer"},
+        {"text": "an older phone"},
         "nonsense",
     ]
     await phone.send_action({"kind": "compose_digest", "session_summaries": notes})
     text = (await phone.until("cross_session_digest"))[-1]["data"]["text"]
-    assert asked == [(None, ["work", "another computer"]), (account.folder, ["private"])]
+    assert asked == [(None, ["work", "an older phone"]), (account.folder, ["private"])]
     assert text == "Computer's login\nAbout work\n\nPersonal\nAbout private"
 
     asked.clear()
     await phone.send_action({"kind": "compose_digest", "session_summaries": notes[:1]})
     assert (await phone.until("cross_session_digest"))[-1]["data"]["text"] == "About work", "as before with one account"
+
+    # Nobody else is given what was said on an account that was removed, or that the computer is no longer signed in to.
+    asked.clear()
+    computer.daemon.accounts.store.remove(account.id)
+    await phone.say(work, "hello")
+    await phone.until("waiting_for_input")
+    computer.sign_in(OTHER)
+    await phone.send_action({"kind": "compose_digest", "session_summaries": notes[:2]})
+    assert (await phone.until("cross_session_digest"))[-1]["data"]["text"] is None and asked == []
 
 
 def _repo(folder) -> Path:
@@ -414,7 +423,7 @@ async def test_memory_and_long_results_are_open_to_a_session_of_the_project(phon
     (tmp_path / "plain").mkdir()
     usual = os.path.join(os.path.realpath(account_folders.USUAL_CLAUDE_DIR), "projects")
     for cwd, project in ((repo, repo), (repo / "deep", repo), (tmp_path / "tree", repo), (tmp_path / "plain", tmp_path / "plain")):
-        await _start(phone, account.id, cwd=str(cwd))
+        session_id = (await _start(phone, account.id, cwd=str(cwd)))["session_id"]
         options = computer.claudes[-1].options
         # One memory for a repository and its worktrees, as Claude Code has it.
         assert json.loads(options.settings) == {
@@ -423,8 +432,8 @@ async def test_memory_and_long_results_are_open_to_a_session_of_the_project(phon
         }
         key = project_key_for_directory(str(cwd))
         assert [rule for rule in options.allowed_tools if "projects" in rule] == [
-            f"Read(/{account.folder}/projects/{key}/**)", f"Read(/{usual}/{key}/**)",
-        ]
+            f"Read(/{account.folder}/projects/{key}/{session_id}/**)", f"Read(/{usual}/{key}/{session_id}/**)",
+        ], "of its own conversation: another one of the project can be another company's"
 
 
 def test_a_memory_folder_of_the_persons_own_is_left_to_them(tmp_path, monkeypatch):
@@ -455,3 +464,105 @@ def test_a_change_of_settings_keeps_the_account_of_a_row(tmp_path):
     session_registry.upsert_session("s", cwd="/x", model="m", permission_mode="plan", path=path)
     row = session_registry.get_session("s", path)
     assert (row.account, row.login, row.model) == ("claude-2", "{}", "m")
+
+
+def _of_a_company(account):
+    status = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "team", "loginExpiresAt": "2027-02-01"}
+    Path(account.folder, "status.json").write_text(json.dumps(status))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers", [True, False])
+async def test_a_company_without_settings_is_told_from_one_that_could_not_be_asked(phone, computer, monkeypatch, answers):  # noqa: F811
+    """Its settings can say to delete conversations early, and what a slow connection hides would cost those of every
+    account."""
+    monkeypatch.setattr("companion.session_accounts.COMPANY_SETTINGS_SECONDS", 0.2)
+
+    async def ask(client):
+        return [] if answers else None
+
+    monkeypatch.setattr("companion.session_accounts.ask_claude", ask)
+    account = _add(computer)
+    _of_a_company(account)
+    started = await _start(phone, account.id, cwd="/tmp")
+    if answers:
+        assert started["type"] == "session_started"
+        return
+    assert "It is not known yet how long the company" in started["data"]["reason"]
+    assert not computer.daemon.accounts.store.get(account.id).looked_at and computer.claudes == []
+    assert not Path(account.folder, "projects").is_symlink()
+
+
+@pytest.mark.asyncio
+async def test_a_company_that_deletes_sooner_from_now_on_ends_the_session_that_brought_the_news(phone, computer, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("companion.daemon.COMPANY_LOOK_SECONDS", 0.2)
+    account = _add(computer)
+    session_id = (await _start(phone, account.id))["session_id"]
+    Path(account.folder, "remote-settings.json").write_text('{"cleanupPeriodDays": 1}')
+    told = (await phone.until("error"))[-1]
+    assert told["session_id"] == session_id and "deleted after 1 days" in told["data"]["message"]
+    assert not computer.daemon.sdk_adapter.is_active(session_id)
+    await phone.say(session_id, "hello?")
+    assert "deleted after 1 days" in (await phone.until("error"))[-1]["data"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_session_nobody_can_take_up_can_still_be_ended_and_starts_nothing_for_it(phone, computer):  # noqa: F811
+    account = _add(computer)
+    gone, resting = [(await _start(phone, a))["session_id"] for a in (account.id, "claude")]
+    await computer.stop()
+    await computer.start()
+    computer.daemon.accounts.store.remove(account.id)
+    before = len(computer.claudes)
+    for session_id in (gone, resting):
+        await phone.send_action({"kind": "end_session", "session_id": session_id})
+        seen = await phone.until("session_ended")
+        assert seen[-1]["session_id"] == session_id and "error" not in [e["type"] for e in seen]
+        assert computer.row(session_id).status == "ended"
+    assert len(computer.claudes) == before
+
+
+@pytest.mark.asyncio
+async def test_a_choice_that_could_not_be_kept_does_not_undo_the_start(phone, computer, monkeypatch, caplog):  # noqa: F811
+    def full(*args):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(computer.daemon.accounts.store, "choose", full)
+    assert (await _start(phone, "claude"))["type"] == "session_started"
+    assert "session_start_failed" not in await phone.silent(0.3)
+
+
+@pytest.mark.asyncio
+async def test_no_address_reaches_the_log(phone, computer, caplog):  # noqa: F811
+    account = _add(computer)
+    await _start(phone, account.id)
+    _sign_in(account, OTHER)
+    refused = await _start(phone, account.id, cwd="/tmp")
+    assert "me@other.example" in refused["data"]["reason"], "the person sees it"
+    assert "example" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_what_the_last_run_left_of_a_start_is_gone(phone, computer):  # noqa: F811
+    account = _add(computer)
+    left = Path(account.folder, "afk-tools-s1.json")
+    left.write_text("{}")
+    await computer.stop()
+    await computer.start()
+    await _wait_until(lambda: not left.exists())
+
+
+@pytest.mark.asyncio
+async def test_a_removed_account_leaves_no_address(phone, computer):  # noqa: F811
+    account = _add(computer)
+    await _start(phone, account.id)
+    accounts, folder = computer.daemon.accounts, Path(account.folder)
+    (folder / "backups").mkdir(exist_ok=True)
+    (folder / "backups" / ".claude.json.backup.1").write_text(json.dumps({"oauthAccount": HOME}))
+    # Its program signs it out.
+    (folder / "status.json").write_text('{"loggedIn": false}')
+    assert await accounts.remove(accounts.store.get(account.id))
+    assert not (folder / "backups").exists() and not (folder / ".claude.json").exists()
+    with sqlite3.connect(computer.daemon.session_registry_path) as conn:
+        [(login,)] = conn.execute("SELECT login FROM agent_accounts WHERE removed = 1").fetchall()
+    assert "example" not in login and "acc-h" in login, "it is known again when it is added once more"

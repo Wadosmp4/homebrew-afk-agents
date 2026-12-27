@@ -258,3 +258,34 @@ def test_the_newest_claude_is_used_for_accounts(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_support, "_fallback_locations", list)
     monkeypatch.setenv("PATH", "/bin:/usr/bin")
     assert newest(None, {}) is None
+
+
+@pytest.mark.asyncio
+async def test_an_account_is_signed_out_when_its_program_says_so_and_not_before(checks, programs, store):
+    account = _add(store)
+    # The service refused it, so it counts as signed out here. The login is still in the Keychain.
+    store.note_refused(account.id, GOOD["loginExpiresAt"])
+    programs.says(json.dumps(GOOD))
+    assert not await checks.sign_out(store.get(account.id))
+    programs.says('{"loggedIn": false}', code=1)
+    # Something of its own in the folder is no reason to keep it.
+    os.makedirs(os.path.join(account.folder, "projects", "-x"))
+    open(os.path.join(account.folder, "projects", "-x", "1.jsonl"), "w").close()
+    assert await checks.sign_out(store.get(account.id))
+
+
+@pytest.mark.asyncio
+async def test_no_program_is_judged_before_the_persons_path_is_known(programs, tmp_path):
+    known = []
+
+    async def path_known():
+        known.append(True)
+
+    checks = AccountChecks(cli_path=lambda: None, base_env=dict, programs=programs, path_known=path_known)
+    await checks.program(CLAUDE)
+    assert known == [True]
+
+
+def test_a_gateway_of_the_computer_gets_no_other_account(store):
+    env = store.add(CLAUDE, "Personal").env()
+    assert (env["ANTHROPIC_BASE_URL"], env["ANTHROPIC_CUSTOM_HEADERS"], env["ANTHROPIC_AUTH_TOKEN"]) == ("", "", "")

@@ -158,10 +158,29 @@ def test_the_usual_login_may_be_a_companys_as_well(account, usual):
     assert folders.usual_kept_days() == 7 and folders.problem(account) is None
 
 
-def test_an_unreadable_company_setting_counts_as_none(account, usual):
+@pytest.mark.parametrize("whose", ["the company's", "the person's"])
+def test_settings_that_cannot_be_read_are_not_taken_for_the_default(account, usual, whose):
+    """What is taken for the answer is passed to Claude Code at each start, and it deletes by it."""
+    (usual / "settings.json").write_text('{"cleanupPeriodDays": 3650}')
     folders.prepare(account)
-    open(_in(account, "remote-settings.json"), "w").write("{")
-    assert folders.problem(account) is None
+    open(_in(account, "remote-settings.json") if whose == "the company's" else usual / "settings.json", "w").write('{"clean')
+    assert folders.problem(account).kind == "settings_unreadable"
+
+
+def test_settings_saved_with_a_byte_order_mark_are_read(usual):
+    (usual / "settings.json").write_bytes(b'\xef\xbb\xbf{"cleanupPeriodDays": 3650}')
+    assert folders.usual_kept_days() == 3650
+
+
+def test_an_account_folder_that_leads_somewhere_else_is_left_alone(account, usual):
+    (usual / "skills").symlink_to(usual.parent)
+    os.makedirs(os.path.dirname(account.folder), exist_ok=True)
+    os.symlink(usual, account.folder)
+    before = sorted(os.listdir(usual))
+    folders.prepare(account)
+    folders.forget_person(account)
+    assert folders.problem(account).kind == "is_link"
+    assert sorted(os.listdir(usual)) == before and (usual / "skills").is_symlink()
 
 
 def test_a_computer_without_any_set_up_is_fine(account, codex, usual):

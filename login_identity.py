@@ -25,6 +25,8 @@ DEFAULT_LOGIN_FILE = os.path.expanduser("~/.claude.json")
 # With one of these set Claude Code does not use the login at all, so the file says nothing about where a message goes.
 # An empty one is ignored.
 OTHER_LOGIN_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+# Where the login goes, and what goes with it: a gateway that is set for the computer must not get another account's.
+OTHER_SERVICE_KEYS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS")
 # The same for a provider other than Anthropic.
 OTHER_PROVIDER_KEYS = (
     "CLAUDE_CODE_USE_BEDROCK",

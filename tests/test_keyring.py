@@ -1,6 +1,7 @@
 """What a computer trusts and what it will run. The phone side is played with the same primitives."""
 from __future__ import annotations
 
+from pathlib import Path
 import json
 
 import pytest
@@ -324,3 +325,12 @@ def test_the_header_session_must_be_the_sealed_one(path, clock):
 )
 def test_what_the_relay_is_told_about_an_event(event_type, data, expected):
     assert event_header(event_type, data) == expected
+
+
+def test_commands_are_counted_as_the_phone_says_they_are():
+    """The phone writes the class beside the sealed command and this computer drops one that does not match. The phone's
+    tests read the same list (mobile/__tests__/sealer.test.ts)."""
+    from companion.keyring import command_class
+
+    listed = json.loads((Path(__file__).parents[2] / "docs" / "protocol" / "command-classes.json").read_text())["classes"]
+    assert listed and [(action, command_class(action)) for action, _ in listed] == [(action, cls) for action, cls in listed]

@@ -7,7 +7,7 @@ import logging
 import os
 from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 import websockets
 
@@ -21,13 +21,21 @@ logger = logging.getLogger(__name__)
 async def handle_list_projects(ctx, ws: "websockets.WebSocketClientProtocol") -> None:
     """The project picker's list. It is about no session, so it goes out on a sentinel session id rather than through an
     adapter, which would need a connected one."""
-    result = await asyncio.to_thread(projects.list_projects, None, ctx.recents_path)
-    choices = await asyncio.to_thread(ctx.accounts.store.choices)
-    for project in result:
-        # The account last chosen for it, by agent. Without one a phone takes the usual account.
-        chosen = {agent: id_ for (path, agent), id_ in choices.items() if path == os.path.realpath(project["path"])}
-        if chosen:
-            project["accounts"] = chosen
+
+    def listed() -> list[dict[str, Any]]:
+        found = projects.list_projects(None, ctx.recents_path)
+        chosen: dict[str, dict[str, str]] = {}
+        for (path, agent), account_id in ctx.accounts.store.choices().items():
+            chosen.setdefault(path, {})[agent] = account_id
+        for project in found if chosen else ():
+            # The account last chosen for it, by agent. Without one a phone takes the usual account.
+            its = chosen.get(os.path.realpath(project["path"]))
+            if its:
+                project["accounts"] = its
+        return found
+
+    # All of it in a thread: a project can be on a disk that no longer answers.
+    result = await asyncio.to_thread(listed)
     event = {
         "session_id": "_projects",
         "event_id": 0,

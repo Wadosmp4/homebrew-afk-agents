@@ -40,7 +40,7 @@ import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Optional
 from uuid import uuid4
 
 import websockets
@@ -65,13 +65,13 @@ from .adapters.codex_adapter import CodexAdapter, CodexThreadGone
 from .adapters.events import TRANSIENT_EVENT_TYPES, Event
 from .adapters.observe_adapter import ObserveAdapter
 from .adapters.sdk_adapter import SDKAdapter
-from .agent_accounts import CLAUDE, CODEX, SECRET, AgentAccount
+from .agent_accounts import CLAUDE, CODEX, FOLDER, SECRET, AgentAccount
 from .login_gate import SENDING_KINDS, LoginGate
 from .accounts_view import AccountsView
 from .session_accounts import AccountUnusable, ClaudeRun, SessionAccounts
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
 from .event_outbox import EventOutbox
-from .handover import HandedOver, Handovers
+from .handover import STOPPING_SECONDS, HandedOver, Handovers
 from .secret_store import SecretStoreError
 from .token_rotation import CHECK_SECONDS as TOKEN_CHECK_SECONDS
 from .token_rotation import request_next_token
@@ -139,6 +139,8 @@ KEY_ROTATION_CHECK_SECONDS = 60 * 60
 
 # How often to see whether a usage limit has reset.
 LIMITS_CHECK_SECONDS = 20.0
+# How long after a start Claude Code has fetched what the account's company says anew.
+COMPANY_LOOK_SECONDS = 5.0
 
 # How long a heartbeat may wait to be written. The library's own ping does not notice a dead connection while something
 # large is on its way: it first waits, without a limit, for that to have been written. The relay closes a connection that
@@ -380,6 +382,7 @@ class CompanionDaemon:
         # Actions from the phone in progress. The loop itself keeps only weak references to tasks, so one that nothing
         # else holds can be collected before it finishes.
         self._action_tasks: set[asyncio.Task] = set()
+        self._background_tasks: set[asyncio.Task] = set()
         # (session_id, path) -> lock, so that two saves of one file cannot both pass write_session_file's conflict check
         # against the same old content. Never removed: one small lock per file edited.
         self._write_session_file_locks: dict[tuple[str, str], asyncio.Lock] = {}
@@ -405,6 +408,8 @@ class CompanionDaemon:
         self._stop_event.set()
 
     async def run(self) -> None:
+        # It names the Keychain entry of the login for whatever folder Claude Code runs in, so all accounts would share one.
+        os.environ.pop("CLAUDE_SECURESTORAGE_CONFIG_DIR", None)
         if self.login_path is not None:
             self.login_path.begin()
         await self.observe_adapter.start()
@@ -416,6 +421,7 @@ class CompanionDaemon:
             self._sweep_task = asyncio.create_task(self._sweep_attachments_loop())
             self._limits_task = asyncio.create_task(self._watch_limits())
             self._left_open = await self._read_left_open()
+            self._background(self._settle_accounts())
             while not self._stop_event.is_set():
                 self.state = "connecting"
                 self.connect_attempts += 1
@@ -468,6 +474,8 @@ class CompanionDaemon:
             await cancel_and_wait(self._sweep_task)
             await cancel_and_wait(self._limits_task)
             await self.accounts_view.stop()
+            for task in list(self._background_tasks):
+                await cancel_and_wait(task)
             self.waiting.stop()
             if self.login_path is not None:
                 await self.login_path.stop()
@@ -825,6 +833,25 @@ class CompanionDaemon:
 
     # -- starting a session ----------------------------------------------------------------------------------
 
+    async def _settle_accounts(self) -> None:
+        await asyncio.to_thread(self.accounts.clean_up)
+        await self._path_is_known()
+        # What was found without the person's PATH can have been an older program, or none.
+        self.accounts_view.changed()
+
+    def _background(self, work: Coroutine[Any, Any, None]) -> None:
+        """Runs beside everything else and ends with the daemon."""
+
+        async def guarded() -> None:
+            try:
+                await work
+            except Exception:
+                logger.exception("work in the background failed")
+
+        task = asyncio.create_task(guarded())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     async def _path_is_known(self) -> None:
         if self.login_path is not None:
             await self.login_path.ready()
@@ -861,20 +888,26 @@ class CompanionDaemon:
         return [folder] if folder.is_dir() else []
 
     def _taken_over(self, session_id: str, handed_over: Optional[HandedOver]) -> dict[str, Any]:
-        """How a session starts that another one was handed over to: from the copy of its conversation, and with the
-        files that were sent to it."""
+        """How a session starts that another one was handed over to: from the copy of its conversation."""
         if handed_over is None:
             return {}
-        more: dict[str, Any] = {"more_dirs": self._files_sent_to(handed_over.origin)}
+        more: dict[str, Any] = {"origin": handed_over.origin}
         if handed_over.copy is not None:
             more.update(resume=str(self.handovers.keep_as(handed_over.copy, session_id)), fork=True)
         return more
 
-    async def _start_claude(self, session_id: str, account: AgentAccount, *, cwd: Optional[str], **more: Any) -> None:
-        """Every start of a Claude session, new or resumed. Raises AccountUnusable when its account cannot be used."""
+    async def _start_claude(
+        self, session_id: str, account: AgentAccount, *, cwd: Optional[str], origin: Optional[str] = None, **more: Any
+    ) -> None:
+        """Every start of a Claude session, new or resumed. Raises AccountUnusable when its account cannot be used.
+        `origin` is the session it goes on from."""
         await self._path_is_known()
         await self.accounts.prepare(account)
-        start = await self.accounts.start(account, session_id, cwd)
+        line = await self.accounts.line_of(session_id, origin)
+        start = await self.accounts.start(account, session_id, cwd, line)
+        if len(line) > 1:
+            # The conversation it goes on with names the files that were sent to the sessions before it.
+            more["more_dirs"] = [folder for before in line[1:] for folder in self._files_sent_to(before)]
         try:
             await self.sdk_adapter.connect(
                 session_id,
@@ -887,6 +920,8 @@ class CompanionDaemon:
                 account=_account_fields(account),
                 **more,
             )
+            if account.kind == FOLDER:
+                self._background(self._look_at_company_again(session_id, account))
         finally:
             if start.tools_file is not None:
                 # Claude Code reads it while it starts, and it can hold keys.
@@ -918,6 +953,19 @@ class CompanionDaemon:
             fork=begins_from is not None,
         )
         return self.codex_adapter
+
+    async def _look_at_company_again(self, session_id: str, account: AgentAccount) -> None:
+        """A company can have conversations deleted sooner than it did at the last start, and Claude Code only hears of it
+        now. What it runs then on this account would delete those of the others."""
+        await asyncio.sleep(COMPANY_LOOK_SECONDS)
+        refusal = await self.accounts.still_keeps(account)
+        if refusal is None:
+            return
+        logger.warning("the company of account %s keeps conversations for a shorter time now; its session is stopped", account.id)
+        await self.sdk_adapter.come_to_rest(session_id, STOPPING_SECONDS)
+        await self.sdk_adapter.let_go_if_idle(session_id)
+        await self.tell_of_session(self._active_ws, session_id, "error", message=str(refusal), code=refusal.code)
+        self.accounts_view.changed()
 
     async def _start_codex(self, session_id: str, account: AgentAccount, **how: Any) -> None:
         """Every start of a Codex session, new or resumed. Raises AccountUnusable when its account cannot be used."""
@@ -1051,6 +1099,24 @@ class CompanionDaemon:
                 return resumed
             return self._adapter_for(session_id)
 
+    async def _end_resting_session(self, ws: "websockets.WebSocketClientProtocol", session_id: str) -> bool:
+        """Ends a session of ours that has no process, without starting one for it. That would only cost time, and one that
+        cannot be taken up any more could never be ended. False for any other session."""
+        # After a start that is under way: it would bring back what was ended meanwhile.
+        async with self._resume_locks.setdefault(session_id, asyncio.Lock()):
+            adapter = self._adapter_for(session_id, include_observed=False)
+            if adapter is not None and adapter.is_active(session_id):
+                return False
+            async with self._session_registry_lock:
+                saved = await asyncio.to_thread(session_registry.get_session, session_id, self.session_registry_path)
+                if saved is None or saved.status == "ended":
+                    return False
+                await asyncio.to_thread(session_registry.mark_session_ended, session_id, self.session_registry_path)
+        self._cannot_go_on.pop(session_id, None)
+        self.agent_limits.note_over(session_id)
+        await self.tell_of_session(ws, session_id, "session_ended", reason="disconnected")
+        return True
+
     async def _report_session_unavailable(self, ws: "websockets.WebSocketClientProtocol", session_id: str) -> None:
         """Tell the phone no adapter owns this session (e.g. after the computer rebooted mid-session), so a tap on
         "End session" or "Catch me up" does not silently do nothing. Only for a phone that is looking now: kept by the
@@ -1154,6 +1220,8 @@ class CompanionDaemon:
             return
         if kind == "end_session":
             await self.login_gate.forget(ws, session_id)
+            if await self._end_resting_session(ws, session_id):
+                return
         folder = await self._folder_of_a_resting_session(kind, session_id)
         adapter = folder if folder is not None else await self._resolve_session_adapter(kind, session_id)
         if adapter is None:
@@ -1359,13 +1427,12 @@ class CompanionDaemon:
             # One that was handed over begins with the conversation it was given, until it has one of its own.
             copy = self.handovers.copy_of(session_id)
             resume = {"resume": str(copy), "fork": True} if copy is not None else {}
-        if saved is not None and saved.origin is not None:
-            resume["more_dirs"] = self._files_sent_to(saved.origin)
         try:
             await self._start_claude(
                 session_id,
                 account,
                 cwd=cwd,
+                origin=saved.origin if saved is not None else None,
                 **resume,
                 model=saved.model if saved is not None else None,
                 permission_mode=saved.permission_mode if saved is not None else None,
@@ -1429,6 +1496,8 @@ class CompanionDaemon:
             return None
         except Exception:
             logger.exception("failed to resume Codex session %r", session_id)
+            # The conversation is there: reported as lost, it would be given up for a moment's trouble.
+            self._cannot_go_on[session_id] = AccountUnusable("Codex could not go on just now. Try again in a moment.")
             return None
         async with self._session_registry_lock:
             await asyncio.to_thread(
@@ -1664,13 +1733,20 @@ class CompanionDaemon:
             logger.exception("could not find out which account session %r runs on", session_id)
             return None
 
-    async def account_for_overview(self, session_id: Any) -> AgentAccount:
-        """Whose the notes of a session are. The usual account for one this computer does not know."""
-        account = None
-        if isinstance(session_id, str) and session_id:
-            with contextlib.suppress(sqlite3.Error, OSError):
-                account = await self.accounts.of_session(session_id)
-        return account if account is not None and account.agent == CLAUDE else self.accounts.usual(CLAUDE)
+    async def account_for_overview(self, session_id: Any) -> Optional[AgentAccount]:
+        """Who may be given the notes of a session for the written overview. None when nobody may: its account was removed,
+        or its login is another than the chat's now. The usual account for a Codex session, whose notes Claude writes
+        up as well, and for notes that do not say whose they are, as from an older phone."""
+        if not isinstance(session_id, str) or not session_id:
+            return self.accounts.usual(CLAUDE)
+        try:
+            account = await self.accounts.of_session(session_id)
+            if account is None or not await self.login_gate.may_read(session_id):
+                return None
+        except (sqlite3.Error, OSError):
+            logger.exception("could not find out whose session %r is", session_id)
+            return None
+        return account if account.agent == CLAUDE else self.accounts.usual(CLAUDE)
 
     def _secret_values(self) -> tuple[str, ...]:
         """The secrets to take out of what is forwarded: any session's output can quote one of them."""

@@ -275,6 +275,7 @@ class CodexAdapter(OwnSessions):
             raise ValueError(f"session already connected: {session_id}")
 
         from openai_codex import ApprovalMode
+        from openai_codex.errors import InvalidRequestError
 
         client = self.client_for(env, key_in_memory=bool(api_key))
         _give_own_threads(client)
@@ -290,10 +291,9 @@ class CodexAdapter(OwnSessions):
             else:
                 try:
                     thread = await (client.thread_fork if fork else client.thread_resume)(thread_id, **how)
-                except Exception as exc:
-                    if _engine_is_gone(exc):
-                        raise
-                    logger.warning("Codex did not take up thread of session %s: %s", session_id, type(exc).__name__)
+                except InvalidRequestError as exc:
+                    # How Codex says that it does not have it. Any other error is a trouble of the moment.
+                    logger.warning("Codex did not take up thread of session %s: %s", session_id, exc)
                     raise CodexThreadGone(session_id) from exc
         except Exception:
             await client.close()

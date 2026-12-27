@@ -220,3 +220,23 @@ def test_a_relative_configured_path_is_resolved_from_the_sessions_folder(tmp_pat
 )
 def test_only_a_process_that_ran_and_exited_counts_as_exited(error, exited):
     assert exited_before_answering(error) is exited
+
+
+def test_a_byte_that_is_no_text_does_not_end_the_reading_of_what_the_cli_says():
+    """The SDK reads it through this class. After an error it would stop, and the CLI hangs once the pipe is full."""
+    import inspect
+
+    import anyio
+    from claude_agent_sdk._internal.transport import subprocess_cli
+
+    assert "TextReceiveStream(self._process.stderr)" in inspect.getsource(subprocess_cli)
+
+    async def read():
+        send, receive = anyio.create_memory_object_stream(2)
+        await send.send(b"gr\xfc\xdfe\n")
+        await send.send(b"and on\n")
+        text = subprocess_cli.TextReceiveStream(receive)
+        return [await text.receive(), await text.receive()]
+
+    first, second = anyio.run(read)
+    assert first.startswith("gr") and second == "and on\n"

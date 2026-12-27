@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from companion import session_registry as registry
 from companion.session_registry import (
     ensure_table_columns,
     get_session,
@@ -289,3 +290,18 @@ def test_recording_a_message_for_an_unknown_session_is_a_no_op(tmp_path):
 
     assert get_session("nope", path) is None
     assert get_session("s1", path).has_messages is False
+
+
+def test_an_older_companion_does_not_take_an_unused_codex_session_for_a_claude_one(tmp_path):
+    """It starts one with `has_messages` 0 anew, as Claude and without the sandbox."""
+    path = str(tmp_path / "r.db")
+    registry.upsert_session(
+        "s1", cwd="/x", model=None, permission_mode=None, agent="codex", sandbox="read_only", has_messages=False, path=path
+    )
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT has_messages FROM sessions").fetchall() == [(None,)]
+    assert registry.get_session("s1", path).has_messages is False
+    registry.upsert_session("s1", cwd="/x", model="m", permission_mode=None, path=path)
+    assert registry.get_session("s1", path).has_messages is False
+    registry.mark_session_has_messages("s1", path)
+    assert registry.get_session("s1", path).has_messages is True

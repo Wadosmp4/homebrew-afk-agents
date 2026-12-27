@@ -5,6 +5,7 @@ still exits 0, and a real start with an option the CLI does not know ends the pr
 """
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -15,9 +16,15 @@ from pathlib import Path
 from typing import Optional
 
 import claude_agent_sdk
+from anyio.streams.text import TextReceiveStream
 from claude_agent_sdk import CLIConnectionError, ProcessError
+from claude_agent_sdk._internal.transport import subprocess_cli
 
 logger = logging.getLogger(__name__)
+
+# The SDK stops reading what the CLI writes beside its answers at the first byte that is not UTF-8, as a wrapper script can
+# print one. The pipe then fills up and the CLI hangs in the middle of its work.
+subprocess_cli.TextReceiveStream = functools.partial(TextReceiveStream, errors="replace")
 
 # The CLI bundled with claude-agent-sdk 0.2.134, the release the Homebrew formula pins. Older ones may not know the
 # option.

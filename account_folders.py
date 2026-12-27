@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import shutil
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,7 +40,7 @@ _SKILLS_OF_THE_ACCOUNT = frozenset({"synced"})
 # What Claude Code deletes conversations after when nothing else is set.
 DEFAULT_KEPT_DAYS = 30
 # A company's settings, as Claude Code keeps them beside the login they came with.
-_COMPANY_SETTINGS = "remote-settings.json"
+COMPANY_SETTINGS = "remote-settings.json"
 
 TOOLS_PREFIX = "afk-tools-"
 
@@ -71,7 +72,8 @@ def plugins_dir() -> str:
 @dataclass(frozen=True)
 class FolderProblem:
     """Why sessions cannot run in this folder: `own_settings` or `own_conversations` (something real lies where a link
-    has to be), or `deletes_sooner` (its conversations would go after `days`)."""
+    has to be), `is_link` (the folder itself), `deletes_sooner` (its conversations would go after `days`), or
+    `settings_unreadable` (so nobody knows after how many the others may)."""
 
     kind: str
     path: Optional[str] = None
@@ -81,6 +83,8 @@ class FolderProblem:
 def prepare(account: AgentAccount) -> None:
     """Makes the folder and brings its links up to date. Called before every start, as skills and settings come and go."""
     folder = _folder(account)
+    if os.path.islink(folder):
+        return  # `problem` says so. What it leads to can be the usual folder, whose links would then be replaced.
     private_files.make_folder(folder)
     os.chmod(folder, 0o700)
     usual = usual_dir(account.agent)
@@ -103,6 +107,8 @@ def share_conversations(account: AgentAccount) -> None:
 def problem(account: AgentAccount) -> Optional[FolderProblem]:
     """What stands against running sessions here, as it is now. None when nothing does."""
     folder = _folder(account)
+    if os.path.islink(folder):
+        return FolderProblem("is_link", folder)
     settings = os.path.join(folder, _SET_UP[account.agent][0])
     if os.path.lexists(settings) and not os.path.islink(settings):
         return FolderProblem("own_settings", settings)
@@ -111,24 +117,46 @@ def problem(account: AgentAccount) -> Optional[FolderProblem]:
         if os.path.isdir(path) and not os.path.islink(path) and _has_files(path):
             return FolderProblem("own_conversations", path)
     if account.agent != CODEX:
-        days = _kept_days(folder)
-        if days < usual_kept_days():
+        days, usual = _kept_days(folder), usual_kept_days()
+        if days is None or usual is None:
+            return FolderProblem("settings_unreadable")
+        if days < usual:
             return FolderProblem("deletes_sooner", days=days)
     return None
 
 
-def usual_kept_days() -> int:
-    """After how many days Claude Code deletes conversations in its usual folder."""
+def usual_kept_days() -> Optional[int]:
+    """After how many days Claude Code deletes conversations in its usual folder. None when its settings are there and
+    cannot be read: what is taken for the answer is passed on at each start, and conversations are deleted by it."""
     return _kept_days(usual_dir("claude_code"))
 
 
-def _kept_days(folder: str) -> int:
+def _kept_days(folder: str) -> Optional[int]:
     """A company's setting wins over the person's. One that is not a number is ignored by Claude Code as well."""
-    for name in (_COMPANY_SETTINGS, "settings.json"):
-        days = _read_json(os.path.join(folder, name)).get("cleanupPeriodDays")
+    for name in (COMPANY_SETTINGS, "settings.json"):
+        settings = _settings_of(os.path.join(folder, name))
+        if settings is None:
+            return None
+        days = settings.get("cleanupPeriodDays")
         if isinstance(days, int) and not isinstance(days, bool) and days >= 0:
             return days
     return DEFAULT_KEPT_DAYS
+
+
+def _settings_of(path: str) -> Optional[dict[str, Any]]:
+    """None when they are there and cannot be read. Looked at twice: an editor can be in the middle of saving them."""
+    for wait in (0.2, None):
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                return _dict(json.load(f))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            if wait is None:
+                logger.warning("could not read %s (%s)", os.path.basename(path), type(exc).__name__)
+                return None
+            time.sleep(wait)
+    return None
 
 
 # -- the person's own tools ------------------------------------------------------------------------------------------
@@ -148,11 +176,25 @@ def write_tools(account: AgentAccount, session_id: str, cwd: Optional[str]) -> O
 
 
 def remove_tools(account: AgentAccount, session_id: Optional[str] = None) -> None:
-    """Those of one session, or of all when the account is removed or the companion starts."""
+    """Those of one session, or of all: when the account is removed, and when the companion starts."""
     folder = Path(_folder(account))
     files = [Path(_tools_file(account, session_id))] if session_id else list(folder.glob(f"{TOOLS_PREFIX}*.json"))
     for file in files:
         file.unlink(missing_ok=True)
+
+
+def forget_person(account: AgentAccount) -> None:
+    """After an account was removed: what in its folder still says whose it was, or can open something. The folder itself
+    stays, with links and what Claude Code keeps for itself."""
+    folder = _folder(account)
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        return
+    remove_tools(account)
+    for file in Path(folder).glob(".claude.json*"):
+        file.unlink(missing_ok=True)
+    backups = os.path.join(folder, "backups")
+    if os.path.isdir(backups) and not os.path.islink(backups):
+        shutil.rmtree(backups, ignore_errors=True)
 
 
 def _own_servers(cwd: Optional[str]) -> dict[str, Any]:

@@ -65,3 +65,27 @@ def test_every_session_is_told_so_whichever_accounts_there_are(accounts):
         # An absolute path takes a second leading slash in a rule.
         assert f"Read(/{accounts}/*/{name})" in rules and f"Edit(/{accounts}/*/{name})" in rules
     assert "Bash(*afk-agents/accounts/*.credentials.json*)" in rules
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat ~/.claude/.credentials.json",
+        "cat ~/.codex/auth.json",
+        "grep -r token ~/.afk-agents",
+        'cat "$CLAUDE_CONFIG_DIR/.claude.json"',
+        "cat $CLAUDE_CONFIG_DIR/.c*",
+        "cat ${CODEX_HOME}/auth.json",
+    ],
+)
+def test_a_session_on_one_account_does_not_read_the_login_of_another(accounts, command):
+    assert secrets_guard.touches_secrets("Bash", {"command": command})
+
+
+def test_the_usual_logins_are_out_of_reach_too(accounts):
+    for path in ("~/.claude/.credentials.json", "~/.codex/auth.json"):
+        assert secrets_guard.touches_secrets("Read", {"file_path": path})
+        assert f"Read(/{os.path.expanduser(path)})" in secrets_guard.deny_rules()
+    assert secrets_guard.touches_secrets("Grep", {"path": os.path.dirname(accounts), "pattern": "token"})
+    for fine in ("cat ~/.claude/settings.json", "ls ~/.claude", "echo $CLAUDE_CONFIG_DIR", "ls ~/.codex"):
+        assert not secrets_guard.touches_secrets("Bash", {"command": fine}), fine

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from . import private_files
-from .login_identity import OTHER_LOGIN_KEYS, Login
+from .login_identity import OTHER_LOGIN_KEYS, OTHER_SERVICE_KEYS, Login
 from .session_registry import DEFAULT_SESSION_REGISTRY_PATH
 
 CLAUDE = "claude_code"
@@ -74,7 +74,7 @@ class AgentAccount:
             return {}
         if self.agent == CODEX:
             return {"CODEX_HOME": self.folder, "OPENAI_API_KEY": "", "CODEX_API_KEY": ""}
-        env = {"CLAUDE_CONFIG_DIR": self.folder, **{key: "" for key in OTHER_LOGIN_KEYS}}
+        env = {"CLAUDE_CONFIG_DIR": self.folder, **{key: "" for key in (*OTHER_LOGIN_KEYS, *OTHER_SERVICE_KEYS)}}
         if usual_plugins is not None:
             env["CLAUDE_CODE_PLUGIN_CACHE_DIR"] = usual_plugins
         return env
@@ -139,8 +139,13 @@ class AccountStore:
         """Forgets the account but not whose it was: added again, its old sessions go on. Twice is once."""
         agent, number = self._key(account_id)
         with self._db() as conn:
+            row = conn.execute("SELECT login FROM agent_accounts WHERE agent = ? AND number = ?", (agent, number)).fetchone()
+            login = Login.from_json(row[0]) if row is not None else None
+            # Enough to know it again, and nothing that says who it is.
+            kept = Login(login.account_id, login.organization_id).to_json() if login is not None else None
             conn.execute(
-                "UPDATE agent_accounts SET removed = 1, name = '' WHERE agent = ? AND number = ?", (agent, number)
+                "UPDATE agent_accounts SET removed = 1, name = '', login = ? WHERE agent = ? AND number = ?",
+                (kept, agent, number),
             )
             conn.execute("DELETE FROM agent_account_choices WHERE account_id = ?", (account_id,))
 

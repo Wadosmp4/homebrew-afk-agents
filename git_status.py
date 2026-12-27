@@ -801,13 +801,25 @@ def main_checkout(cwd: str) -> Optional[str]:
     """The folder of the repository `cwd` belongs to: for a worktree the one it was made from, for a subfolder the top
     one. `cwd` itself outside a repository. None when git says something this does not know, as for a submodule."""
     try:
-        result = _run_git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        # Relative to `cwd`: a git older than 2.31 does not know how to answer with a full path.
+        result = _run_git(cwd, "rev-parse", "--git-common-dir")
     except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
-        return cwd if "not a git repository" in result.stderr else None
-    folder, name = os.path.split(result.stdout.strip())
+        return cwd if not _is_in_git_folder(cwd) else None
+    folder, name = os.path.split(os.path.normpath(os.path.join(cwd, result.stdout.strip())))
     return folder if name == ".git" else None
+
+
+def _is_in_git_folder(cwd: str) -> bool:
+    """Looked up on the disk, because git says it in the person's language."""
+    here = os.path.abspath(cwd)
+    while not os.path.lexists(os.path.join(here, ".git")):
+        parent = os.path.dirname(here)
+        if parent == here:
+            return False
+        here = parent
+    return True
 
 
 def _git_dir(cwd: str) -> Optional[str]:

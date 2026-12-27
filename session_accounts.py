@@ -20,6 +20,7 @@ from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, project_key_fo
 
 from . import account_folders, account_state, history, login_identity, session_registry
 from .account_state import AccountChecks, AccountState
+from .agent_usage import ask_claude
 from .codex_questions import quiet_codex, who_is_signed_in
 from .agent_accounts import (
     CLAUDE,
@@ -111,7 +112,9 @@ class SessionAccounts:
         self._ctx = ctx
         self.store = AccountStore(ctx.session_registry_path)
         self.checks = checks or AccountChecks(
-            cli_path=lambda: ctx.config.cli_path, base_env=lambda: ctx.config.cli_env
+            cli_path=lambda: ctx.config.cli_path,
+            base_env=lambda: ctx.config.cli_env,
+            path_known=getattr(ctx, "_path_is_known", None),
         )
         self._states: dict[str, tuple[float, AccountState]] = {}
         self._first_looks: dict[str, asyncio.Lock] = {}
@@ -256,7 +259,7 @@ class SessionAccounts:
                     login, plan = await who_is_signed_in(quiet)
         except Exception as exc:
             logger.info("could not start codex to ask who is signed in (%s)", type(exc).__name__)
-            login, plan = None, None
+            return None, None  # and asked again the next time
         self._codex_logins[account.id] = (state, login, plan)
         return login, plan
 
@@ -267,10 +270,8 @@ class SessionAccounts:
         if not fresh and known is not None and monotonic() - known[0] < STATE_SECONDS:
             return known[1]
         state = await self.checks.look(account)
-        if account.agent == CODEX and state.usable and state.plan is None:
-            login, plan = await self._codex_login(account)
-            other = account.used and account.login is not None and login is not None and not account.login.same_as(login)
-            state = replace(state, status=account_state.OTHER_LOGIN if other else state.status, login=login, plan=plan)
+        if account.agent == CODEX and state.usable:
+            state = await self._codex_state(account, state)
         self._states.pop(account.id, None)
         twin = await asyncio.to_thread(self._twin, account, state) if state.usable and not account.used else None
         if twin is not None:
@@ -291,6 +292,18 @@ class SessionAccounts:
             return await self.checks.look_at_own_codex()
         login = await asyncio.to_thread(self.login, account)
         return AccountState(account_state.SIGNED_IN, login) if login is not None else await self.checks.look_at_own_claude()
+
+    async def _codex_state(self, account: AgentAccount, state: AccountState) -> AccountState:
+        """Codex's own word on whether somebody is signed in, with who that is. A conversation of one account does not go to
+        another, or to the organization of a key, without the person's word."""
+        belongs = account.login if account.used else None
+        if state.plan == account_state.API_KEY_PLAN:
+            return replace(state, status=account_state.OTHER_LOGIN) if belongs is not None else state
+        login, plan = await self._codex_login(account)
+        if login is None and belongs is not None:
+            return AccountState(account_state.UNKNOWN)
+        other = belongs is not None and login is not None and not belongs.same_as(login)
+        return replace(state, status=account_state.OTHER_LOGIN if other else state.status, login=login, plan=plan)
 
     async def note_refused(self, account: AgentAccount) -> None:
         """The service no longer takes this account's sign-in, whatever its program says. It counts as signed out until
@@ -356,8 +369,10 @@ class SessionAccounts:
                 account_state.FOLDER,
             )
 
-    async def start(self, account: AgentAccount, session_id: str, cwd: Optional[str]) -> SessionStart:
-        """Everything for one start of a Claude session. `prepare` has been called."""
+    async def start(
+        self, account: AgentAccount, session_id: str, cwd: Optional[str], line: Optional[list[str]] = None
+    ) -> SessionStart:
+        """Everything for one start of a Claude session. `prepare` has been called. `line` is what `line_of` says of it."""
         run = await self.run(account)
         if account.kind != FOLDER:
             return SessionStart(account, run, run.settings())
@@ -368,9 +383,19 @@ class SessionAccounts:
             # Through the account's link Claude Code would take the project's memory for somebody else's folder and ask
             # on the phone before each look at it and each change.
             run.settings(**({} if memory is None else {"autoMemoryDirectory": memory})),
-            _own_conversation_rules(account, cwd),
+            _own_conversation_rules(account, cwd, line or [session_id]),
             await asyncio.to_thread(account_folders.write_tools, account, session_id, cwd),
         )
+
+    async def line_of(self, session_id: str, origin: Optional[str]) -> list[str]:
+        """This session and those it goes on from, back to the first."""
+        line = [session_id]
+        async with self._ctx._session_registry_lock:
+            while origin is not None and origin not in line:
+                line.append(origin)
+                row = await asyncio.to_thread(session_registry.get_session, origin, self._ctx.session_registry_path)
+                origin = row.origin if row is not None else None
+        return line
 
     async def make_folder(self, account: AgentAccount) -> None:
         await asyncio.to_thread(account_folders.prepare, account)
@@ -388,8 +413,13 @@ class SessionAccounts:
         if not await self.checks.sign_out(account):
             return False
         await asyncio.to_thread(self.store.remove, account.id)
-        await asyncio.to_thread(account_folders.remove_tools, account)
+        await asyncio.to_thread(account_folders.forget_person, account)
         return True
+
+    def clean_up(self) -> None:
+        """At a start of the companion: what a session needed whose start the last run did not finish."""
+        for account in self.store.added(CLAUDE):
+            account_folders.remove_tools(account)
 
     async def open_sessions(self, account: AgentAccount) -> list[str]:
         """Its sessions that have a process now."""
@@ -435,17 +465,43 @@ class SessionAccounts:
         them in the folder. They can say to delete conversations early, which has to be known before it is given the
         shared ones."""
         try:
-            async with self.quiet_client(account):
+            async with self.quiet_client(account) as claude:
                 state = await self.state(account)
-                if state.plan in _COMPANY_PLANS:
-                    await _wait_for(Path(account.folder or "") / "remote-settings.json", COMPANY_SETTINGS_SECONDS)
+                known = state.plan not in _COMPANY_PLANS or await self._has_company_settings(account, claude)
         except Exception as exc:
             logger.warning("claude did not start for %s (%s)", account.id, type(exc).__name__)
             raise AccountUnusable(
                 f"Claude Code could not be started for \u201c{account.name}\u201d. Try again in a moment."
             ) from None
+        if not known:
+            raise AccountUnusable(
+                f"It is not known yet how long the company of “{account.name}” keeps conversations, because Claude "
+                "Code could not be reached. Try again in a moment."
+            )
         self.forget_state(account.id)
         await asyncio.to_thread(self.store.note_looked_at, account.id)
+
+    async def _has_company_settings(self, account: AgentAccount, claude: Any) -> bool:
+        """Whether the company's settings are there, or it has none. Claude Code says neither: without an answer of the
+        service to something else, a slow connection would look like a company without any."""
+        file = Path(account.folder or "") / account_folders.COMPANY_SETTINGS
+        if await _wait_for(file, COMPANY_SETTINGS_SECONDS):
+            return True
+        if await ask_claude(claude) is None:
+            return False
+        return await _wait_for(file, COMPANY_SETTINGS_SECONDS) or True
+
+    async def still_keeps(self, account: AgentAccount) -> Optional[AccountUnusable]:
+        """Asked a moment after a start, when Claude Code has fetched the settings of the account's company anew: why this
+        account must not go on, None when it may."""
+        if account.kind != FOLDER or account.agent != CLAUDE:
+            return None
+        problem = await asyncio.to_thread(account_folders.problem, account)
+        if problem is None or problem.kind != "deletes_sooner":
+            return None
+        self.forget_state(account.id)
+        state = AccountState(account_state.FOLDER, problem=problem)
+        return AccountUnusable(account_state.why_not(account, state) or "", account_state.FOLDER)
 
     @contextlib.asynccontextmanager
     async def quiet_client(self, account: AgentAccount) -> AsyncIterator[Any]:
@@ -488,21 +544,26 @@ def _state_of_file(path: str) -> Optional[tuple[int, int]]:
     return stat.st_mtime_ns, stat.st_size
 
 
-async def _wait_for(path: Path, seconds: float) -> None:
+async def _wait_for(path: Path, seconds: float) -> bool:
     deadline = monotonic() + seconds
-    while not path.exists() and monotonic() < deadline:
+    while not path.exists():
+        if monotonic() >= deadline:
+            return False
         await asyncio.sleep(0.1)
+    return True
 
 
-def _own_conversation_rules(account: AgentAccount, cwd: Optional[str]) -> tuple[str, ...]:
+def _own_conversation_rules(account: AgentAccount, cwd: Optional[str], session_ids: list[str]) -> tuple[str, ...]:
     """Lets a session read what it filed beside its own conversation, as one on the computer's login may: a long result
-    is kept there, and Claude opens it again. Only the folder of this project, by both of its paths."""
+    is kept there, and Claude opens it again. Of these sessions only, itself and those it goes on from: the other
+    conversations of the project can be another company's."""
     if not cwd or account.folder is None:
         return ()
     key = project_key_for_directory(cwd)
+    # By both of its paths.
     places = (
         os.path.join(account.folder, "projects", key),
         os.path.join(os.path.realpath(account_folders.usual_dir(CLAUDE)), "projects", key),
     )
     # An absolute path takes a second leading slash in a rule.
-    return tuple(f"Read(/{place}/**)" for place in places)
+    return tuple(f"Read(/{place}/{session_id}/**)" for place in places for session_id in session_ids)

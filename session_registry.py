@@ -21,7 +21,7 @@ DEFAULT_SESSION_REGISTRY_PATH = os.path.expanduser("~/.config/afk-agents/session
 # unpacking.
 _COLUMNS = (
     "session_id, cwd, model, permission_mode, status, created_at, updated_at, has_messages, login, account, agent, "
-    "sandbox, thread_id, origin"
+    "sandbox, thread_id, origin, unused"
 )
 
 
@@ -95,6 +95,9 @@ def _connect(path: str) -> sqlite3.Connection:
             "sandbox": "TEXT",
             "thread_id": "TEXT",
             "origin": "TEXT",
+            # A Codex session nobody has written to. An older companion takes one with `has_messages` 0 for a Claude session
+            # to start anew, without its sandbox, so for Codex that column stays empty.
+            "unused": "INTEGER",
         },
     )
     return conn
@@ -103,7 +106,7 @@ def _connect(path: str) -> sqlite3.Connection:
 def _row_to_record(row: tuple) -> SessionRecord:
     (
         session_id, cwd, model, permission_mode, status, created_at, updated_at, has_messages, login, account, agent,
-        sandbox, thread_id, origin,
+        sandbox, thread_id, origin, unused,
     ) = row
     return SessionRecord(
         session_id=session_id,
@@ -113,7 +116,7 @@ def _row_to_record(row: tuple) -> SessionRecord:
         status=status,
         created_at=created_at,
         updated_at=updated_at,
-        has_messages=None if has_messages is None else bool(has_messages),
+        has_messages=False if unused else None if has_messages is None else bool(has_messages),
         login=login,
         account=account,
         agent=agent or "claude_code",
@@ -144,6 +147,7 @@ def upsert_session(
     `has_messages` on, is kept."""
     path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
     now = datetime.now(timezone.utc).isoformat()
+    unused = agent == "codex" and has_messages is False
     # `with conn:` only commits or rolls back; contextlib.closing is what releases the connection.
     with contextlib.closing(_connect(path)) as conn, conn:
         existing = conn.execute("SELECT created_at FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
@@ -159,7 +163,7 @@ def upsert_session(
         conn.execute(
             f"""
             INSERT INTO sessions ({_COLUMNS}{extra_columns})
-            VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?{extra_values})
+            VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{extra_values})
             ON CONFLICT(session_id) DO UPDATE SET
                 cwd = excluded.cwd,
                 model = excluded.model,
@@ -172,7 +176,8 @@ def upsert_session(
                 agent = COALESCE(excluded.agent, sessions.agent),
                 sandbox = COALESCE(excluded.sandbox, sessions.sandbox),
                 thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
-                origin = COALESCE(excluded.origin, sessions.origin)
+                origin = COALESCE(excluded.origin, sessions.origin),
+                unused = COALESCE(excluded.unused, sessions.unused)
             """,
             (
                 session_id,
@@ -181,13 +186,14 @@ def upsert_session(
                 permission_mode,
                 created_at,
                 now,
-                None if has_messages is None else int(has_messages),
+                None if has_messages is None or unused else int(has_messages),
                 login,
                 account,
                 agent,
                 sandbox,
                 thread_id,
                 origin,
+                1 if unused else None,
             ),
         )
 
@@ -219,7 +225,7 @@ def mark_session_has_messages(session_id: str, path: Optional[str] = None) -> No
     """Records that the user has sent this session something. No-op for an unknown session_id."""
     path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
     with contextlib.closing(_connect(path)) as conn, conn:
-        conn.execute("UPDATE sessions SET has_messages = 1 WHERE session_id = ?", (session_id,))
+        conn.execute("UPDATE sessions SET has_messages = 1, unused = NULL WHERE session_id = ?", (session_id,))
 
 
 def set_login(session_id: str, login: str, path: Optional[str] = None) -> None:

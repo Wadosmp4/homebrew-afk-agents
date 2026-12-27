@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Any, Awaitable, Optional
@@ -63,15 +64,23 @@ async def on_start_session(ctx, ws: "websockets.WebSocketClientProtocol", action
             # do: its path comes back with symlinks resolved.
             client_request_id=action.get("client_request_id"),
         )
-        if ACCOUNT_FIELD in action and action.get("cwd"):
-            await asyncio.to_thread(ctx.accounts.store.choose, os.path.realpath(action["cwd"]), agent, account.id)
     except Exception as exc:
-        # Not the action itself: it names the user's folders.
-        logger.exception("start_session failed for agent %r", agent)
+        # Not the action itself: it names the user's folders. Nor why an account cannot be used, which names addresses.
+        if isinstance(exc, AccountUnusable):
+            logger.warning("start_session refused for agent %r: %s", agent, exc.code)
+        else:
+            logger.exception("start_session failed for agent %r", agent)
         reason = await asyncio.to_thread(_start_failure_reason, exc, agent, action.get("cwd"))
         await _report_start_failed(
             ctx, ws, action, request_id, reason, code=exc.code if isinstance(exc, AccountUnusable) else None
         )
+        return
+    if ACCOUNT_FIELD in action and action.get("cwd"):
+        try:
+            await asyncio.to_thread(ctx.accounts.store.choose, os.path.realpath(action["cwd"]), agent, account.id)
+        except (sqlite3.Error, OSError):
+            # The session runs. Only the next one in this folder has to be told again.
+            logger.exception("could not remember the account chosen for a project")
 
 
 # Which account a session is to run on. A phone that knows accounts always sends it, with BY_PROJECT for a folder that was
@@ -290,26 +299,29 @@ async def handle_compose_digest(
 
 
 async def _overview(ctx, summaries: list[dict[str, Any]], api_client: Any) -> Optional[str]:
-    """One model call for each account, with the notes of its own sessions only, joined under the accounts' names. What
-    this computer knows nothing about (a session of another computer) goes with the usual account."""
+    """One model call for each account, with the notes of its own sessions only, joined under the accounts' names. A
+    session whose notes no account may be given now is left out."""
     if api_client is not None or not summaries:
         run = await ctx.accounts.run(ctx.accounts.usual(CLAUDE))
         return await digest.compose_cross_session_digest(summaries, api_client=api_client, **_no_switch(run))
     groups: dict[str, tuple[AgentAccount, list[dict[str, Any]]]] = {}
     for summary in summaries:
         account = await ctx.account_for_overview(summary.get("session_id"))
-        groups.setdefault(account.id, (account, []))[1].append(summary)
-    parts = []
-    for account, its in groups.values():
+        if account is not None:
+            groups.setdefault(account.id, (account, []))[1].append(summary)
+
+    async def write(account: AgentAccount, its: list[dict[str, Any]]) -> Optional[str]:
         try:
             await ctx.accounts.prepare(account)
         except AccountUnusable:
-            continue
+            return None
         run = await ctx.accounts.run(account)
         text = await digest.compose_cross_session_digest(its, **_no_switch(run))
-        if text is not None:
-            parts.append(text if len(groups) == 1 else f"{account.name}\n{text}")
-    return "\n\n".join(parts) or None
+        return text if text is None or len(groups) == 1 else f"{account.name}\n{text}"
+
+    # Side by side: the phone waits for all of it, and not much longer than one takes.
+    parts = await asyncio.gather(*(write(*group) for group in groups.values()))
+    return "\n\n".join(part for part in parts if part is not None) or None
 
 
 def _no_switch(run: ClaudeRun) -> dict[str, Any]:

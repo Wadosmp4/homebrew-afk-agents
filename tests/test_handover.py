@@ -444,8 +444,11 @@ async def test_a_new_chat_that_never_answered_leaves_no_card_waiting(phone, comp
         failed.is_error, failed.subtype = how == "failed", "error_during_execution" if how == "failed" else "success"
         computer.claudes[-1].push(failed)
         await phone.until("error" if how == "failed" else "waiting_for_input")
-    limits = computer.daemon.agent_limits
-    await _wait_until(lambda: not limits._tasks)
+    stops = computer.daemon.agent_limits.stops
+    settled = (lambda: stops.of_session(session_id).handed_to is None) if how == "ended" else (
+        lambda: stops.of_session(session_id).accepted
+    )
+    await _wait_until(settled)
     card = (await cards(computer))[session_id]
     assert card["stage"] == stage
     if how == "ended":
