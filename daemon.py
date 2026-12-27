@@ -477,6 +477,7 @@ class CompanionDaemon:
             for task in list(self._background_tasks):
                 await cancel_and_wait(task)
             await self.agent_limits.usage.stop()
+            await self.accounts.stop()
             self.waiting.stop()
             if self.login_path is not None:
                 await self.login_path.stop()

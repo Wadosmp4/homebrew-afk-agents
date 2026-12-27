@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -445,6 +446,88 @@ async def test_a_companion_that_stops_leaves_no_question_behind(phone, computer,
     await computer.stop()
     assert closed == ["claude"], "its program has been closed in order"
     await computer.start()
+
+
+@pytest.mark.asyncio
+async def test_each_account_is_looked_at_once_for_a_phone_that_opens_the_list(phone, computer, monkeypatch):  # noqa: F811
+    account = add(computer)
+    looks, look, go_on = [], AccountChecks.look, asyncio.Event()
+
+    async def slowly(self, looked_at):
+        looks.append(looked_at.id)
+        await go_on.wait()
+        return await look(self, looked_at)
+
+    monkeypatch.setattr(AccountChecks, "look", slowly)
+    monkeypatch.setattr(accounts_view, "AT_ONCE_SECONDS", 0.01)
+    accounts = computer.daemon.accounts
+    accounts.forget_state(account.id)
+    await phone.send_action({"kind": "list_agent_accounts", "usage": True})
+    await _wait_until(lambda: accounts._look_at.get(account.id) is not None and computer.daemon.accounts_view._lock.locked())
+    await asyncio.sleep(0.05)
+    assert looks == [account.id]
+    go_on.set()
+    entry = {}
+    while entry.get("checking_usage", True):
+        entry = next(e for e in (await phone.until("agent_accounts"))[-1]["data"]["accounts"] if e["id"] == account.id)
+    assert looks == [account.id] and entry["status"] == "signed_in"
+
+
+@pytest.mark.asyncio
+async def test_a_look_from_before_a_change_says_nothing_about_now(phone, computer, monkeypatch):  # noqa: F811
+    account, accounts = add(computer), computer.daemon.accounts
+    answers = []
+
+    async def look(self, looked_at):
+        answers.append(asyncio.get_running_loop().create_future())
+        return await answers[-1]
+
+    monkeypatch.setattr(AccountChecks, "look", look)
+    accounts.forget_state(account.id)
+    before = asyncio.create_task(accounts.state(account))
+    await _wait_until(lambda: len(answers) == 1)
+    accounts.forget_state(account.id)
+    after, also_after = asyncio.create_task(accounts.state(account)), asyncio.create_task(accounts.state(account))
+    await _wait_until(lambda: len(answers) == 2)
+    # Whoever gives up leaves the answer to the others.
+    also_after.cancel()
+    answers[1].set_result(AccountState(SIGNED_IN, plan="now"))
+    assert (await after).plan == "now"
+    answers[0].set_result(AccountState(SIGNED_IN, plan="before"))
+    assert (await before).plan == "before"
+    assert (await accounts.state(account)).plan == "now" and len(answers) == 2
+
+    # Asked for anew, it does not take the answer of a look that began before.
+    accounts.forget_state(account.id)
+    slow = asyncio.create_task(accounts.state(account))
+    await _wait_until(lambda: len(answers) == 3)
+    fresh = asyncio.create_task(accounts.state(account, fresh=True))
+    await _wait_until(lambda: len(answers) == 4)
+    await accounts.stop()
+    assert await asyncio.gather(slow, fresh, return_exceptions=True) and not accounts._looks and not accounts._look_at
+    assert slow.cancelled() and fresh.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_a_list_that_could_not_be_made_is_made_again(phone, computer, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(accounts_view, "TRY_AGAIN_SECONDS", 0.01)
+    view = computer.daemon.accounts_view
+    snapshot, failures = view.snapshot, [sqlite3.OperationalError("database is locked")] * 2
+
+    async def locked():
+        if failures:
+            raise failures.pop()
+        return await snapshot()
+
+    view._sent = None
+    monkeypatch.setattr(view, "snapshot", locked)
+    view.changed()
+    assert (await phone.until("agent_accounts"))[-1]["data"]["accounts"] and not failures
+
+    failures[:] = [sqlite3.OperationalError("database is locked")] * 100
+    view.changed()
+    await view._sending
+    assert len(failures) == 100 - accounts_view.TRIES, "one that stays locked is let be"
 
 
 @pytest.mark.asyncio

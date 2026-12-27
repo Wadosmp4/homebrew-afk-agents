@@ -1826,6 +1826,21 @@ async def test_looking_at_the_files_of_a_resting_session_starts_no_claude(restin
 
 
 @pytest.mark.asyncio
+async def test_a_phone_says_how_many_changes_it_wants_listed(resting_session):
+    daemon, folder, _clients = resting_session
+    subprocess.run(["git", "init", "-q", "-b", "main", str(folder)], check=True)
+    for i in range(6):
+        (folder / f"n{i}.txt").write_text("x\n")
+
+    asked = [{"limit": 2}, {}, {"limit": 0}, {"limit": -1}, {"limit": "2"}, {"limit": True}, {"limit": None}]
+    answers = [(await _run_together(daemon, {"kind": "git_status", **more}))[0]["data"] for more in asked]
+
+    assert [len(answer["added"]) for answer in answers] == [2, 6, 6, 6, 6, 6, 6]
+    assert answers[0]["truncated"] is True and answers[0]["total_changes"] == 6 and answers[0]["limit"] == 2
+    assert answers[1]["truncated"] is False
+
+
+@pytest.mark.asyncio
 async def test_saving_a_file_of_a_resting_session_keeps_its_checks(resting_session):
     daemon, folder, clients = resting_session
     (folder / "a.txt").write_text("old")

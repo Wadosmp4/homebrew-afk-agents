@@ -35,6 +35,10 @@ LOOK_EVERY_SECONDS = 3.0
 # How long the first list waits for what is used. Whatever needs no program to be started is there by then, and goes out with
 # it instead of as "being checked" for a blink.
 AT_ONCE_SECONDS = 0.15
+# After a list that could not be made, as when the database is locked. The one before it can still say that an account is being
+# asked, and nothing else would correct that.
+TRY_AGAIN_SECONDS = 1.0
+TRIES = 5
 
 
 class AccountsView:
@@ -93,12 +97,16 @@ class AccountsView:
             self.changed()
 
     async def _send_changes(self) -> None:
+        failed = 0
         while True:
             self._send_again = False
             ws = self._ctx._active_ws
             # Without a connection the phones ask when there is one again.
-            if ws is not None:
-                await self._send(ws, always=False)
+            if ws is not None and not await self._send(ws, always=False):
+                failed += 1
+                if failed < TRIES:
+                    await asyncio.sleep(TRY_AGAIN_SECONDS)
+                    continue
             if not self._send_again:
                 return
 
@@ -109,7 +117,8 @@ class AccountsView:
                 return
             await self._send(self._ctx._active_ws, always=False)
 
-    async def _send(self, ws: Any, *, always: bool, asking: Sequence[asyncio.Task] = ()) -> None:
+    async def _send(self, ws: Any, *, always: bool, asking: Sequence[asyncio.Task] = ()) -> bool:
+        """False when there was no list to send."""
         async with self._lock:
             if asking:
                 # With the lock held, so that no list goes out for each of those that answer meanwhile.
@@ -118,10 +127,10 @@ class AccountsView:
                 data = await self.snapshot()
             except (sqlite3.Error, OSError):
                 logger.exception("could not list the accounts")
-                return
+                return False
             text = json.dumps(data, sort_keys=True)
             if text == self._sent and not always:
-                return
+                return True
             self._sent = text
             event = {
                 "session_id": SESSION_ID,
@@ -136,6 +145,7 @@ class AccountsView:
             except websockets.ConnectionClosed:
                 # The phones ask again on the next connection.
                 logger.info("the connection was gone before the accounts could be sent")
+            return True
 
     async def note_plan(self, before: Optional[str]) -> None:
         """Called for every word of the relay about the plan. `before` is the tier until then, None when this is the

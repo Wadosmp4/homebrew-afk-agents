@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -116,6 +117,9 @@ class SessionAccounts:
             path_known=getattr(ctx, "_path_is_known", None),
         )
         self._states: dict[str, tuple[float, AccountState]] = {}
+        # The newest look under way at each account. It starts a program, so those who want to know at the same time share it.
+        self._look_at: dict[str, asyncio.Task] = {}
+        self._looks: set[asyncio.Task] = set()
         self._first_looks: dict[str, asyncio.Lock] = {}
         # Who each Codex account was last seen signed in as, with the state of its login file at that moment. Codex has to
         # be started to say it.
@@ -267,14 +271,40 @@ class SessionAccounts:
         known = self._states.get(account.id)
         if not fresh and known is not None and monotonic() - known[0] < STATE_SECONDS:
             return known[1]
+        look = None if fresh else self._look_at.get(account.id)
+        if look is None:
+            look = self._look_at[account.id] = asyncio.create_task(self._look(account))
+            self._looks.add(look)
+            look.add_done_callback(functools.partial(self._look_is_over, account.id))
+        # One who gives up does not take the answer from the others.
+        return await asyncio.shield(look)
+
+    def _look_is_over(self, account_id: str, look: asyncio.Task) -> None:
+        self._looks.discard(look)
+        if self._look_at.get(account_id) is look:
+            del self._look_at[account_id]
+        if not look.cancelled():
+            look.exception()  # told to whoever waited
+
+    async def stop(self) -> None:
+        looks = list(self._looks)
+        for look in looks:
+            look.cancel()
+        if looks:
+            await asyncio.wait(looks)
+
+    async def _look(self, account: AgentAccount) -> AccountState:
         state = await self.checks.look(account)
         if account.agent == CODEX and state.usable:
             state = await self._codex_state(account, state)
-        self._states.pop(account.id, None)
         twin = await asyncio.to_thread(self._twin, account, state) if state.usable and not account.used else None
+        # One that began before something changed says nothing about now.
+        is_newest = self._look_at.get(account.id) is asyncio.current_task()
+        if is_newest:
+            self._states.pop(account.id, None)
         if twin is not None:
             return replace(state, status=account_state.TWIN, twin=twin.name)
-        if state.usable:
+        if state.usable and is_newest:
             self._states[account.id] = (monotonic(), state)
         if state.usable and state.login is not None and state.login != account.login:
             await self._note_login(account, state.login)
@@ -312,6 +342,8 @@ class SessionAccounts:
 
     def forget_state(self, account_id: str) -> None:
         self._states.pop(account_id, None)
+        # What is being looked at was so before.
+        self._look_at.pop(account_id, None)
 
     async def refusal(self, account: Optional[AgentAccount]) -> Optional[AccountUnusable]:
         """Why nothing may run on this account now, None when it may. None for `account` is one that was removed."""
