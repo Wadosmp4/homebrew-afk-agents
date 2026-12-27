@@ -62,6 +62,8 @@ class AgentLimitCoordinator:
         self._told_over: set[str] = set()
         # Held so that work in progress is not garbage-collected before it is done.
         self._tasks: set[asyncio.Task] = set()
+        # The last of them for each session, while it is not done.
+        self._latest: dict[str, asyncio.Task] = {}
 
     # -- what the daemon tells -------------------------------------------------------------------------------------------
 
@@ -112,20 +114,20 @@ class AgentLimitCoordinator:
 
     def note_stopped(self, session_id: str, kind: str) -> None:
         """A turn of this session ended because of its account: LIMIT or SIGNED_OUT."""
-        self._spawn(self._note_stopped(session_id, kind))
+        self._spawn(self._note_stopped(session_id, kind), session_id)
 
     def note_answer(self, session_id: str) -> None:
         """The agent has answered in this session, so nothing stops it."""
-        self._spawn(self._note_answer(session_id))
+        self._spawn(self._note_answer(session_id), session_id)
 
     def note_turn_over(self, session_id: str) -> None:
         """A turn has ended, and not because of the account."""
-        self._spawn(self._ctx.handovers.note_turn_over(session_id))
+        self._spawn(self._ctx.handovers.note_turn_over(session_id), session_id)
 
     def note_over(self, session_id: str) -> None:
         """The person ended the session."""
-        self._spawn(self._forget_stop(session_id))
-        self._spawn(self._ctx.handovers.note_ended(session_id))
+        self._spawn(self._forget_stop(session_id), session_id)
+        self._spawn(self._ctx.handovers.note_ended(session_id), session_id)
 
     # -- what a phone answers ------------------------------------------------------------------------------------------------
 
@@ -478,13 +480,21 @@ class AgentLimitCoordinator:
             if session_id in adapter.discover_sessions():
                 adapter.emit_custom(session_id, type_, agent=self.agent_for_adapter(adapter), **data)
 
-    def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
-        task = asyncio.create_task(self._guard(work))
+    def _spawn(self, work: Coroutine[Any, Any, None], session_id: Optional[str] = None) -> None:
+        """What happens to one session is worked off in the order it happened: the answer before a limit, finished after it,
+        would take the stop for over."""
+        before = self._latest.get(session_id) if session_id is not None else None
+        task = asyncio.create_task(self._guard(work, before))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        if session_id is not None:
+            self._latest[session_id] = task
+            task.add_done_callback(lambda done: self._latest.pop(session_id) if self._latest.get(session_id) is done else None)
 
     @staticmethod
-    async def _guard(work: Coroutine[Any, Any, None]) -> None:
+    async def _guard(work: Coroutine[Any, Any, None], before: Optional[asyncio.Task]) -> None:
+        if before is not None:
+            await asyncio.wait({before})
         try:
             await work
         except Exception:

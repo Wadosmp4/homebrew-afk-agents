@@ -405,3 +405,22 @@ async def test_a_codex_session_is_offered_claude(phone, computer):  # noqa: F811
     limits.stops.note("c1", "limit", account.id, [])
     ways, card = await _ways(computer, "c1")
     assert card["agent"] == CODEX and ways == [("claude", "summary")] and card["resets_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_is_noted_slowly_does_not_undo_the_stop_after_it(phone, computer, monkeypatch):  # noqa: F811
+    session_id = (await _start(phone, "claude"))["session_id"]
+    limits = computer.daemon.agent_limits
+    noted = limits._note_answer
+
+    async def slowly(session_id):
+        await asyncio.sleep(0.3)
+        await noted(session_id)
+
+    monkeypatch.setattr(limits, "_note_answer", slowly)
+    await phone.say(session_id, "hello")
+    await phone.until("waiting_for_input")
+    await phone.say(session_id, "first LIMIT")
+    await phone.until("agent_limit_offer")
+    assert (await cards(computer))[session_id]["stage"] == "stopped"
+    assert limits._latest == {}

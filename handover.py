@@ -325,7 +325,7 @@ class Handovers:
             thread_id = source.thread_id
         if takes_all and copy is None and thread_id is None and not source.is_empty:
             raise _conversation_gone(source)
-        if not takes_all and not source.is_empty:
+        if not takes_all:
             first = await self.seed_message(source, stop)
         same = source.agent == target.agent
         try:
