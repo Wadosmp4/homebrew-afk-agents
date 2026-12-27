@@ -18,6 +18,7 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, TextBlock, query
@@ -317,7 +318,7 @@ async def generate_digest(
     api_client: Optional[Any] = None,
     env: Optional[dict[str, str]] = None,
     cli_path: Optional[str] = None,
-    kept_days: Optional[int] = None,
+    own_settings: Optional[Mapping[str, Any]] = None,
     use_cli: bool = True,
 ) -> Optional[str]:
     """Returns a short natural-language summary of transcript_events, or
@@ -347,7 +348,7 @@ async def generate_digest(
     try:
         # `env` names the session's account; without it the CLI subprocess falls back to its own keychain login, which
         # may be another one.
-        messages = query_fn(prompt=prompt, options=_cli_options(_SYSTEM_PROMPT, env, cli_path, kept_days))
+        messages = query_fn(prompt=prompt, options=_cli_options(_SYSTEM_PROMPT, env, cli_path, own_settings))
         text = await asyncio.wait_for(_first_text(messages, message_types_seen), timeout_seconds)
     except Exception:
         logger.exception("digest generation failed")
@@ -382,7 +383,7 @@ def _cli_options(
     system_prompt: str,
     env: Optional[dict[str, str]],
     cli_path: Optional[str] = None,
-    kept_days: Optional[int] = None,
+    own_settings: Optional[Mapping[str, Any]] = None,
 ) -> ClaudeAgentOptions:
     """A summary is one short answer: a fast model, no thinking, no tools, and no transcript left behind in the
     user's ~/.claude for every "Catch me up".
@@ -401,10 +402,8 @@ def _cli_options(
         thinking={"type": "disabled"},
         strict_mcp_config=True,
         cli_path=cli_path,
-        # `kept_days`: every start of Claude Code deletes what it finds too old (session_accounts.ClaudeRun).
-        settings=json.dumps(
-            {"disableAllHooks": True, **({} if kept_days is None else {"cleanupPeriodDays": kept_days})}
-        ),
+        # `own_settings`: what an added account needs at every start (session_accounts.ClaudeRun).
+        settings=json.dumps({**(own_settings or {}), "disableAllHooks": True}),
         extra_args={"no-session-persistence": None},
         # A plain dict, never None: ClaudeAgentOptions.env is merged into the subprocess env.
         env={
@@ -425,7 +424,7 @@ async def compose_cross_session_digest(
     api_client: Optional[Any] = None,
     env: Optional[dict[str, str]] = None,
     cli_path: Optional[str] = None,
-    kept_days: Optional[int] = None,
+    own_settings: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
     """Writes one short overview from every active session's notes. Same fail-closed-to-None contract and
     api_client-then-query_fn fallback as generate_digest."""
@@ -443,7 +442,7 @@ async def compose_cross_session_digest(
 
     query_fn = query_fn or query
     try:
-        messages = query_fn(prompt=prompt, options=_cli_options(_COMPOSE_SYSTEM_PROMPT, env, cli_path, kept_days))
+        messages = query_fn(prompt=prompt, options=_cli_options(_COMPOSE_SYSTEM_PROMPT, env, cli_path, own_settings))
         return await asyncio.wait_for(_first_text(messages), timeout_seconds) or None
     except Exception:
         logger.exception("cross-session digest composition failed")

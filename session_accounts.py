@@ -10,8 +10,8 @@ import contextlib
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
-from dataclasses import dataclass, replace
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic
 from typing import Any, Optional
@@ -36,7 +36,7 @@ from .agent_accounts import (
     AgentAccount,
     agent_of,
 )
-from .login_identity import OTHER_LOGIN_KEYS, Login
+from .login_identity import OTHER_LOGIN_KEYS, OTHER_SERVICE_KEYS, Login
 from .plan_state import PRO
 from .session_registry import SessionRecord
 
@@ -79,12 +79,11 @@ class ClaudeRun:
 
     cli_path: Optional[str]
     env: dict[str, str]
-    # After how many days the computer keeps conversations. Given to every start on an added account: settings that
-    # cannot be read for a moment would bring back Claude Code's own 30 days, and it deletes at a start.
-    kept_days: Optional[int] = None
+    # Given to every start on an added account, over the settings it shares with the computer (_settings_of_an_added).
+    own_settings: Mapping[str, Any] = field(default_factory=dict)
 
     def settings(self, **more: Any) -> Optional[str]:
-        values = {**({} if self.kept_days is None else {"cleanupPeriodDays": self.kept_days}), **more}
+        values = {**self.own_settings, **more}
         return json.dumps(values) if values else None
 
 
@@ -92,7 +91,7 @@ def digest_args(run: Optional[ClaudeRun]) -> dict[str, Any]:
     """`run` for digest.py. With None only an API key of the person's own can write a summary."""
     if run is None:
         return {"use_cli": False}
-    return {"env": run.env, "cli_path": run.cli_path, "kept_days": run.kept_days}
+    return {"env": run.env, "cli_path": run.cli_path, "own_settings": run.own_settings}
 
 
 @dataclass(frozen=True)
@@ -226,8 +225,7 @@ class SessionAccounts:
         if account.kind != FOLDER:
             return ClaudeRun(self._ctx.config.cli_path, self.env(account))
         program = await self.checks.program(account.agent)
-        days = await asyncio.to_thread(account_folders.usual_kept_days)
-        return ClaudeRun(program.path, self.env(account), days)
+        return ClaudeRun(program.path, self.env(account), await asyncio.to_thread(_settings_of_an_added))
 
     def login(self, account: AgentAccount) -> Optional[Login]:
         """Who this account is signed in as now. None for a saved secret, and when nobody is."""
@@ -534,6 +532,17 @@ class SessionAccounts:
 
     # Replaced in tests.
     _new_client = staticmethod(lambda options: ClaudeSDKClient(options))
+
+
+def _settings_of_an_added() -> dict[str, Any]:
+    """After how many days the computer keeps conversations: settings that cannot be read for a moment would bring back
+    Claude Code's own 30, and it deletes at a start. And no gateway or key that the shared settings, or those of a project,
+    set for everything: another account's login and what it says would go there."""
+    days = account_folders.usual_kept_days()
+    return {
+        **({} if days is None else {"cleanupPeriodDays": days}),
+        "env": {key: "" for key in (*OTHER_LOGIN_KEYS, *OTHER_SERVICE_KEYS)},
+    }
 
 
 def _state_of_file(path: str) -> Optional[tuple[int, int]]:

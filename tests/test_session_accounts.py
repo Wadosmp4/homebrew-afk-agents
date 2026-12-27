@@ -366,7 +366,7 @@ async def test_a_summary_is_written_by_the_sessions_own_account(phone, computer,
     await phone.send_action({"kind": "get_session_digest", "session_id": session_id})
     assert (await phone.until("session_digest"))[-1]["data"]["available"] is True
     assert written["env"]["CLAUDE_CONFIG_DIR"] == account.folder and written["cli_path"] == computer.script
-    assert written["kept_days"] == 30
+    assert written["own_settings"]["cleanupPeriodDays"] == 30 and written["own_settings"]["env"]["ANTHROPIC_BASE_URL"] == ""
 
 
 @pytest.mark.asyncio
@@ -426,7 +426,10 @@ async def test_memory_and_long_results_are_open_to_a_session_of_the_project(phon
         session_id = (await _start(phone, account.id, cwd=str(cwd)))["session_id"]
         options = computer.claudes[-1].options
         # One memory for a repository and its worktrees, as Claude Code has it.
-        assert json.loads(options.settings) == {
+        settings = json.loads(options.settings)
+        # A gateway or a key in the shared settings, or in those of the project, is not for this account.
+        assert set(settings.pop("env").items()) >= {("ANTHROPIC_BASE_URL", ""), ("ANTHROPIC_CUSTOM_HEADERS", ""), ("ANTHROPIC_API_KEY", "")}
+        assert settings == {
             "cleanupPeriodDays": 30,
             "autoMemoryDirectory": os.path.join(usual, project_key_for_directory(str(project)), "memory"),
         }
