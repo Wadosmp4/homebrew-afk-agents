@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 # The stages of a card.
 NEAR = "near"
+# No warning comes this early, whatever the exact threshold is, which the services do not say.
+SURELY_NOT_NEAR_PERCENT = 50.0
 STOPPED = "stopped"
 # What stopped the session is over, and it can go on where it is.
 OVER = "over"
@@ -208,7 +210,14 @@ class AgentLimitCoordinator:
         who = await asyncio.to_thread(self._ctx.accounts.who, account)
         family = family_of(stop.model if stop is not None else self._ctx.sdk_adapter.model_of(session_id))
         if stop is None:
-            windows = [w for w in self.book.windows(who) if (who, w.type) in self._offers and w.counts_for(family)]
+            windows = [
+                w
+                for w in self.book.windows(who)
+                if (who, w.type) in self._offers
+                and w.counts_for(family)
+                # Asked since, the account itself says that it is far from it: the window started over early.
+                and not (w.used_percent is not None and w.used_percent < SURELY_NOT_NEAR_PERCENT)
+            ]
             if not windows:
                 return None
             card = self._empty_card(NEAR, account, windows)

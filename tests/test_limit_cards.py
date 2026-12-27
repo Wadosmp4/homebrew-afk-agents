@@ -424,3 +424,20 @@ async def test_an_answer_that_is_noted_slowly_does_not_undo_the_stop_after_it(ph
     await phone.until("agent_limit_offer")
     assert (await cards(computer))[session_id]["stage"] == "stopped"
     assert limits._latest == {}
+
+
+@pytest.mark.asyncio
+async def test_a_warning_the_account_itself_contradicts_is_over(phone, computer):  # noqa: F811
+    add(computer)
+    computer.daemon.accounts.set_offers_at_limit(True)
+    session_id = (await _start(phone, "claude"))["session_id"]
+    computer.reading(computer.claudes[0], "five_hour", "allowed_warning", 0.91)
+    await phone.until("agent_limit_offer")
+    assert (await cards(computer))[session_id]["stage"] == "near"
+    # Asked later, it says that little is used: its window started over early.
+    for used, shown in ((92, True), (4, False)):
+        computer.used["claude"] = {"five_hour": used}
+        limits = computer.daemon.agent_limits
+        limits.usage._answered.clear()
+        await limits.usage.ask(computer.daemon.accounts.get("claude"), fresh=True)
+        assert (session_id in await cards(computer)) is shown
