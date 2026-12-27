@@ -164,7 +164,7 @@ On Linux this is usually simpler than Homebrew: it needs only Python 3.10 or new
 
 ```bash
 python3 -m venv ~/.afk-agents
-~/.afk-agents/bin/pip install "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.9.12"
+~/.afk-agents/bin/pip install "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.10.0"
 ```
 
 Then add it as a user service, which keeps it running and starts it by itself. Do this before connecting the computer: your phone gets its encryption keys from the running companion, and the pairing code lives only a few minutes. Create `~/.config/systemd/user/afk-agents.service`:
@@ -198,7 +198,7 @@ It waits until the computer is connected. Do that now, exactly as in step 3 abov
 ~/.afk-agents/bin/afk-agents setup
 ```
 
-To update later: `~/.afk-agents/bin/afk-agents update` (version 0.3.1 and newer; it restarts the service for you). On 0.3.0, once by hand: `~/.afk-agents/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@<new version>"`, then `systemctl --user restart afk-agents`. To use Codex as well, add the extra: `pip install "afk-agents[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.9.12"`.
+To update later: `~/.afk-agents/bin/afk-agents update` (version 0.3.1 and newer; it restarts the service for you). On 0.3.0, once by hand: `~/.afk-agents/bin/pip install --upgrade "git+https://github.com/Wadosmp4/homebrew-afk-agents.git@<new version>"`, then `systemctl --user restart afk-agents`. To use Codex as well, add the extra: `pip install "afk-agents[codex] @ git+https://github.com/Wadosmp4/homebrew-afk-agents.git@v0.10.0"`.
 
 ## Other ways to run it
 
