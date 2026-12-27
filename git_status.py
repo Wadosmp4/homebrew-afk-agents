@@ -229,6 +229,8 @@ class GitStatus:
     # More changes exist than the lists hold (see MAX_CHANGED_PATHS); `total_changes` is the real count.
     truncated: bool = False
     total_changes: int = 0
+    # How many the lists were allowed to hold. An older phone ignores it.
+    limit: int = 0
     # Lines added and removed per listed path, against the last commit. A path without counts is binary (or too
     # large to count); an older phone ignores the field.
     line_counts: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -244,12 +246,14 @@ class GitStatus:
             "last_commit": self.last_commit,
             "truncated": self.truncated,
             "total_changes": self.total_changes,
+            "limit": self.limit,
         }
 
 
-def get_status(cwd: str) -> GitStatus:
+def get_status(cwd: str, limit: Optional[int] = None) -> GitStatus:
     """Branch, changed/added/deleted files with their line counts, and the last commit message. Paths are relative
-    to `cwd`.
+    to `cwd`. The lists hold the first `limit` changes, never more than MAX_CHANGED_PATHS, and `total_changes` says how
+    many there are.
 
     Returns `is_git_repo=False` (with everything else empty) rather than raising when `cwd` isn't inside a git
     repository - a session started outside version control is a normal case, not an error. Raises GitFailed when git
@@ -257,6 +261,7 @@ def get_status(cwd: str) -> GitStatus:
     "nothing has changed"."""
     if not _is_git_repo(cwd):
         return GitStatus(is_git_repo=False)
+    limit = MAX_CHANGED_PATHS if limit is None else min(limit, MAX_CHANGED_PATHS)
 
     # Independent reads, run concurrently: each subprocess releases the GIL while its child runs, so the call
     # takes about as long as the slowest one rather than the sum.
@@ -290,7 +295,7 @@ def get_status(cwd: str) -> GitStatus:
     kept = 0
     for kind in ("modified", "deleted", "added"):
         for change_kind, path in changes:
-            if change_kind != kind or kept >= MAX_CHANGED_PATHS:
+            if change_kind != kind or kept >= limit:
                 continue
             {"added": added, "deleted": deleted, "modified": modified}[kind].append(path)
             kept += 1
@@ -320,6 +325,7 @@ def get_status(cwd: str) -> GitStatus:
         last_commit=last_commit,
         truncated=len(changes) > kept,
         total_changes=len(changes),
+        limit=limit,
         line_counts=line_counts,
     )
 

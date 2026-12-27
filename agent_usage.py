@@ -12,6 +12,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Optional
 
+from .adapters.base import cancel_and_wait
 from .agent_accounts import CLAUDE, AgentAccount
 from .codex_questions import ask_codex
 from .limit_book import ALLOWED, REJECTED, LimitBook, Window
@@ -67,6 +68,16 @@ class UsageQuestions:
         self._answered: dict[str, float] = {}
         # One question for an account at a time. Those who ask meanwhile take its answer.
         self._locks: dict[str, asyncio.Lock] = {}
+        # The programs started to be asked something, each with where its answer goes.
+        self._started: dict[asyncio.Task, asyncio.Future] = {}
+
+    async def stop(self) -> None:
+        """One that is closing already is waited for: cut short, it would be left running."""
+        for task, answer in list(self._started.items()):
+            if answer.done():
+                await asyncio.wait([task])
+            else:
+                await cancel_and_wait(task)
 
     async def ask(self, account: AgentAccount, *, fresh: bool = False) -> bool:
         """Brings the book up to date for this account. False when nothing could be learned."""
@@ -91,9 +102,28 @@ class UsageQuestions:
             client = adapter.client_of(session_id)
             if client is not None and (windows := await ask(client)) is not None:
                 return windows
+        answer: asyncio.Future = asyncio.get_running_loop().create_future()
+        task = asyncio.create_task(self._ask_a_new_one(account, ask, answer))
+        self._started[task] = answer
+        task.add_done_callback(self._started.pop)
+        try:
+            return await answer
+        except asyncio.CancelledError:
+            # Not when the answer was there: then it is closing.
+            if answer.cancelled():
+                task.cancel()
+            raise
+
+    async def _ask_a_new_one(self, account: AgentAccount, ask: Callable[[Any], Any], answer: asyncio.Future) -> None:
+        """Runs as a task of its own, so that nobody waits for the program to close once it has answered. That takes most of
+        a second."""
         try:
             async with self._ctx.accounts.quiet_client(account) as client:
-                return await ask(client)
+                windows = await ask(client)
+                if not answer.done():
+                    answer.set_result(windows)
         except Exception as exc:
             logger.info("could not start %s to ask how much is used (%s)", account.agent, type(exc).__name__)
-            return None
+        finally:
+            if not answer.done():
+                answer.set_result(None)

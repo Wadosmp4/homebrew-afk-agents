@@ -841,6 +841,22 @@ def test_a_flood_of_untracked_files_is_capped_and_tracked_changes_still_come_fir
     assert len(status.modified) + len(status.added) + len(status.deleted) == 5
 
 
+def test_a_phone_can_ask_for_fewer_changes_and_not_for_more_than_there_may_be(repo, monkeypatch):
+    monkeypatch.setattr(git_status, "MAX_CHANGED_PATHS", 5)
+    (repo / "committed.txt").write_text("edited\n")
+    for i in range(20):
+        (repo / f"noise{i:02d}.txt").write_text("x\n")
+
+    def listed(limit):
+        status = get_status(str(repo), limit)
+        assert status.truncated is True and status.total_changes == 21 and status.modified == ["committed.txt"]
+        assert set(status.line_counts) == {"committed.txt", *status.added}, "only the listed files are counted"
+        return len(status.added) + 1, status.to_dict()["limit"]
+
+    assert listed(3) == (3, 3)
+    assert listed(None) == (5, 5) and listed(900) == (5, 5)
+
+
 def test_the_status_reply_stays_far_below_the_relay_message_limit_even_with_60000_untracked_files(repo):
     import json
 

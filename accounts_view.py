@@ -11,6 +11,7 @@ import contextlib
 import json
 import logging
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from time import monotonic
 from typing import Any, Optional
@@ -31,6 +32,9 @@ EVENT = "agent_accounts"
 # The phone repeats its request before the time is over for as long as it does.
 WATCH_SECONDS = 90.0
 LOOK_EVERY_SECONDS = 3.0
+# How long the first list waits for what is used. Whatever needs no program to be started is there by then, and goes out with
+# it instead of as "being checked" for a blink.
+AT_ONCE_SECONDS = 0.15
 
 
 class AccountsView:
@@ -41,17 +45,16 @@ class AccountsView:
         self._watching: Optional[asyncio.Task] = None
         self._sending: Optional[asyncio.Task] = None
         self._send_again = False
+        # The accounts that are being asked how much is used, by id.
+        self._asking: dict[str, asyncio.Task] = {}
         self._lock = asyncio.Lock()
 
     # -- when it is sent -----------------------------------------------------------------------------------------------
 
     async def send(self, ws: Any, *, watch: bool = False, usage: bool = False) -> None:
-        """For a phone that asks. `usage` also asks every account how much is used, which takes a moment: what is known
-        goes out at once and the answers after it."""
-        await self._send(ws, always=True)
-        if usage:
-            await self._ask_for_usage()
-            self.changed()
+        """For a phone that asks. `usage` also asks every account how much is used, which takes a few seconds: what is known
+        goes out at once, with which accounts are being asked, and each answer when it is there."""
+        await self._send(ws, always=True, asking=await self._ask_for_usage() if usage else [])
         if watch:
             self._watch_until = monotonic() + WATCH_SECONDS
             if self._watching is None or self._watching.done():
@@ -65,15 +68,29 @@ class AccountsView:
         self._sending = asyncio.create_task(self._send_changes())
 
     async def stop(self) -> None:
+        for task in list(self._asking.values()):
+            await cancel_and_wait(task)
         for task in (self._watching, self._sending):
             with contextlib.suppress(Exception):
                 await cancel_and_wait(task)
 
-    async def _ask_for_usage(self) -> None:
-        accounts = self._ctx.accounts
-        listed = [account for agent in AGENTS for account in await asyncio.to_thread(accounts.all, agent)]
-        usable = [account for account in listed if account.kind != SECRET and (await accounts.state_of(account)).usable]
-        await asyncio.gather(*(self._ctx.agent_limits.usage.ask(account) for account in usable))
+    async def _ask_for_usage(self) -> list[asyncio.Task]:
+        """The questions under way, the ones another phone has asked included."""
+        for agent in AGENTS:
+            for account in await asyncio.to_thread(self._ctx.accounts.all, agent):
+                if account.kind != SECRET and account.id not in self._asking:
+                    self._asking[account.id] = asyncio.create_task(self._ask(account))
+        return list(self._asking.values())
+
+    async def _ask(self, account: AgentAccount) -> None:
+        try:
+            if (await self._ctx.accounts.state_of(account)).usable:
+                await self._ctx.agent_limits.usage.ask(account)
+        except Exception:
+            logger.exception("could not ask %s how much is used", account.id)
+        finally:
+            del self._asking[account.id]
+            self.changed()
 
     async def _send_changes(self) -> None:
         while True:
@@ -92,8 +109,11 @@ class AccountsView:
                 return
             await self._send(self._ctx._active_ws, always=False)
 
-    async def _send(self, ws: Any, *, always: bool) -> None:
+    async def _send(self, ws: Any, *, always: bool, asking: Sequence[asyncio.Task] = ()) -> None:
         async with self._lock:
+            if asking:
+                # With the lock held, so that no list goes out for each of those that answer meanwhile.
+                await asyncio.wait(asking, timeout=AT_ONCE_SECONDS)
             try:
                 data = await self.snapshot()
             except (sqlite3.Error, OSError):
@@ -159,6 +179,8 @@ class AccountsView:
             "problem": None,
             "signed_in_until": None,
             "sign_in_command": None,
+            # An answer on how much is used is on its way.
+            "checking_usage": account.id in self._asking,
             # The added account that the computer's own login is.
             "same_as": None,
             **await self._usage(account),

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 from claude_agent_sdk import AssistantMessage, RateLimitEvent, RateLimitInfo, ResultMessage, TextBlock
 
-from companion import agent_usage
+from companion import accounts_view, agent_usage
 from companion.account_state import SIGNED_IN, SIGNED_OUT, AccountChecks, AccountState
 from companion.agent_accounts import CLAUDE, CODEX
 from companion.session_accounts import SessionAccounts
@@ -69,9 +69,10 @@ class _Asked:
     def __init__(self, computer, options):
         folder = options.env.get("CLAUDE_CONFIG_DIR")
         self._query = SimpleNamespace(_send_control_request=self._answer)
-        self._used = computer.used.get(Path(folder).name if folder else "claude")
+        self.name = Path(folder).name if folder else "claude"
+        self._used = computer.used.get(self.name)
         self._now = computer.now
-        computer.asked.append(Path(folder).name if folder else "claude")
+        computer.asked.append(self.name)
 
     async def connect(self):
         pass
@@ -362,13 +363,13 @@ async def test_a_sign_in_that_no_longer_holds(phone, computer):  # noqa: F811
 
 
 @pytest.mark.asyncio
-async def test_a_phone_that_looks_is_told_how_much_is_used(phone, computer):  # noqa: F811
+async def test_a_phone_that_looks_is_told_how_much_is_used(phone, computer, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(accounts_view, "AT_ONCE_SECONDS", 10)
     add(computer)
     computer.used = {"claude-2": {"five_hour": 30, "seven_day": 55}, "claude": None}
     await phone.send_action({"kind": "list_agent_accounts", "usage": True})
-    first = (await phone.until("agent_accounts"))[-1]["data"]["accounts"]
-    assert all(entry["usage"] is None for entry in first), "what is known goes out at once"
     entries = {e["id"]: e for e in (await phone.until("agent_accounts"))[-1]["data"]["accounts"]}
+    assert not any(e["checking_usage"] for e in entries.values()), "whoever answers at once is not said to be asked"
     assert [(limit["type"], limit["used_percent"]) for limit in entries["claude-2"]["usage"]["limits"]] == [
         ("five_hour", 30), ("seven_day", 55),
     ]
@@ -378,6 +379,84 @@ async def test_a_phone_that_looks_is_told_how_much_is_used(phone, computer):  # 
     await phone.send_action({"kind": "list_agent_accounts", "usage": True})
     await phone.silent()
     assert computer.asked[asked:] == ["claude"], "an answer is used again for a minute"
+
+
+@pytest.mark.asyncio
+async def test_a_phone_sees_who_is_being_asked_and_each_answer_when_it_is_there(phone, computer, monkeypatch):  # noqa: F811
+    add(computer)
+    computer.used = {"claude-2": {"five_hour": 30}, "claude": {"five_hour": 60}}
+    goes_on = {name: asyncio.Event() for name in ("claude", "claude-2", "closing")}
+    answers, closed = _Asked._answer, []
+
+    async def slowly(self, request):
+        await goes_on[self.name].wait()
+        return await answers(self, request)
+
+    async def close(self):
+        await goes_on["closing"].wait()
+        closed.append(self.name)
+
+    monkeypatch.setattr(_Asked, "_answer", slowly)
+    monkeypatch.setattr(_Asked, "disconnect", close)
+
+    async def seen():
+        listed = (await phone.until("agent_accounts"))[-1]["data"]["accounts"]
+        return {
+            e["id"]: (e["checking_usage"], e["usage"] and e["usage"]["limits"][0]["used_percent"])
+            for e in listed if e["agent"] == "claude_code"
+        }
+
+    await phone.send_action({"kind": "list_agent_accounts", "usage": True})
+    assert await seen() == {"claude": (True, None), "claude-2": (True, None)}
+    # A second look asks nobody again.
+    await phone.send_action({"kind": "list_agent_accounts", "usage": True})
+    assert await seen() == {"claude": (True, None), "claude-2": (True, None)}
+    assert sorted(computer.asked) == ["claude", "claude-2"]
+
+    goes_on["claude-2"].set()
+    assert await seen() == {"claude": (True, None), "claude-2": (False, 30)}
+    goes_on["claude"].set()
+    assert await seen() == {"claude": (False, 60), "claude-2": (False, 30)}
+    assert closed == [], "nobody waits for the program to close"
+    goes_on["closing"].set()
+    await _wait_until(lambda: sorted(closed) == ["claude", "claude-2"])
+    await _wait_until(lambda: not computer.daemon.agent_limits.usage._started)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered", [True, False])
+async def test_a_companion_that_stops_leaves_no_question_behind(phone, computer, monkeypatch, answered):  # noqa: F811
+    computer.used = {"claude": {"five_hour": 60}}
+    closed, answers = [], _Asked._answer
+
+    async def never(self, request):
+        await asyncio.sleep(30)
+
+    async def close(self):
+        await asyncio.sleep(0.05)
+        closed.append(self.name)
+
+    monkeypatch.setattr(accounts_view, "AT_ONCE_SECONDS", 10 if answered else 0.01)
+    monkeypatch.setattr(_Asked, "_answer", answers if answered else never)
+    monkeypatch.setattr(_Asked, "disconnect", close)
+    await phone.send_action({"kind": "list_agent_accounts", "usage": True})
+    entry = (await phone.until("agent_accounts"))[-1]["data"]["accounts"][0]
+    assert entry["checking_usage"] is not answered
+    await computer.stop()
+    assert closed == ["claude"], "its program has been closed in order"
+    await computer.start()
+
+
+@pytest.mark.asyncio
+async def test_a_question_that_goes_wrong_ends_too(phone, computer, monkeypatch):  # noqa: F811
+    async def broken(self):
+        raise RuntimeError("no program")
+
+    monkeypatch.setattr(accounts_view, "AT_ONCE_SECONDS", 10)
+    monkeypatch.setattr(_Asked, "connect", broken)
+    await phone.send_action({"kind": "list_agent_accounts", "usage": True})
+    entry = (await phone.until("agent_accounts"))[-1]["data"]["accounts"][0]
+    assert (entry["checking_usage"], entry["usage"]) == (False, None)
 
 
 @pytest.mark.parametrize("answer", [None, [], {}, {"rate_limits": []}, {"rate_limits": {"five_hour": 5}}, {"rate_limits": {"five_hour": {"utilization": "x"}}}])

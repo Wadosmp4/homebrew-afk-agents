@@ -32,15 +32,19 @@ async def _ask(cwd: str, read: Callable[..., Any], *args: Any) -> tuple[Any, Opt
     return await asyncio.to_thread(ask)
 
 
-async def handle_git_status(ctx, adapter, session_id: str) -> None:
+async def handle_git_status(ctx, adapter, session_id: str, limit: Any = None) -> None:
     """Computes git status for the session's cwd and injects the result into
     the session's own event stream via `emit_custom` - it then rides
-    the same forwarding path (_forward_events) as every other event."""
+    the same forwarding path (_forward_events) as every other event.
+
+    `limit` is how many changes the phone wants to have listed. A thousand of them make a message of 150 KB, which takes
+    longer to travel than git takes to find them, for a screen that shows a dozen."""
+    listed = limit if type(limit) is int and limit > 0 else None
     cwd = adapter.get_cwd(session_id)
     if cwd is None:
         adapter.emit_custom(session_id, "git_status", is_git_repo=False)
         return
-    status, reason = await _ask(cwd, git_status.get_status)
+    status, reason = await _ask(cwd, git_status.get_status, listed)
     if reason is not None:
         # `is_git_repo` stays unknown: a phone that does not read `reason` would call a false one "not a repository".
         adapter.emit_custom(session_id, "git_status", ok=False, is_git_repo=None, reason=reason)
@@ -187,7 +191,7 @@ async def handle_write_session_file(
 
 
 SESSION_ACTIONS = {
-    "git_status": lambda ctx, adapter, sid, a: handle_git_status(ctx, adapter, sid),
+    "git_status": lambda ctx, adapter, sid, a: handle_git_status(ctx, adapter, sid, a.get("limit")),
     "git_diff": lambda ctx, adapter, sid, a: handle_git_diff(ctx, adapter, sid, a.get("path")),
     "list_project_files": lambda ctx, adapter, sid, a: handle_list_project_files(ctx, adapter, sid, a.get("path")),
     "list_branches": lambda ctx, adapter, sid, a: handle_list_branches(ctx, adapter, sid),
