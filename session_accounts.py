@@ -271,13 +271,21 @@ class SessionAccounts:
         known = self._states.get(account.id)
         if not fresh and known is not None and monotonic() - known[0] < STATE_SECONDS:
             return known[1]
+        # Each waits behind a shield: one who gives up does not take the answer from the others.
         look = None if fresh else self._look_at.get(account.id)
-        if look is None:
-            look = self._look_at[account.id] = asyncio.create_task(self._look(account))
-            self._looks.add(look)
-            look.add_done_callback(functools.partial(self._look_is_over, account.id))
-        # One who gives up does not take the answer from the others.
-        return await asyncio.shield(look)
+        if look is not None:
+            state = await asyncio.shield(look)
+            if state.usable:
+                return state
+            # It began before this was asked, and the person may have signed in since. One that began after it will do.
+            look = self._look_at.get(account.id)
+        return await asyncio.shield(look if look is not None else self._begin_look(account))
+
+    def _begin_look(self, account: AgentAccount) -> asyncio.Task:
+        look = self._look_at[account.id] = asyncio.create_task(self._look(account))
+        self._looks.add(look)
+        look.add_done_callback(functools.partial(self._look_is_over, account.id))
+        return look
 
     def _look_is_over(self, account_id: str, look: asyncio.Task) -> None:
         self._looks.discard(look)
@@ -373,7 +381,8 @@ class SessionAccounts:
             self.store.set_setting(_PLAN, tier)
 
     def offers_at_limit(self) -> bool:
-        return self.store.setting(_OFFER_AT_LIMIT) == "on"
+        """Unless the person has turned it off. An offer moves nothing: each handover takes a tap."""
+        return self.store.setting(_OFFER_AT_LIMIT) != "off"
 
     def set_offers_at_limit(self, on: bool) -> None:
         self.store.set_setting(_OFFER_AT_LIMIT, "on" if on else "off")

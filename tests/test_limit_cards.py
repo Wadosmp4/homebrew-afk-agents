@@ -509,6 +509,30 @@ async def test_a_look_from_before_a_change_says_nothing_about_now(phone, compute
 
 
 @pytest.mark.asyncio
+async def test_a_look_from_before_the_sign_in_refuses_nobody(phone, computer, monkeypatch):  # noqa: F811
+    account, accounts = add(computer), computer.daemon.accounts
+    answers = []
+
+    async def look(self, looked_at):
+        answers.append(asyncio.get_running_loop().create_future())
+        return await answers[-1]
+
+    monkeypatch.setattr(AccountChecks, "look", look)
+    accounts.forget_state(account.id)
+    listing = asyncio.create_task(accounts.state(account))
+    await _wait_until(lambda: len(answers) == 1)
+    # The person signs in now and writes at once, while the list still looks.
+    messages = [asyncio.create_task(accounts.state(account)) for _ in range(2)]
+    await asyncio.sleep(0)
+    answers[0].set_result(AccountState(SIGNED_OUT))
+    assert (await listing).status == SIGNED_OUT
+    await _wait_until(lambda: len(answers) == 2)
+    answers[1].set_result(AccountState(SIGNED_IN))
+    assert [state.status for state in await asyncio.gather(*messages)] == [SIGNED_IN, SIGNED_IN]
+    assert len(answers) == 2, "and those two share the new look"
+
+
+@pytest.mark.asyncio
 async def test_a_list_that_could_not_be_made_is_made_again(phone, computer, monkeypatch):  # noqa: F811
     monkeypatch.setattr(accounts_view, "TRY_AGAIN_SECONDS", 0.01)
     view = computer.daemon.accounts_view
