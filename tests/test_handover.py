@@ -2,6 +2,7 @@
 as in test_limit_cards.py; it files a transcript for a forked chat with the first message, as the real one does."""
 from __future__ import annotations
 
+import asyncio
 import json
 import stat
 import time
@@ -415,9 +416,12 @@ async def test_the_old_chat_goes_on_by_itself_when_it_is_written_to(phone, compu
     new_id = (await _hand_over(phone, session_id, stop_id=stop_id))["new_session_id"]
     await phone.say(session_id, "and here too")
     await _wait_until(lambda: "and here too" in computer.heard())
-    await phone.until("waiting_for_input")
-    assert session_id not in await cards(computer) and new_id not in await cards(computer)
+    # Both chats answer, and which one the phone hears first is open, so the old chat's stop can still be there.
+    async def both_go_on():
+        while {session_id, new_id} & set(await cards(computer)):
+            await asyncio.sleep(0.005)
 
+    await asyncio.wait_for(both_go_on(), timeout=2.0)
 
 
 async def _taken_over(phone, computer, monkeypatch, account_id="claude-2"):  # noqa: F811
