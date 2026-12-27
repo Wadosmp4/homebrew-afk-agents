@@ -91,6 +91,8 @@ class _Computer:
         await _wait_until(lambda: self.daemon.state == "connected")
 
     async def stop(self) -> None:
+        # The phone hears that a turn is over before that is on disk, and a real exit lets a write under way finish.
+        await _wait_until(lambda: not self.daemon.open_turns._unsaved)
         await _stop_daemon(self.daemon, self.task)
 
     def write_chat(self, session_id, owner=None, cwd="/private/tmp/some-repo") -> None:

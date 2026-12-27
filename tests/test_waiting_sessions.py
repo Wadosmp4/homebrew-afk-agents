@@ -195,8 +195,9 @@ async def test_a_message_the_limit_refuses_leaves_it_waiting_and_an_answered_one
     await cards(computer)
     assert await _state(computer, session_id) == "waiting" and computer.daemon.waiting.store.get(session_id).moves == 0
     await phone.say(session_id, "never mind")
-    ended = (await phone.until("continue_at_reset"))[-1]["data"]
-    assert ended["state"] == "dropped"
+    # The refused message has set the time once more, and the phone may hear of that only now.
+    while (await phone.until("continue_at_reset"))[-1]["data"]["state"] != "dropped":
+        pass
     await computer.sleep(3)
     await computer.stay_awake()
     assert AFTER_RESET not in computer.heard()
