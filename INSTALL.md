@@ -94,6 +94,8 @@ Good to know:
 - **All Claude accounts on a computer share its conversations and what Claude remembers about your projects.** That is what lets a chat go on with another account, and it means that a private account can see notes from work on the same computer. If that is not what you want, use a separate user account of the computer.
 - Your settings, commands, skills and rules are shared too. **Tools that need a sign-in of their own (MCP servers, plugins) have to be signed in to again for each account.**
 - Signing in to another account in VS Code or in a terminal changes only the **Computer's login**. A chat that would move to another account that way asks you first.
+- A key or a gateway that you have set up for Claude Code on this computer is used with the **Computer's login** only.
+- Removing an account in the app signs it out on the computer. Its chats stay and can still be read.
 - A company account that deletes old conversations sooner than this computer does cannot be used here, because it would delete those of your other accounts as well. The app says so.
 
 ## A separate token or key (optional)
