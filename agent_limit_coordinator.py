@@ -124,7 +124,7 @@ class AgentLimitCoordinator:
 
     def note_turn_over(self, session_id: str) -> None:
         """A turn has ended, and not because of the account."""
-        self._spawn(self._ctx.handovers.note_turn_over(session_id), session_id)
+        self._spawn(self._note_turn_over(session_id), session_id)
 
     def note_over(self, session_id: str) -> None:
         """The person ended the session."""
@@ -232,6 +232,7 @@ class AgentLimitCoordinator:
             stopped_by=stop.kind,
             dismissed=stop.dismissed,
             waiting=await self._ctx.waiting.of_session(session_id),
+            computer=await self._ctx.computer_chats.about(session_id),
         )
         if stage == STOPPED and stop.kind == LIMIT:
             known = {w.type for w in reached}
@@ -241,11 +242,11 @@ class AgentLimitCoordinator:
                 if limit.type not in known and not _is_past(limit.resets_at, self._clock())
             ]
             card["resets_at"] = _iso(self.free_at(stop, who, family))
-            if family is not None and reached and all(not w.counts_for(None) for w in reached):
+            if card["computer"] is None and family is not None and reached and all(not w.counts_for(None) for w in reached):
                 card["other_model"] = OTHER_MODEL[family]
         if stop.handed_to is not None:
             card["handed_to"] = {"session_id": stop.handed_to, "account_id": stop.handed_account}
-        elif stage != OVER:
+        elif stage != OVER and card["computer"] is None:
             await self._add_targets(card, session_id, account, who, family)
         return card
 
@@ -291,6 +292,8 @@ class AgentLimitCoordinator:
             "handed_to": None,
             # How it stands with going on by itself (waiting_sessions.py), None when that was not asked for.
             "waiting": None,
+            # What a chat of another program on this computer has beside that (computer_chats.py), None for the phone's own.
+            "computer": None,
         }
 
     async def _add_targets(
@@ -400,6 +403,11 @@ class AgentLimitCoordinator:
         await self._ctx.waiting.note_answer(session_id)
         accepted = await self._ctx.handovers.note_accepted(session_id)
         if await asyncio.to_thread(self.stops.close, session_id) or accepted:
+            self._ctx.accounts_view.changed()
+
+    async def _note_turn_over(self, session_id: str) -> None:
+        await self._ctx.handovers.note_turn_over(session_id)
+        if await self._ctx.waiting.note_turn_over(session_id):
             self._ctx.accounts_view.changed()
 
     async def _forget_stop(self, session_id: str) -> None:

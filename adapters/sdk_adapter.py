@@ -63,7 +63,7 @@ from ..attachments import (
 from ..auto_approve import is_ordinary_edit
 from ..rate_limit_estimator import RateLimitEstimator
 from ..session_registry import DEFAULT_SESSION_REGISTRY_PATH
-from ..shown_calls import CHANGED_MEANWHILE, PLAN_TOOL, QUESTION_TOOL, THEN, is_an_answer_to, shown_input
+from ..shown_calls import CHANGED_MEANWHILE, PLAN_TOOL, QUESTION_TOOL, THEN, beside, is_an_answer_to, shown_input
 from .base import OwnSessions, cancel_and_wait, release_subscribers
 from .cli_support import (
     THOUGHT_SUMMARY_ARGS,
@@ -211,6 +211,8 @@ class SDKAdapter(OwnSessions):
         # Where "always allow in this project" rules are kept. None turns rule matching off (tests that don't
         # exercise rules never read the user's real file).
         self.permission_rules_path = permission_rules_path
+        # Whether saved rules may answer in this session. Set by the daemon; asked from a thread.
+        self.rules_answer: Callable[[str], bool] = lambda session_id: True
         # The daemon's config database, whose credentials sessions are told not to read.
         self.config_path = DEFAULT_SESSION_REGISTRY_PATH
         # Creates a session's folder for files from the phone and returns it (blocking I/O). The folder goes in
@@ -257,6 +259,7 @@ class SDKAdapter(OwnSessions):
             session_id,
             rate_limit_estimator=self._rate_limit_estimator,
             permission_rules_path=self.permission_rules_path,
+            rules_answer=lambda: self.rules_answer(session_id),
             attachments=self.attachments,
             # A reading sends the whole conversation to the service to be counted, which `read_context=False` rules out
             # for a chat that this login has not been given.
@@ -587,6 +590,11 @@ class SDKAdapter(OwnSessions):
         if client is not None:
             await asyncio.wait_for(client.set_model(None), _LIVE_CONTROL_REQUEST_TIMEOUT_SECONDS)
 
+    def is_at_work(self, session_id: str) -> bool:
+        """Whether a turn is under way, or something it has left running in the background."""
+        session = self._sessions.get(session_id)
+        return session is not None and not session._ended and (not session.turn_over or bool(session.active_tasks))
+
     async def come_to_rest(self, session_id: str, seconds: float) -> bool:
         """Stops the turn under way and everything it left running in the background, and waits for that. False when
         there was nothing to stop."""
@@ -736,6 +744,7 @@ class _Session:
         *,
         rate_limit_estimator: RateLimitEstimator,
         permission_rules_path: Optional[str] = None,
+        rules_answer: Callable[[], bool] = lambda: True,
         attachments: Optional[AttachmentStore] = None,
         reads_context: bool = True,
         permission_mode: Optional[str] = None,
@@ -743,6 +752,7 @@ class _Session:
         self.session_id = session_id
         self.reads_context = reads_context
         self.permission_rules_path = permission_rules_path
+        self.rules_answer = rules_answer
         self.attachments = attachments
         self.sequencer = EventSequencer(session_id)
         self.events: asyncio.Queue[Event] = asyncio.Queue()
@@ -856,7 +866,10 @@ class _Session:
             request_id = str(uuid4())
         self.asked.add(request_id)
         shown = await asyncio.to_thread(shown_input, tool_name, tool_input, self.cwd)
-        eligible = await asyncio.to_thread(permission_rules.is_rule_eligible, tool_name, tool_input, self.cwd)
+        aside = await asyncio.to_thread(beside, tool_name, shown, self.cwd)
+        eligible = await asyncio.to_thread(self.rules_answer) and await asyncio.to_thread(
+            permission_rules.is_rule_eligible, tool_name, tool_input, self.cwd
+        )
         if eligible and self.permission_rules_path is not None:
             if await asyncio.to_thread(
                 permission_rules.matches, tool_name, tool_input, self.cwd, self.permission_rules_path
@@ -869,14 +882,16 @@ class _Session:
                     auto_approved=True,
                     judged_by="rule",
                     rule_eligible=True,
+                    **aside,
                 )
                 return PermissionResultAllow()
 
-        decision, message = await self._ask(request_id, tool_name, tool_input, shown, rule_eligible=eligible)
+        decision, message = await self._ask(request_id, tool_name, tool_input, shown, rule_eligible=eligible, **aside)
         while message == CHANGED_MEANWHILE:
             # Under an id of its own: the phone never reopens a request that is over.
             shown = await asyncio.to_thread(shown_input, tool_name, tool_input, self.cwd)
-            decision, message = await self._ask(str(uuid4()), tool_name, tool_input, shown, rule_eligible=eligible)
+            aside = await asyncio.to_thread(beside, tool_name, shown, self.cwd)
+            decision, message = await self._ask(str(uuid4()), tool_name, tool_input, shown, rule_eligible=eligible, **aside)
         if decision == "allow" and tool_name == QUESTION_TOOL:
             # Allowing the question tool would run it, and with no terminal it comes back empty. The reason of a denial
             # is the only text this callback can hand to Claude, so the chosen answer goes back as one. Only for an
@@ -896,9 +911,9 @@ class _Session:
         return self.picked_mode if self.picked_mode not in (None, "plan") else "default"
 
     async def _ask(
-        self, request_id: str, tool_name: str, tool_input: Any, shown: Any, *, rule_eligible: bool
+        self, request_id: str, tool_name: str, tool_input: Any, shown: Any, *, rule_eligible: bool, **aside: str
     ) -> tuple[str, str]:
-        """Shows the phone a permission card and waits for its (decision, message)."""
+        """Shows the phone a permission card and waits for its (decision, message). `aside` is what `beside` found."""
         future: asyncio.Future = asyncio.get_event_loop().create_future()
         self.pending[request_id] = future
         self.pending_details[request_id] = (tool_name, tool_input)
@@ -906,7 +921,7 @@ class _Session:
         if tool_name == PLAN_TOOL and (after := self._mode_after_a_plan()) != "default":
             shown = {**shown, THEN: after}
         self.emit(
-            "permission_request", request_id=request_id, tool=tool_name, input=shown, rule_eligible=rule_eligible
+            "permission_request", request_id=request_id, tool=tool_name, input=shown, rule_eligible=rule_eligible, **aside
         )
         try:
             return await future

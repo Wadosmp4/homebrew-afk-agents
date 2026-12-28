@@ -72,6 +72,12 @@ async def on_offer_at_limit(ctx, ws, action: dict[str, Any]) -> None:
     await ctx.accounts_view.send(ws)
 
 
+async def on_computer_chats_go_on(ctx, ws, action: dict[str, Any]) -> None:
+    if isinstance(action.get("on"), bool):
+        await ctx.computer_chats.set_goes_on(action["on"])
+    await ctx.accounts_view.send(ws)
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 
 
@@ -130,4 +136,5 @@ ACTIONS = {
     "rename_agent_account": on_rename,
     "remove_agent_account": on_remove,
     "set_offer_accounts_at_limit": on_offer_at_limit,
+    "set_computer_chats_go_on": on_computer_chats_go_on,
 }

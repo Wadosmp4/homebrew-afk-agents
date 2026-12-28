@@ -14,19 +14,23 @@ import logging
 import os
 import sqlite3
 from collections import OrderedDict
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
 from typing import Any, Optional
 
-from . import account_folders, history, open_chats, session_registry
+from . import account_folders, history, limit_stops, open_chats, program_options, session_registry
 from .actions.common import _redact_secrets, requester_of
 from .actions.projects import _withheld
 from .actions.sessions import _start_failure_reason, accept_message
 from .adapters.cli_support import SessionStartError
+from .adapters.codex_adapter import CodexCannotAsk, CodexThreadGone
+from .adapters.codex_approvals import ASK_ME
 from .agent_accounts import CLAUDE, CODEX, AgentAccount
 from .handover import HandedOver
+from .limit_stops import LimitStop
 from .login_gate import _names, _question
 from .login_identity import ChatOwners, Login
 from .session_accounts import AccountUnusable
@@ -48,7 +52,8 @@ REFUSAL_SECONDS = 60.0
 
 _FAILED = "This chat could not be continued on your computer. Try again."
 _AT_WORK = "Claude is at work in this chat on your computer. You can continue here when it has finished."
-_CODEX = "This Codex session was started on your computer. It can't be continued from the phone."
+_CODEX_AT_WORK = "Codex is at work in this chat on your computer. You can continue here when it has finished."
+_CODEX = "This Codex chat can't be continued from the phone."
 _NOTHING_SAID = "There is no conversation in this chat that could be continued."
 _HIDDEN = "This chat is older than the free plan shows. With Pro you can continue it."
 _NO_FOLDER = "The folder of this chat is no longer on your computer."
@@ -71,6 +76,7 @@ class CannotContinue(Exception):
 class _Chat:
     """What the new chat is started with."""
 
+    agent: str
     account: AgentAccount
     # Whose the conversation is, None when it does not say.
     owner: Optional[Login]
@@ -79,6 +85,18 @@ class _Chat:
     permission_mode: Optional[str]
     # Whether the phone lists the old chat as a session, and so can open it as what it is.
     is_listed: bool
+    sandbox: Optional[str] = None
+    codex: Optional["_CodexChat"] = None
+    # The old chat was started with options that the new one does not have (program_options.py).
+    has_own_options: bool = False
+
+
+@dataclass(frozen=True)
+class _CodexChat:
+    transcript: Path
+    # What Codex calls the conversation, which it copies itself.
+    thread_id: str
+    cwd: Optional[str]
 
 
 class ContinuedSessions:
@@ -128,18 +146,31 @@ class ContinuedSessions:
 
     async def _continue(self, ws: Any, session_id: str, action: dict[str, Any]) -> str:
         """The id of the chat to open."""
+        new_id = await self._continue_once(ws, session_id, action)
+        await self._ctx.computer_chats.call_off(session_id)
+        return new_id
+
+    async def _continue_once(self, ws: Any, session_id: str, action: dict[str, Any]) -> str:
+        ctx = self._ctx
         request_id = action.get("client_request_id")
         key = (session_id, request_id) if isinstance(request_id, str) and request_id else None
         # The handover's own lock: both copy the conversation to the same place first.
-        async with self._ctx.handovers._locks.setdefault(session_id, asyncio.Lock()):
+        async with ctx.handovers._locks.setdefault(session_id, asyncio.Lock()):
             if key is not None and key in self._done:
                 return self._done[key]
+            copy = await ctx.computer_chats.copy_at_work(session_id)
+            if copy is not None:
+                return copy
             chat = await self._look(session_id, action)
             if chat is None:
                 return session_id
             # Again, because asking about the account can take seconds: a copy made now would hold half a turn.
-            await self._refuse_at_work(session_id)
+            if chat.codex is not None:
+                await self._refuse_codex_at_work(chat.codex)
+            else:
+                await self._refuse_at_work(session_id)
             new_id = await self._start(ws, session_id, chat)
+            await ctx.computer_chats.note_continued(session_id, new_id, chat.account.id)
             if key is not None:
                 self._done[key] = new_id
                 while len(self._done) > ANSWERS_KEPT:
@@ -151,6 +182,62 @@ class ContinuedSessions:
                 logger.exception("could not tell where session %r comes from", new_id)
             return new_id
 
+    # -- a chat that goes on by itself after a limit (computer_chats.py) ---------------------------------------------------
+
+    async def is_known_here(self, session_id: str) -> bool:
+        """Whether this companion has run this session itself."""
+        saved = await self._saved(session_id)
+        return saved is not None or self._is_ours(session_id, None)
+
+    async def is_over(self, session_id: str) -> bool:
+        saved = await self._saved(session_id)
+        return saved is None or saved.status == "ended"
+
+    async def account_at_stop(self, session_id: str, agent: str, transcript: Path) -> AgentAccount:
+        """The account to name for a chat that a limit has stopped, as far as it can be told."""
+        accounts = self._ctx.accounts
+        if agent == CODEX:
+            return accounts.own(CODEX)
+        usual = await asyncio.to_thread(accounts.of_row, None)
+        owner = await asyncio.to_thread(self._owners.of, transcript)
+        standing = await self._ctx.login_gate.standing_with(session_id, usual, owner)
+        return standing.account or usual
+
+    async def account_to_go_on_with(self, session_id: str) -> AgentAccount:
+        """Raises CannotContinue or AccountUnusable when it cannot go on, also when it would be with another account."""
+        chat = await self._look(session_id, {})
+        if chat is None:
+            raise CannotContinue(_FAILED)
+        return chat.account
+
+    async def go_on_by_itself(
+        self,
+        session_id: str,
+        stop: LimitStop,
+        still_free: Callable[[], Awaitable[None]],
+        note: Callable[[str, AgentAccount], Awaitable[None]],
+        *,
+        by_itself: bool = True,
+    ) -> str:
+        """The new chat. It asks as the old one did, or more, by what its transcript says. `still_free` is called at the last
+        moment before the start, and raises when the old chat must be left alone after all. `note` is called with the new
+        chat and its account while nobody else can copy the old one, and has to be done before somebody could."""
+        ctx = self._ctx
+        ws = ctx._active_ws
+        async with ctx.handovers._locks.setdefault(session_id, asyncio.Lock()):
+            chat = await self._look(session_id, {})
+            if chat is None:
+                raise CannotContinue(_FAILED)
+            chat = replace(chat, permission_mode=stop.permission_mode, sandbox=limit_stops.READ_ONLY if chat.codex else None)
+            await still_free()
+            new_id = await self._start(ws, session_id, chat)
+            await note(new_id, chat.account)
+        try:
+            await self._introduce(ws, new_id, session_id, chat, by_itself=by_itself)
+        except Exception:
+            logger.exception("could not tell where session %r comes from", new_id)
+        return new_id
+
     # -- whether it can be continued -------------------------------------------------------------------------------------
 
     async def _look(self, session_id: str, action: dict[str, Any], *, checking: bool = False) -> Optional[_Chat]:
@@ -161,8 +248,10 @@ class ContinuedSessions:
         if self._is_ours(session_id, saved):
             return None
         agent = saved.agent if saved is not None else ctx.observe_adapter.get_agent(session_id)
-        if agent == CODEX:
-            raise CannotContinue(_CODEX, NOT_AVAILABLE)
+        # One that nobody watches any more, because it has been quiet for hours, can still wait for its limit.
+        stopped = await asyncio.to_thread(ctx.computer_chats.store.get, session_id)
+        if agent == CODEX or (stopped is not None and stopped.agent == CODEX):
+            return await self._look_at_codex(session_id)
         projects_dir = str(ctx.observe_adapter.projects_dir)
         transcript = await asyncio.to_thread(history.find_transcript, session_id, projects_dir)
         if transcript is None or not await asyncio.to_thread(history.has_conversation, transcript):
@@ -174,14 +263,60 @@ class ContinuedSessions:
         if cwd is None or not os.path.isdir(cwd):
             raise CannotContinue(_NO_FOLDER)
         account, owner = await self._account(session_id, saved, transcript, action.get("go_on_with"), checking)
+        options = None
+        if saved is None and not checking:
+            options = await asyncio.to_thread(ctx.computer_chats.options_of, session_id, CLAUDE, transcript)
         return _Chat(
+            CLAUDE,
             account,
             owner,
             cwd,
             saved.model if saved is not None else None,
-            saved.permission_mode if saved is not None else None,
-            saved is not None or session_id in ctx.observe_adapter.discover_sessions(),
+            # Not what the person has set as usual: what the old chat was allowed to do is not known here.
+            saved.permission_mode if saved is not None else ASK_ME,
+            saved is not None or stopped is not None or session_id in ctx.observe_adapter.discover_sessions(),
+            has_own_options=options == program_options.OWN,
         )
+
+    async def _look_at_codex(self, session_id: str) -> _Chat:
+        ctx = self._ctx
+        chat = await self._codex_chat(session_id)
+        if chat is None:
+            raise CannotContinue(_CODEX, NOT_AVAILABLE)
+        await self._refuse_codex_at_work(chat)
+        if chat.cwd is None or not os.path.isdir(chat.cwd):
+            raise CannotContinue(_NO_FOLDER)
+        options = await asyncio.to_thread(ctx.computer_chats.options_of, session_id, CODEX, chat.transcript)
+        sandbox = limit_stops.READ_ONLY
+        if options == program_options.PLAIN:
+            sandbox = await asyncio.to_thread(limit_stops.codex_sandbox, chat.transcript)
+        # A Codex in a terminal runs on the computer's own login. Whose that was at the time its transcript does not say.
+        # The phone lists every such chat: past ones of Codex are not shown.
+        return _Chat(
+            CODEX, ctx.accounts.own(CODEX), None, chat.cwd, None, ASK_ME, True, sandbox, chat,
+            has_own_options=options == program_options.OWN,
+        )
+
+    async def _codex_chat(self, session_id: str) -> Optional[_CodexChat]:
+        """Only one of a terminal, which is the only kind of Codex's that this was tried with."""
+        ctx = self._ctx
+        # One that nobody watches any more, because it has been quiet for hours, can still wait for its limit.
+        stopped = await asyncio.to_thread(ctx.computer_chats.store.get, session_id)
+        known = {watched_id: path for watched_id, path, _ in ctx.observe_adapter.transcripts()}
+        transcript = known.get(session_id, Path(stopped.path) if stopped is not None else None)
+        try:
+            thread = await asyncio.to_thread(limit_stops.codex_thread, transcript) if transcript is not None else None
+        except OSError:
+            thread = None
+        return _CodexChat(transcript, *thread) if transcript is not None and thread is not None else None
+
+    async def _refuse_codex_at_work(self, chat: _CodexChat) -> None:
+        def is_at_work() -> bool:
+            # A turn that never ended is what a terminal leaves that was closed in the middle of one.
+            return limit_stops.codex_is_in_a_turn(chat.transcript) and open_chats.holders(str(chat.transcript)) != []
+
+        if await asyncio.to_thread(is_at_work):
+            raise CannotContinue(_CODEX_AT_WORK, AT_WORK)
 
     async def _saved(self, session_id: str) -> Optional[SessionRecord]:
         async with self._ctx._session_registry_lock:
@@ -251,6 +386,31 @@ class ContinuedSessions:
     # -- the new chat ------------------------------------------------------------------------------------------------------
 
     async def _start(self, ws: Any, session_id: str, chat: _Chat) -> str:
+        return await (self._start_codex if chat.codex is not None else self._start_claude)(ws, session_id, chat)
+
+    async def _start_codex(self, ws: Any, session_id: str, chat: _Chat) -> str:
+        assert chat.codex is not None
+        try:
+            return await self._ctx._start_session_for_agent(
+                ws,
+                CODEX,
+                cwd=chat.cwd,
+                account=chat.account,
+                permission_mode=chat.permission_mode,
+                sandbox=chat.sandbox,
+                handed_over=HandedOver(origin=session_id, thread_id=chat.codex.thread_id),
+            )
+        except AccountUnusable:
+            raise
+        except CodexThreadGone:
+            raise CannotContinue("Codex no longer has this conversation on your computer.") from None
+        except CodexCannotAsk as exc:
+            raise CannotContinue(str(exc)) from None
+        except Exception as exc:
+            logger.exception("continuing session %r started nothing", session_id)
+            raise CannotContinue(await asyncio.to_thread(_start_failure_reason, exc, CODEX, chat.cwd)) from None
+
+    async def _start_claude(self, ws: Any, session_id: str, chat: _Chat) -> str:
         ctx = self._ctx
         copy = await asyncio.to_thread(ctx.handovers._copy, session_id)
         if copy is None:
@@ -277,7 +437,9 @@ class ContinuedSessions:
             # Taken along by now, or not needed.
             await asyncio.to_thread(copy.unlink, True)
 
-    async def _introduce(self, ws: Any, new_id: str, session_id: str, chat: _Chat) -> None:
+    async def _introduce(
+        self, ws: Any, new_id: str, session_id: str, chat: _Chat, *, by_itself: bool = False
+    ) -> None:
         """The new chat says where it comes from, as one that was handed over does. It names no account, because the chat
         has not moved between two. And it leads back to the old chat only when the phone knows that one as a session: it
         would take any other for one of its own, with a message field that writes into the original."""
@@ -291,11 +453,13 @@ class ContinuedSessions:
             new_id,
             "continued_from",
             origin_session_id=session_id if chat.is_listed else None,
-            agent=CLAUDE,
+            agent=chat.agent,
             account_id=None,
             account_name=None,
             takes="conversation",
             missing_model=missing,
+            **({"by_itself": True} if by_itself else {}),
+            **({"own_options": True} if chat.has_own_options else {}),
         )
 
     # -- a chat of another program is left alone -----------------------------------------------------------------------------
@@ -312,7 +476,7 @@ class ContinuedSessions:
         except (sqlite3.Error, OSError):
             # Without the registry the daemon resumes nothing, and says so itself.
             return False
-        if session_id in ctx.observe_adapter.discover_sessions():
+        if session_id in ctx.observe_adapter.discover_sessions() or await ctx.computer_chats.has(session_id):
             return True
         return bool(await asyncio.to_thread(self._open_in, session_id))
 
@@ -321,7 +485,8 @@ class ContinuedSessions:
         if not await self.belongs_elsewhere(session_id):
             return False
         ctx = self._ctx
-        why = _CODEX if ctx.observe_adapter.get_agent(session_id) == CODEX else _ELSEWHERE
+        is_codex = ctx.observe_adapter.get_agent(session_id) == CODEX
+        why = _CODEX if is_codex and await self._codex_chat(session_id) is None else _ELSEWHERE
         if action.get("kind") == "send_message":
             message, rejected = await accept_message(ctx, session_id, action)
             if message is None:

@@ -286,6 +286,22 @@ async def test_not_now_near_a_limit_counts_for_all_sessions_until_one_is_stopped
 
 
 @pytest.mark.asyncio
+async def test_not_now_is_over_when_the_limit_refuses_another_message(phone, computer):  # noqa: F811
+    """With Pro the chat goes on by itself, and only its card has "Not this one"."""
+    session_id = await stopped(phone, computer)
+    stop_id = (await cards(computer))[session_id]["stop_id"]
+    await phone.send_action(
+        {"kind": "resolve_agent_limit_offer", "session_id": session_id, "stop_id": stop_id, "decision": "dismiss"}
+    )
+    await _wait_until(lambda: computer.daemon.agent_limits.stops.of_session(session_id).dismissed)
+    first = computer.daemon.agent_limits.stops.of_session(session_id).at
+    await phone.say(session_id, "one more LIMIT")
+    await _wait_until(lambda: computer.daemon.agent_limits.stops.of_session(session_id).at > first)
+    card = (await cards(computer))[session_id]
+    assert (card["stop_id"], card["dismissed"], card["waiting"]["state"]) == (stop_id, False, "waiting")
+
+
+@pytest.mark.asyncio
 async def test_two_limits_make_one_card_with_the_later_time(phone, computer):  # noqa: F811
     session_id = (await _start(phone, "claude"))["session_id"]
     computer.reading(computer.claudes[0], "seven_day", "rejected", 1.0, resets_in=90 * HOUR)

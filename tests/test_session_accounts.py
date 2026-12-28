@@ -156,6 +156,9 @@ async def test_what_an_older_phone_starts_is_on_the_account_it_can_show(phone, c
     account = _add(computer)
     assert (await _start(phone, account.id))["data"]["account_id"] == account.id
     assert (await _start(phone))["data"]["account_id"] == "claude", "it cannot show another one"
+    # Written down after the phone has heard of the session.
+    choice = computer.daemon.accounts.store.choice
+    await _wait_until(lambda: choice(os.path.realpath("/tmp/some-repo"), CLAUDE) == account.id)
     assert (await _start(phone, "by_project"))["data"]["account_id"] == account.id
     assert (await _start(phone, "by_project", cwd="/tmp/another"))["data"]["account_id"] == "claude"
     # Starting without a choice of its own changed nothing for the project.

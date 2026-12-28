@@ -268,11 +268,13 @@ async def test_a_target_that_is_refused_itself_frees_the_stop_for_another(phone,
     add(computer), add(computer, "Third", OTHER)
     computer.refusing["claude-2"] = "LIMIT"
     session_id, stop_id = await _stopped_and_card(phone, computer)
-    first = await _hand_over(phone, session_id, stop_id=stop_id)
-    assert first["ok"]
-    told = await phone.until("agent_handoff_result")
-    assert told[-1]["session_id"] == session_id and told[-1]["data"]["code"] == "at_limit"
-    assert "“Personal” is at its limit too" in told[-1]["data"]["reason"]
+    results = [await _hand_over(phone, session_id, stop_id=stop_id)]
+    told = (await phone.until("agent_handoff_result"))[-1]
+    # The refusal can be quicker than the word that it was handed over.
+    first, refused = sorted([*results, told["data"]], key=lambda result: not result["ok"])
+    assert first["ok"] and not refused["ok"]
+    assert told["session_id"] == session_id and refused["code"] == "at_limit"
+    assert "“Personal” is at its limit too" in refused["reason"]
     assert (await cards(computer))[session_id]["handed_to"] is None
     second = await _hand_over(phone, session_id, "claude-3", stop_id=stop_id)
     assert second["ok"] and second["new_session_id"] != first["new_session_id"]

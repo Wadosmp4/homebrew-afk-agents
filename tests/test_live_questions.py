@@ -115,6 +115,26 @@ async def test_the_phone_answers_a_question_from_the_terminal(computer, decision
     assert computer.adapter.pending_request_ids() == []
 
 
+@pytest.mark.parametrize("waits", [True, False])
+async def test_a_file_in_the_terminals_project_is_told_with_the_folder_the_phone_shows(tmp_path, waits):
+    project = tmp_path.resolve() / "app"
+    (project / "sub").mkdir(parents=True)
+    mac = Computer(tmp_path)
+    mac.writes({"type": "user", "cwd": str(project), "message": {"role": "user", "content": "Test it"}})
+    await mac.starts()
+    try:
+        # Claude has gone into a folder below, which is not the one the phone shows for the chat.
+        edit = {"file_path": str(project / "a.md"), "old_string": "a", "new_string": "b"}
+        mac.record("waiting", 2)
+        only_there = {} if waits else {"waits": False, "agent_id": "a1"}
+        mac.asks("Edit", edit, cwd=str(project / "sub"), **only_there)
+        told = await mac.told()
+        assert told["project_folder"] == str(project) and "leads_to" not in told["input"]
+        assert told.get("only_there", False) is (not waits)
+    finally:
+        await mac.adapter.stop()
+
+
 async def test_a_question_is_a_notification_also_where_claude_being_done_is_none(computer):
     await computer.adapter.stop()
     adapter = await computer.starts(required_entrypoints=frozenset(OBSERVED_BY_DEFAULT))

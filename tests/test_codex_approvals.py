@@ -237,6 +237,7 @@ async def test_a_change_of_files_shows_every_file_and_what_changes(rig):
     request = await rig.until("permission_request")
 
     assert request.data["tool"] == "ApplyPatch"
+    assert request.data["project_folder"] == str(rig.project)
     assert request.data["input"] == {
         "changes": [
             {"path": a, "kind": "update", "diff": "@@ -1 +1 @@\n-one\n+two\n", "move_to": b},
@@ -569,6 +570,23 @@ async def test_where_codex_may_change_files_unasked_no_rule_answers_for_a_comman
 
     # The rule is kept, and counts where every change is asked about.
     rig.adapter.set_session_sandbox("s1", "read_only")
+    await rig.send(touch())
+    await rig.until("waiting_for_input", 2)
+    assert rig.of("permission_request")[1].data["auto_approved"] is True
+
+
+async def test_in_a_copy_that_nobody_has_written_to_no_rule_answers(rig):
+    permission_rules.remember("Bash", {"command": "touch made.txt"}, str(rig.project), rig.rules)
+    alone = {"s1"}
+    rig.adapter.rules_answer = lambda session_id: session_id not in alone
+    await rig.start(sandbox="read_only")
+    await rig.send(touch())
+    request = await rig.until("permission_request")
+    assert request.data["rule_eligible"] is False and "auto_approved" not in request.data
+    await rig.answer(request)
+    await rig.until("waiting_for_input")
+
+    alone.clear()
     await rig.send(touch())
     await rig.until("waiting_for_input", 2)
     assert rig.of("permission_request")[1].data["auto_approved"] is True

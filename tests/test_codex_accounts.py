@@ -29,6 +29,7 @@ from companion.tests.test_daemon import (
 from companion.tests.test_limit_cards import cards
 from companion.tests.test_login_gate import _Computer, login_file, phone  # noqa: F401
 from companion.tests.test_session_accounts import _start
+from companion.tests.test_waiting_sessions import said_next
 from companion.waiting_sessions import AFTER_RESET
 from e2e.scripted_codex import ScriptedCodexFactory
 
@@ -282,14 +283,15 @@ async def test_a_codex_session_goes_on_by_itself_too(phone, computer, monkeypatc
     await computer.stop()
     await computer.start()
     computer.codex.limited.clear()
-    waiting, ahead = computer.daemon.waiting, 3 * 3600.0
+    waiting = computer.daemon.waiting
+    ahead = waiting.store.get(session_id).due - time.time() + 300
     for part in (waiting, computer.daemon.agent_limits, computer.daemon.agent_limits.book):
         part._clock = lambda: time.time() + ahead
     waiting._last_look = waiting._clock()
     await waiting.tick()
     await _wait_until(lambda: computer.prompts()[-1:] == [AFTER_RESET])
     assert computer.codex.clients[-1].thread_start_kwargs[0]["resumed"] == "thread-1"
-    assert (await phone.until("continue_at_reset"))[-1]["data"]["state"] == "done"
+    assert (await said_next(phone))["state"] == "done"
 
 
 @pytest.mark.asyncio

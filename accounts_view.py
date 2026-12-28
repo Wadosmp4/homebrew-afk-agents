@@ -180,6 +180,8 @@ class AccountsView:
             "cards": await self._ctx.agent_limits.cards(),
             # The sessions that go on by themselves, and when.
             "waiting": await self._ctx.waiting.all(),
+            # Whether chats of other programs on this computer do so too, and whether the person has said.
+            "computer_chats": await asyncio.to_thread(self._ctx.computer_chats.setting),
         }
 
     async def _entry(self, account: AgentAccount) -> dict[str, Any]:

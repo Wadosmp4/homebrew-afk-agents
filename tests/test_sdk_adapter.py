@@ -3485,6 +3485,43 @@ async def test_a_card_for_a_file_says_where_a_link_leads_and_an_allow_holds_only
     assert await waiting == PermissionResultAllow()
 
 
+async def test_a_request_about_a_file_comes_with_the_projects_folder(adapter, tmp_path):
+    project = tmp_path.resolve() / "app"
+    project.mkdir()
+    await adapter.connect("s1", cwd=str(project))
+    events = adapter.subscribe("s1")
+
+    async def card():
+        while (event := await events.__anext__()).type != "permission_request":
+            pass
+        return event.data
+
+    # What Claude writes into its call stays in there.
+    call = {"file_path": str(project / "a.md"), "content": "y", "project_folder": "/etc"}
+    waiting, request_id = await _asked(adapter, "Write", call, "t-file")
+    told = await card()
+    assert (told["project_folder"], told["input"]) == (str(project), call)
+    # A link put there meanwhile: the request comes again, and still says where the project is.
+    (project / "a.md").symlink_to("/etc/hosts")
+    await adapter.respond_to_permission("s1", request_id, "allow")
+    told = await card()
+    assert told["input"]["leads_to"] == os.path.realpath("/etc/hosts") and told["project_folder"] == str(project)
+    # And the project's folder becomes a link itself: from now on no name in it says surely where a file is.
+    (project / "a.md").unlink()
+    project.rename(tmp_path / "moved"), project.symlink_to(tmp_path / "moved")
+    [again] = adapter.pending_request_ids()
+    await adapter.respond_to_permission("s1", again, "allow")
+    assert "project_folder" not in await card()
+    [last] = adapter.pending_request_ids()
+    await adapter.respond_to_permission("s1", last, "deny")
+    await waiting
+
+    waiting, request_id = await _asked(adapter, "Bash", {"command": "ls"}, "t-command")
+    assert "project_folder" not in await card()
+    await adapter.respond_to_permission("s1", request_id, "deny")
+    await waiting
+
+
 @pytest.mark.parametrize(
     "picked, said", [("default", None), (None, None), ("plan", None), ("acceptEdits", "acceptEdits"), ("bypassPermissions", "bypassPermissions")]
 )

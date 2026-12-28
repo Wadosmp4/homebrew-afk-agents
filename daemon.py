@@ -73,6 +73,7 @@ from .accounts_view import AccountsView
 from .session_accounts import AccountUnusable, ClaudeRun, SessionAccounts
 from .codex_models import CodexModels
 from .config import DEFAULT_SESSION_REGISTRY_PATH, CompanionConfig, load_config, update_config_field
+from .computer_chats import ComputerChats
 from .continue_session import ContinuedSessions
 from .delivered import DeliveredMessages
 from .event_outbox import EventOutbox
@@ -131,6 +132,7 @@ COMPANION_VERSION = _companion_version()
 # so would ignore the account and start on its own login.
 # "continue_at_reset": a session can go on by itself once its limit has reset (waiting_sessions.py).
 # "continue_sessions": it goes on with a copy of a chat from another program (continue_session.py).
+# "continue_codex": it does so with a chat of Codex in a terminal too.
 # "codex_approvals": a Codex session can ask the phone (`permission_mode`). One without it runs every Codex session under
 # Codex's own reviewer, whatever is chosen, so the phone must not offer the choice.
 COMPANION_CAPABILITIES = (
@@ -143,6 +145,7 @@ COMPANION_CAPABILITIES = (
     "agent_accounts",
     "continue_at_reset",
     "continue_sessions",
+    "continue_codex",
     "codex_approvals",
 )
 # How often to see whether the event key is due for renewal.
@@ -442,6 +445,8 @@ class CompanionDaemon:
         # that has no `ws` at hand.
         self._active_ws: Optional["websockets.WebSocketClientProtocol"] = None
         self.agent_limits = AgentLimitCoordinator(self)
+        self.computer_chats = ComputerChats(self)
+        self.sdk_adapter.rules_answer = self.codex_adapter.rules_answer = self.computer_chats.rules_answer
         self.waiting = WaitingSessions(self)
         self.handovers = Handovers(self, pathlib.Path(self.attachments.root).parent / "handovers" / "chats")
         self.continued = ContinuedSessions(self)
@@ -540,6 +545,7 @@ class CompanionDaemon:
             await self.accounts_view.stop()
             for task in list(self._background_tasks):
                 await cancel_and_wait(task)
+            await self.computer_chats.stop()
             await self.agent_limits.usage.stop()
             await self.accounts.stop()
             self.waiting.stop()
@@ -917,10 +923,11 @@ class CompanionDaemon:
         """A usage limit resets by the clock, whether or not the relay can be reached."""
         try:
             await self.waiting.start()
+            await self.computer_chats.start()
         except Exception:
             logger.exception("could not see what became of the sessions that were going on by themselves")
         while not self._stop_event.is_set():
-            for look in (self.agent_limits.tick, self.waiting.tick):
+            for look in (self.agent_limits.tick, self.computer_chats.look, self.waiting.tick):
                 try:
                     await look()
                 except Exception:
@@ -932,6 +939,7 @@ class CompanionDaemon:
             try:
                 await asyncio.to_thread(self.handovers.sweep, time.time())
                 await asyncio.to_thread(self.waiting.sweep, time.time())
+                await asyncio.to_thread(self.computer_chats.sweep, time.time())
                 removed = await asyncio.to_thread(self.attachments.sweep)
                 if removed:
                     logger.info("attachments sweep removed %d expired files", removed)
@@ -1360,8 +1368,11 @@ class CompanionDaemon:
         # Before the question about the account: there is nothing to agree to when the message cannot be sent at all.
         if kind in SENDING_KINDS and await self.continued.refuses(ws, session_id, action):
             return
-        if kind in SENDING_KINDS and await self.login_gate.holds(ws, session_id, action):
-            return
+        if kind in SENDING_KINDS:
+            # Beside the message: waited for here, one sent right after it could overtake it.
+            self._background(self._note_person(session_id))
+            if await self.login_gate.holds(ws, session_id, action):
+                return
         if kind == "continue_session":
             await self.continued.on_continue(ws, session_id, action)
             return
@@ -1376,6 +1387,10 @@ class CompanionDaemon:
         }.get(kind or "")
         if going_on is not None:
             await going_on(ws, session_id, action)
+            return
+        if kind == "resolve_agent_limit_offer" and await self.computer_chats.has(session_id):
+            # No adapter has it once it has been quiet for hours, and looking for one would take the chat over.
+            await self.agent_limits.resolve_agent_limit_offer(None, session_id, action)
             return
         if kind == "end_session":
             await self.login_gate.forget(ws, session_id)
@@ -1404,6 +1419,11 @@ class CompanionDaemon:
         if folder is not None:
             for type_, data in folder.answers:
                 await self._send_direct_event(ws, session_id, type_, **data)
+
+    async def _note_person(self, session_id: str) -> None:
+        """The person has written to this session."""
+        await self.waiting.note_person(session_id)
+        await self.computer_chats.note_person(session_id)
 
     async def _folder_of_a_resting_session(self, kind: Optional[str], session_id: str) -> Optional[_FolderOnly]:
         """The folder of a session that this computer knows and is not running, for an action that needs nothing else. It
@@ -1893,6 +1913,11 @@ class CompanionDaemon:
         """A message this computer writes in the person's place, shown in the chat like one of theirs."""
         adapter = self.codex_adapter if session_id in self.codex_adapter.discover_sessions() else self.sdk_adapter
         await adapter.send_message(session_id, text)
+
+    async def end_unused_session(self, session_id: str) -> None:
+        """One this computer has just started by itself, and that has nothing to do after all."""
+        adapter = self.codex_adapter if session_id in self.codex_adapter.discover_sessions() else self.sdk_adapter
+        await adapter.disconnect(session_id)
 
     async def claude_run_for(self, session_id: str) -> Optional[ClaudeRun]:
         """How to have Claude read this session's conversation for a summary: on the session's own account, and None

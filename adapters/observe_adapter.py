@@ -35,7 +35,7 @@ from .. import live_questions, open_chats, private_files, session_registry
 from ..done_alerts import AWAY_SECONDS, LastInput, nobody_is_there, seconds_since_input
 from ..history import BY_REQUEST, PREVIEW_MAX_CHARS, last_cwd, name_in, parse_time, persons_words, session_name
 from ..live_questions import Question
-from ..shown_calls import CHANGED_MEANWHILE, PLAN_TOOL, QUESTION_TOOL, is_one_of_a_kind, shown_input
+from ..shown_calls import CHANGED_MEANWHILE, PLAN_TOOL, QUESTION_TOOL, beside, is_one_of_a_kind, shown_input
 from .base import UnsupportedOperation
 from .base import cancel_and_wait, drain_session_events
 from .events import (
@@ -89,6 +89,8 @@ _ENTRYPOINT_FIELD_BYTES = 128
 # transcripts.
 _OWN_CODEX_ORIGINATOR = "codex_python_sdk"
 _CODEX_FIRST_LINE_BYTES = 1024 * 1024
+# How long this companion takes at most to note a session it has started.
+_NOTED_WITHIN_SECONDS = 60.0
 # The project's instructions and the environment come before the person's first message.
 _CODEX_REQUEST_SCAN_LINES = 50
 # Reasons to pass over a transcript: for now, and until the user chooses other clients.
@@ -251,6 +253,14 @@ class ObserveAdapter:
 
     def discover_sessions(self) -> list[str]:
         return list(self._sessions)
+
+    def transcripts(self) -> list[tuple[str, Path, str]]:
+        """(session id, transcript, "claude" or "codex") of the sessions that are being watched."""
+        return [
+            (session.session_id, session.transcript, session.agent or "claude")
+            for session in self._sessions.values()
+            if session.transcript is not None and not session._ended
+        ]
 
     def forget(self, session_id: str) -> None:
         """Stops watching a session another adapter runs. Its transcript stays known, so it is not found again."""
@@ -605,6 +615,19 @@ class ObserveAdapter:
             if first.get("originator") == _OWN_CODEX_ORIGINATOR:
                 # codex_adapter.py already sends it, under another id.
                 return "own"
+            # A copy goes by the name of the program that the conversation is from.
+            if first.get("forked_from_id") and first.get("source") != "cli":
+                try:
+                    path_of_ours = self.session_registry_path
+                    if path_of_ours is not None and session_registry.has_codex_thread(str(first.get("id")), path_of_ours):
+                        return "own"
+                    # This companion may have made it a moment ago, and not noted it yet.
+                    if time.time() - parse_time(first["timestamp"]).timestamp() < _NOTED_WITHIN_SECONDS:
+                        return _NOT_YET_KNOWN
+                except (sqlite3.Error, OSError):
+                    return _NOT_YET_KNOWN
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    pass
         return None
 
     async def _comes_to_rest(self, session: "_ObserveSession") -> bool:
@@ -645,6 +668,7 @@ class ObserveAdapter:
         about: Optional["_About"] = None,
     ) -> None:
         session = self._get_or_create(path.stem, agent=agent)
+        session.transcript = path
         if about is not None:
             session.cwd = session.cwd or about.cwd
             session.name = session.name or about.name
@@ -977,6 +1001,7 @@ class ObserveAdapter:
             shown_input, question.tool, question.tool_input, question.cwd or session.cwd, runs_in=session.other_folder(question)
         )
         shown = await asyncio.to_thread(look)
+        aside = await asyncio.to_thread(beside, question.tool, shown, session.shown_cwd)
         if question.tool == PLAN_TOOL:
             # Claude is given back the plan that the person saw.
             question = replace(question, tool_input=shown)
@@ -996,7 +1021,7 @@ class ObserveAdapter:
             if request_id not in session.told:
                 done, _ = await asyncio.wait(settled, timeout=max(tell_in, 0), return_when=asyncio.FIRST_COMPLETED)
                 if not done:
-                    session.tell_question(request_id, question, shown)
+                    session.tell_question(request_id, question, shown, aside)
                     # The program that asks keeps it for a companion that is started anew.
                     writer.write(json.dumps({"card": request_id}).encode("utf-8") + b"\n")
             await asyncio.wait(settled, return_when=asyncio.FIRST_COMPLETED)
@@ -1019,7 +1044,8 @@ class ObserveAdapter:
         shown = await asyncio.to_thread(
             shown_input, question.tool, question.tool_input, question.cwd or session.cwd, runs_in=session.other_folder(question)
         )
-        session.tell_question(question.id, question, shown)
+        aside = await asyncio.to_thread(beside, question.tool, shown, session.shown_cwd)
+        session.tell_question(question.id, question, shown, aside)
         try:
             await live_questions.until_nothing_waits_there(question)
             session.answered_there(question.id, "allow")
@@ -1140,6 +1166,7 @@ class _ObserveSession:
         # Calls the phone has denied without anybody knowing yet whether that came in time.
         self.denied_calls: dict[str, "asyncio.Future[Any]"] = {}
         self.tail_task: Optional[asyncio.Task] = None
+        self.transcript: Optional[Path] = None  # not found yet for one that has only asked something
         # When this session's transcript last had a line, or when it was found: what the watch cap counts by.
         self.last_activity = time.time()
         self.tool_started_at: dict[str, str] = {}
@@ -1276,7 +1303,7 @@ class _ObserveSession:
         self.waiting[request_id] = _Waiting(question, shown, call_id, asyncio.get_running_loop().create_future(), look)
         return self.waiting[request_id].answer
 
-    def tell_question(self, request_id: str, question: Question, shown: Any) -> None:
+    def tell_question(self, request_id: str, question: Question, shown: Any, aside: dict[str, str]) -> None:
         self.told.add(request_id)
         self.emit(
             "permission_request",
@@ -1286,6 +1313,7 @@ class _ObserveSession:
             rule_eligible=False,
             # The phone shows such a one without its buttons.
             **({} if question.waits else {"only_there": True}),
+            **aside,
         )
 
     def note_result(self, call_id: Any, *, is_error: bool, content: Any = None) -> None:

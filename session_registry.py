@@ -210,6 +210,15 @@ def get_session(session_id: str, path: Optional[str] = None) -> Optional[Session
     return _row_to_record(row) if row is not None else None
 
 
+def has_codex_thread(thread_id: str, path: Optional[str] = None) -> bool:
+    """Whether one of these sessions is this conversation of Codex's."""
+    path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH
+    if not os.path.exists(path):
+        return False
+    with contextlib.closing(_connect(path)) as conn:
+        return conn.execute("SELECT 1 FROM sessions WHERE thread_id = ?", (thread_id,)).fetchone() is not None
+
+
 def mark_session_ended(session_id: str, path: Optional[str] = None) -> None:
     """No-op for an unknown session_id."""
     path = path if path is not None else DEFAULT_SESSION_REGISTRY_PATH

@@ -117,7 +117,8 @@ async def test_a_chat_of_a_terminal_goes_on_in_a_new_one(phone, computer, folder
     assert options.fork_session is True and options.session_id == new_id
     assert copy.name == f"{new_id}.jsonl" and copy.read_bytes() == before
     assert options.cwd == os.path.realpath(folder)
-    assert (options.model, options.permission_mode) == (None, None), "it asks before it acts, like any new one"
+    # Whatever the person has set as usual: what the old chat was allowed to do is not known.
+    assert (options.model, options.permission_mode) == (None, "default"), "it asks before it acts"
     assert computer.claudes[-1].heard == [], "it waits for the person"
 
     while not (said := [e for e in seen if e["type"] == "continued_from"]):
@@ -342,12 +343,12 @@ async def test_a_chat_the_person_ended_still_belongs_to_its_account(phone, compu
 
 
 @pytest.mark.asyncio
-async def test_a_codex_chat_of_the_computer_cannot_be_continued(phone, computer, tmp_path):  # noqa: F811
+async def test_a_codex_chat_that_is_none_of_a_terminal_cannot_be_continued(phone, computer, tmp_path):  # noqa: F811
     observe = computer.daemon.observe_adapter
     observe._get_or_create("rollout-2026-12-27", agent="codex")
     assert await _continue(phone, "rollout-2026-12-27") == {
         "client_request_id": "r1", "session_id": "rollout-2026-12-27", "code": "not_available",
-        "reason": "This Codex session was started on your computer. It can't be continued from the phone.",
+        "reason": "This Codex chat can't be continued from the phone.",
     }
 
 

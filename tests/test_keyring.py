@@ -320,6 +320,10 @@ def test_the_header_session_must_be_the_sealed_one(path, clock):
         ("turn_over_alert", {"ended_as": "waiting_for_input"}, ("waiting_for_input", None, "waiting_for_input")),
         ("turn_over_alert", {"ended_as": "error"}, ("error", None, "error")),
         ("turn_over_alert", {}, ("content", None, None)),
+        # Whether a chat may still go on is a question to the person, under the setting for "waiting for you".
+        ("continue_at_reset", {"state": "asks"}, ("waiting_for_input", None, "waiting_for_input")),
+        ("continue_at_reset", {"state": "waiting"}, ("content", None, None)),
+        ("continue_at_reset", {"state": "failed"}, ("content", None, None)),
         ("session_started", {"cwd": "/x"}, ("session_started", None, None)),
         ("session_model", {"model": "opus"}, ("session_model", None, None)),
         ("session_permission_mode", {"mode": "plan"}, ("session_permission_mode", None, None)),

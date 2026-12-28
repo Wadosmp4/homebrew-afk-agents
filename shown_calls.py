@@ -18,6 +18,9 @@ _FILE_FIELDS = {
 }
 LEADS_TO = "leads_to"
 FOLDER = "folder"
+# Beside a request and never in it: what is in it comes from the agent.
+PROJECT_FOLDER = "project_folder"
+_CHANGES_OF_CODEX = "ApplyPatch"
 # The permission mode after an Allow on a plan, on its card when that is not the one that asks.
 THEN = "then"
 _MAX_PLAN_BYTES = 1024 * 1024
@@ -81,9 +84,43 @@ def shown_input(tool: Any, tool_input: Any, cwd: Optional[str], *, runs_in: Opti
     path = tool_input.get(field)
     try:
         target = leads_to(os.path.expanduser(path), cwd) if isinstance(path, str) and path else None
+        if target is None and runs_in is not None and isinstance(path, str) and path and path[0] not in "/~":
+            # Read from the folder the phone names, it would be another file.
+            target = os.path.normpath(os.path.join(runs_in, path))
     except (OSError, ValueError):
         return shown
     return {**shown, LEADS_TO: target} if target is not None else shown
+
+
+def beside(tool: Any, shown: Any, project: Optional[str]) -> dict[str, str]:
+    """What goes with a request about files, for the phone to name one by its path from the project's folder on: that folder.
+    Nothing when a path in it could mean another file than it seems to: the folder is reached through a link, or a file
+    leads somewhere and the card (`shown`) does not say so. `project` is the folder the phone names for the chat. Reads the
+    disk."""
+    if not isinstance(shown, dict) or not project or project == "/":
+        return {}
+    if tool == _CHANGES_OF_CODEX:
+        files = [
+            (change.get(name), change.get(leads), name == "path" and change.get("kind") == "delete")
+            for change in shown.get("changes") or ()
+            for name, leads in (("path", LEADS_TO), ("move_to", "move_leads_to"))
+            if name in change
+        ]
+    else:
+        field = _FILE_FIELDS.get(tool) if isinstance(tool, str) else None
+        files = [(shown.get(field), shown.get(LEADS_TO), False)]
+    try:
+        # Neither is one with a step up or a doubled separator in it.
+        if os.path.realpath(project) != project:
+            return {}
+        for path, told, itself in files:
+            if not isinstance(path, str) or not path:
+                return {}
+            if path.startswith(project + "/") and leads_to(path, project, itself=itself) not in (None, told):
+                return {}
+    except (OSError, ValueError):
+        return {}
+    return {PROJECT_FOLDER: project} if files else {}
 
 
 def _plan_now(tool_input: dict[str, Any]) -> dict[str, Any]:

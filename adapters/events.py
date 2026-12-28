@@ -119,8 +119,11 @@ EVENT_TYPES = frozenset(
         # person, "dropped" because the session went on in another way.
         "continue_at_reset",
         # The first event of a session that another one was handed over to: `origin_session_id`, whose it was, and what
-        # it `takes` along ("conversation" or "summary").
+        # it `takes` along ("conversation" or "summary"). `by_itself` when nobody asked for it: a usage limit has reset.
         "continued_from",
+        # Somebody went on with a chat of another program while the copy of it worked by itself, so the copy was stopped
+        # (computer_chats.py): `copy` and `origin`. Told in both, `is_copy` says in which.
+        "copy_stopped",
         # A file the agent sent to the phone (`send_to_phone`): {offer_id, name, mime, size, sha256, kind, caption}.
         # No bytes and no path; the phone downloads it with `fetch_file`. Stored, so it survives replay.
         "file_offer",

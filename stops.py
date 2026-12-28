@@ -66,12 +66,13 @@ class Stops:
         self, session_id: str, kind: str, account: str, limits: list[StopLimit], model: Optional[str] = None
     ) -> Stop:
         """The session was stopped now. While an earlier stop of the same kind is still open this is the same one: the
-        person tried again and was refused again."""
+        person tried again and was refused again. "Not now" was about the time before that."""
         before = self.of_session(session_id)
         with self._db() as conn:
             if before is not None and before.kind == kind and before.handed_to is None:
                 conn.execute(
-                    "UPDATE stops SET at = ?, limits = ?, account = ?, model = COALESCE(?, model) WHERE stop_id = ?",
+                    "UPDATE stops SET at = ?, limits = ?, account = ?, model = COALESCE(?, model), dismissed = 0 "
+                    "WHERE stop_id = ?",
                     (self._clock(), _limits_to_json(limits), account, model, before.id),
                 )
                 stop_id = before.id

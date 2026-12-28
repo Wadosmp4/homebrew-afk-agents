@@ -472,6 +472,8 @@ class CodexAdapter(OwnSessions):
         self._servers_start_in = servers_start_in
         # Where the "always allow in this project" rules are kept. None turns looking for one off.
         self.permission_rules_path = permission_rules_path
+        # Whether saved rules may answer in this session. Set by the daemon; asked from a thread.
+        self.rules_answer: Callable[[str], bool] = lambda session_id: True
         # Held so that what runs beside the sessions is not garbage-collected before it is done.
         self._closing: set[asyncio.Task] = set()
 
@@ -539,6 +541,7 @@ class CodexAdapter(OwnSessions):
             rules_for_commands=lambda: (session.began_with or session.chosen())[1] in (FULL_ACCESS, READ_ONLY),
             cwd=resolved_cwd,
             rules_path=self.permission_rules_path,
+            rules_answer=lambda: self.rules_answer(session_id),
         )
         self._sessions[session_id] = session
         if existing is not None:
@@ -1175,6 +1178,10 @@ class CodexAdapter(OwnSessions):
         if session.used or session.stop is not None or not hasattr(session.client, "pid"):
             await self._stop(session, "Session interrupted before this was answered")
         self._rest_if_over(session)
+
+    def is_at_work(self, session_id: str) -> bool:
+        session = self._sessions.get(session_id)
+        return session is not None and not session._ended and session.at_work()
 
     async def come_to_rest(self, session_id: str, seconds: float) -> bool:
         """Stops the turn under way and waits for its end. False when there was none."""

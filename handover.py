@@ -468,6 +468,8 @@ class Handovers:
         stop = await asyncio.to_thread(stops.handed_over_to, session_id)
         if stop is None or stop.accepted:
             return
+        if await self._ctx.computer_chats.has(stop.session_id):
+            return  # a copy on the same account: it has the work, and waits for the reset itself
         await asyncio.to_thread(stops.release, stop.id)
         account = await asyncio.to_thread(self._ctx.accounts.get, stop.handed_account)
         name = f"\u201c{account.name}\u201d" if account is not None else "The other account"

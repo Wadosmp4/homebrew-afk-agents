@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional
 from uuid import uuid4
 
 from .. import permission_rules
-from ..shown_calls import leads_to
+from ..shown_calls import beside, leads_to
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +265,8 @@ class Approvals:
     rules_for_commands: Callable[[], bool] = lambda: True
     cwd: Optional[str] = None
     rules_path: Optional[str] = None
+    # Whether a rule may answer for anything in this session. Asked from a thread.
+    rules_answer: Callable[[], bool] = lambda: True
     waiting: dict[str, _Waiting] = field(default_factory=dict)
     # The calls the person did not allow, with their words, until each has ended.
     denied: dict[str, str] = field(default_factory=dict)
@@ -364,15 +366,23 @@ class Approvals:
 
     async def _ask(self, request_id: str, waiting: _Waiting) -> None:
         eligible = allowed_by_rule = False
+        aside: dict[str, str] = {}
         try:
             if waiting.item_id is not None:
                 await self.call_shown(waiting.thread_id, waiting.item_id)
             eligible, allowed_by_rule = await asyncio.to_thread(self._look_at_rules, waiting)
+            aside = await asyncio.to_thread(beside, waiting.tool, waiting.input, self.cwd)
         except Exception:
             logger.exception("could not look for a rule; asking instead")
         if self.waiting.get(request_id) is not waiting:
             return  # over before anybody was told
-        asked = {"request_id": request_id, "tool": waiting.tool, "input": self._as_shown(waiting), "rule_eligible": eligible}
+        asked = {
+            "request_id": request_id,
+            "tool": waiting.tool,
+            "input": self._as_shown(waiting),
+            "rule_eligible": eligible,
+            **aside,
+        }
         if not self._leads_where_it_did(waiting):
             allowed_by_rule = False
         if allowed_by_rule:
@@ -394,8 +404,10 @@ class Approvals:
         return {key: value for key, value in waiting.input.items() if key != "folder"}
 
     def _look_at_rules(self, waiting: _Waiting) -> tuple[bool, bool]:
-        eligible = (waiting.tool != "Bash" or self.rules_for_commands()) and permission_rules.is_rule_eligible(
-            waiting.tool, waiting.input, self.cwd
+        eligible = (
+            (waiting.tool != "Bash" or self.rules_for_commands())
+            and self.rules_answer()
+            and permission_rules.is_rule_eligible(waiting.tool, waiting.input, self.cwd)
         )
         return eligible, bool(
             eligible

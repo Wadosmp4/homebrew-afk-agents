@@ -50,6 +50,9 @@ def event_header(event_type: str, data: dict[str, Any]) -> tuple[str, Optional[s
     the same class, so that the phone's setting and the words for that kind hold for it."""
     if event_type == "turn_over_alert":
         event_type = data.get("ended_as", "content")
+    if event_type == "continue_at_reset" and data.get("state") == "asks":
+        # The chat waits for the person, who is asked whether it may still go on.
+        event_type = "waiting_for_input"
     if event_type == "permission_request" and data.get("auto_approved") is True:
         return "content", None, None
     cls = event_type if event_type in _STATE_CLASSES else "content"
